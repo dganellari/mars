@@ -3867,6 +3867,9 @@ struct NSStepper
     // dropped (faceFluxOutletConvectionKernel). 1, the default: all (backflow stabilisation); 0: none (the
     // consistent conservative form, for openings the flow is meant to enter).
     RealType faceFluxBackflowBeta = RealType(1);
+    // The same share per node (nodeCount-sized, e.g. a driver's beta per opening), in place of
+    // faceFluxBackflowBeta where set; empty (the default): faceFluxBackflowBeta on every outlet node.
+    cstone::DeviceVector<RealType> d_faceFluxBackflowBetaNode;
     // The pressure increment's mean, removed after the solve (af88fd3d: the opening-flux source on the
     // matrix-free DDT path, where a single pin weakly controls the constant mode; periodic boxes).
     // Removing it shifts p^{n+1} = p^n + phi by a constant each step, so where the pressure already has
@@ -10066,7 +10069,8 @@ void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealT
                     faceFluxOutletConvectionKernel<RealType><<<int((s.nodeCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
                         s.d_faceFluxOutlet.data(), s.d_u.data(), s.d_v.data(), s.d_w.data(), s.d_outletAreaVecX.data(),
                         s.d_outletAreaVecY.data(), s.d_outletAreaVecZ.data(), s.d_node_to_dof.data(), s.d_isBdryDof.data(),
-                        s.d_diagPtr.data(), velVals, s.numOwnedDofs, s.nodeCount, s.faceFluxBackflowBeta);
+                        s.d_diagPtr.data(), velVals, s.numOwnedDofs, s.nodeCount, s.faceFluxBackflowBeta,
+                        s.d_faceFluxBackflowBetaNode.size() == s.nodeCount ? s.d_faceFluxBackflowBetaNode.data() : nullptr);
             }
             else if (s.elementCount > 0)
             {
