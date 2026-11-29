@@ -589,20 +589,22 @@ __global__ void faceFluxConvectionKernel(const KeyType* c0, const KeyType* c1, c
 // unexpected backflow at an outlet from feeding energy in, but is a momentum sink at an opening the flow
 // is meant to enter; 0 is the consistent conservative form (a pressure-driven duct is then exact). The
 // diagonal stays dominant either way: per control volume the stored flux balances, so the interior
-// outflow covers the inflow through the opening.
+// outflow covers the inflow through the opening. backflowBetaNode, when not null, is beta per node
+// (nodeCount-sized: a driver's beta per opening) in place of backflowBeta.
 template<typename RealType>
 __global__ void faceFluxOutletConvectionKernel(const uint8_t* outlet, const RealType* u, const RealType* v,
                                                const RealType* w, const RealType* Abx, const RealType* Aby,
                                                const RealType* Abz, const int* nodeToDof, const uint8_t* isBdryDof,
                                                const int* diagPtr, RealType* values, int numOwnedDofs, size_t n,
-                                               RealType backflowBeta)
+                                               RealType backflowBeta, const RealType* backflowBetaNode)
 {
     const size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
     if (i >= n || !outlet[i]) return;
     const int r = nodeToDof[i];
     if (r < 0 || r >= numOwnedDofs || isBdryDof[r]) return;
-    const RealType fb = u[i] * Abx[i] + v[i] * Aby[i] + w[i] * Abz[i];
-    values[diagPtr[r]] += fb > RealType(0) ? fb : (RealType(1) - backflowBeta) * fb;
+    const RealType beta = backflowBetaNode ? backflowBetaNode[i] : backflowBeta;
+    const RealType fb   = u[i] * Abx[i] + v[i] * Aby[i] + w[i] * Abz[i];
+    values[diagPtr[r]] += fb > RealType(0) ? fb : (RealType(1) - beta) * fb;
 }
 
 // The deferred correction of one velocity component q, as each control volume's net outflow:
