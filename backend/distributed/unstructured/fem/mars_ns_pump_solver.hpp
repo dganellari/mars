@@ -3884,6 +3884,10 @@ struct NSStepper
     PressureIncrementMean pressureIncrementMean = PressureIncrementMean::Auto;
     int pressureGauged = -1;  // pressureHasGauge's cached answer (-1: not computed yet)
     int faceFluxRcBetaPower   = 1;             // ... times (beta_L beta_R)^m on each face
+    // The bracket's smooth half (faceFluxPredictKernel): 0 1/2 (g_L + g_R) . A, weighted (the default);
+    // 1 without g's components that u** does not solve for (Dirichlet and slip nodes); 2 what u** carries,
+    // 1/2 (beta_L g_L + beta_R g_R) . A with the same components zeroed, unweighted.
+    int faceFluxRcSmoothMode  = 0;
     cstone::DeviceVector<RealType> d_faceFlux;      // [elementCount * NSCS], all local elements
     cstone::DeviceVector<RealType> d_faceFluxGradW; // G's weights per node, owner-complete
     bool faceFluxChecked      = false;
@@ -4743,8 +4747,8 @@ void initFaceFluxFromVelocity(NSStepper<KeyType, RealType, ElementTag>& s)
     faceFluxPredictKernel<KeyType, RealType, ElementTag><<<int((s.elementCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
         c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.domain.getNodeX().data(), s.domain.getNodeY().data(),
         s.domain.getNodeZ().data(), s.d_u.data(), s.d_v.data(), s.d_w.data(), s.d_u.data(), s.d_u.data(), s.d_v.data(),
-        s.d_w.data(), nullptr, s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(), RealType(0), 1,
-        s.d_faceFlux.data(), s.elementCount);
+        s.d_w.data(), nullptr, s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(), RealType(0), 1, 0,
+        nullptr, nullptr, nullptr, nullptr, s.d_faceFlux.data(), s.elementCount);
     cudaCheckError();
     cudaCheckCall(cudaDeviceSynchronize());
 }
@@ -5122,7 +5126,11 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
         if (s.rank == 0)
             std::cout << "face flux: the projection on a stored face flux (" << ElemTraits<ElementTag>::ScsPerElem
                       << " per element), Rhie-Chow scale " << s.faceFluxRcScale << " times (beta_L beta_R)^"
-                      << s.faceFluxRcBetaPower << "\n";
+                      << s.faceFluxRcBetaPower
+                      << (s.faceFluxRcSmoothMode == 1   ? ", smooth half without the fixed velocity components"
+                          : s.faceFluxRcSmoothMode == 2 ? ", smooth half as u** carries it"
+                                                        : "")
+                      << "\n";
         pt.lap("face flux");
     }
 
@@ -10507,7 +10515,11 @@ void runPressureSolveStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType 
                 wIter ? wIter : s.d_wStarStar.data(), s.d_p.data(), gpx.data(), gpy.data(), gpz.data(),
                 s.penalisedProjection ? s.d_penaltyBeta.data() : nullptr, s.d_areaVec_x.data(),
                 s.d_areaVec_y.data(), s.d_areaVec_z.data(), s.faceFluxRcScale / (invDt * rho), s.faceFluxRcBetaPower,
-                s.d_faceFlux.data(), s.elementCount);
+                s.faceFluxRcSmoothMode, s.d_isBdryNode.size() == s.nodeCount ? s.d_isBdryNode.data() : nullptr,
+                s.d_isSlipNode[0].size() == s.nodeCount ? s.d_isSlipNode[0].data() : nullptr,
+                s.d_isSlipNode[1].size() == s.nodeCount ? s.d_isSlipNode[1].data() : nullptr,
+                s.d_isSlipNode[2].size() == s.nodeCount ? s.d_isSlipNode[2].data() : nullptr, s.d_faceFlux.data(),
+                s.elementCount);
             cudaDeviceSynchronize();
         }
     }
