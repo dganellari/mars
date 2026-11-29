@@ -320,6 +320,19 @@ __global__ void faceFluxNormalizeKernel(const uint8_t* own, const RealType* w, R
 
 // F* = ubar . A - coefRC (beta_L beta_R)^m [ (grad p)^K_f . A - 1/2 (g_L + g_R) . A ], all local
 // elements (weight 1 without the penalised projection); with coefRC = 0, F* = ubar . A.
+//
+// The smooth half is meant to take out the -coefRC g p^n that u** carries, but u** carries it only on
+// the velocity components the predictor solves for: none at a Dirichlet node (wall, inlet), all but the
+// normal one at a slip node. rcSmoothMode:
+//   0: 1/2 (g_L + g_R) . A times the weight (the default);
+//   1: the same with g's fixed components zeroed (fixedAll: d_isBdryNode, fixed[a]: d_isSlipNode[a],
+//      either may be null);
+//   2: 1/2 (beta_L g'_L + beta_R g'_R) . A, g' as in 1, not weighted: what u** carries, beta the lumped
+//      share the implicit penalty leaves (1 without the penalised projection); the weight on the
+//      compact term only.
+// With 0, a face that touches a wall node gets coefRC 1/2 g_wall . A that u** never had: an explicit
+// flux up the pressure gradient. In a gap a few cells across, where most nodes are on the walls, it
+// outweighs K and p^n grows every step (LDP25 final at 1 bar, 2026-11-29).
 template<typename KeyType, typename RealType, typename ElementTag>
 __global__ void faceFluxPredictKernel(const KeyType* c0, const KeyType* c1, const KeyType* c2, const KeyType* c3,
                                       const KeyType* c4, const KeyType* c5, const KeyType* c6, const KeyType* c7,
@@ -327,7 +340,8 @@ __global__ void faceFluxPredictKernel(const KeyType* c0, const KeyType* c1, cons
                                       const RealType* v, const RealType* w, const RealType* p, const RealType* Gx,
                                       const RealType* Gy, const RealType* Gz, const RealType* beta, const RealType* Ax,
                                       const RealType* Ay, const RealType* Az, RealType coefRC, int rcBetaPower,
-                                      RealType* F, size_t numElements)
+                                      int rcSmoothMode, const uint8_t* fixedAll, const uint8_t* fixedX,
+                                      const uint8_t* fixedY, const uint8_t* fixedZ, RealType* F, size_t numElements)
 {
     const size_t e = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
     if (e >= numElements) return;
@@ -348,15 +362,37 @@ __global__ void faceFluxPredictKernel(const KeyType* c0, const KeyType* c1, cons
         if (coefRC != RealType(0))
         {
             const RealType compact = faceFluxKGradDotArea<KeyType, RealType, ElementTag>(el, p, ip, A, tg);
-            const RealType smooth  = RealType(0.5) * ((Gx[nL] + Gx[nR]) * A[0] + (Gy[nL] + Gy[nR]) * A[1] +
-                                                     (Gz[nL] + Gz[nR]) * A[2]);
+            RealType gL[3] = {Gx[nL], Gy[nL], Gz[nL]};
+            RealType gR[3] = {Gx[nR], Gy[nR], Gz[nR]};
+            if (rcSmoothMode != 0)
+            {
+                const uint8_t* fixed[3] = {fixedX, fixedY, fixedZ};
+                for (int a = 0; a < 3; ++a)
+                {
+                    if ((fixedAll && fixedAll[nL]) || (fixed[a] && fixed[a][nL])) gL[a] = RealType(0);
+                    if ((fixedAll && fixedAll[nR]) || (fixed[a] && fixed[a][nR])) gR[a] = RealType(0);
+                }
+            }
             RealType weight = RealType(1);
             if (beta)
             {
                 const RealType bb = beta[nL] * beta[nR];
                 for (int k = 0; k < rcBetaPower; ++k) weight *= bb;
             }
-            flux -= coefRC * weight * (compact - smooth);
+            if (rcSmoothMode == 2)
+            {
+                const RealType bL = beta ? beta[nL] : RealType(1), bR = beta ? beta[nR] : RealType(1);
+                const RealType carried = RealType(0.5) * ((bL * gL[0] + bR * gR[0]) * A[0] +
+                                                          (bL * gL[1] + bR * gR[1]) * A[1] +
+                                                          (bL * gL[2] + bR * gR[2]) * A[2]);
+                flux -= coefRC * (weight * compact - carried);
+            }
+            else
+            {
+                const RealType smooth = RealType(0.5) * ((gL[0] + gR[0]) * A[0] + (gL[1] + gR[1]) * A[1] +
+                                                         (gL[2] + gR[2]) * A[2]);
+                flux -= coefRC * weight * (compact - smooth);
+            }
         }
         F[f] = flux;
     }
