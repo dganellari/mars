@@ -1400,11 +1400,11 @@ int CvfemSparsityBuilder<KeyType>::buildDDTSparsityTet(
         unsigned long long sums[3] = {(unsigned long long)nnz, 0ull, 0ull};
         sums[1] = thrust::transform_reduce(
             thrust::device, thrust::make_counting_iterator<size_t>(0), thrust::make_counting_iterator<size_t>(nnz),
-            [colInd = d_colInd] __device__(size_t k) { return (unsigned long long)(k + 1) * (unsigned long long)(unsigned)colInd[k]; },
+            [colInd = d_colInd] __device__(size_t k) -> unsigned long long { return (unsigned long long)(k + 1) * (unsigned long long)(unsigned)colInd[k]; },
             0ull, thrust::plus<unsigned long long>());
         sums[2] = thrust::transform_reduce(
             thrust::device, thrust::make_counting_iterator<size_t>(0), thrust::make_counting_iterator<size_t>(numDofs),
-            [rowPtr = d_rowPtr] __device__(size_t r) { return (unsigned long long)(r + 1) * (unsigned long long)(unsigned)rowPtr[r + 1]; },
+            [rowPtr = d_rowPtr] __device__(size_t r) -> unsigned long long { return (unsigned long long)(r + 1) * (unsigned long long)(unsigned)rowPtr[r + 1]; },
             0ull, thrust::plus<unsigned long long>());
         unsigned long long total[3] = {sums[0], sums[1], sums[2]};
         int rank = 0;
