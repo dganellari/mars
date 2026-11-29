@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <string>
 #include <iostream>
+#include <iomanip>
 #include "mars_cvfem_utils.hpp"
 
 namespace mars {
@@ -1009,9 +1010,84 @@ int CvfemSparsityBuilder<KeyType>::buildDDTSparsity(
     return nnz;
 }
 
-// Tet4 DDT sparsity edge-list kernel. Same node-driven two-hop emission as
-// buildDDTEdgeListKernel, but tet has 4 corners and 6 SCS edges, so the
-// per-corner incidence is nodeFacesTet[4][3] (derived from d_tetLRSCV):
+// The distinct neighbour DOFs of node i (its 1-ring through the SCS edges), in
+// the order the elements and their faces list them; at most maxOthers, hitCap
+// set when there were more. Shared by the dense and the exact-size kernels below
+// so the two emit the same pairs.
+template<typename KeyType>
+__device__ inline int tetDDTNeighbours(
+    size_t i,
+    const KeyType* __restrict__ conn0,
+    const KeyType* __restrict__ conn1,
+    const KeyType* __restrict__ conn2,
+    const KeyType* __restrict__ conn3,
+    const KeyType* __restrict__ nodeToElemOffsets,
+    const KeyType* __restrict__ nodeToElemList,
+    const int* __restrict__ nodeToDof,
+    int maxOthers,
+    int* otherDofs,
+    bool& hitCap)
+{
+    // Local copy of the Tet4 SCS L/R pairs (same as d_tetLRSCV in
+    // mars_element_traits.hpp); kept local so this header does not depend on it.
+    const int lr_pairs[12] = {0,1, 1,2, 0,2, 0,3, 1,3, 2,3};
+    constexpr int nodeFaces[4][3] = { {0,2,3}, {0,1,4}, {1,2,5}, {3,4,5} };
+    int otherCount = 0;
+    hitCap = false;
+
+    KeyType eStart = nodeToElemOffsets[i];
+    KeyType eEnd   = nodeToElemOffsets[i + 1];
+    for (KeyType ep = eStart; ep < eEnd; ++ep)
+    {
+        KeyType e = nodeToElemList[ep];
+        KeyType en[4] = {conn0[e], conn1[e], conn2[e], conn3[e]};
+        int iLocal = -1;
+        for (int k = 0; k < 4; ++k) if (en[k] == (KeyType)i) iLocal = k;
+        if (iLocal < 0) continue;
+
+        for (int gi = 0; gi < 3; ++gi)
+        {
+            int gFace = nodeFaces[iLocal][gi];
+            int gL_local = lr_pairs[gFace * 2];
+            int gR_local = lr_pairs[gFace * 2 + 1];
+            int otherLocal = (iLocal == gL_local) ? gR_local : gL_local;
+            KeyType otherNode = en[otherLocal];
+            int otherDof = nodeToDof[otherNode];
+            if (otherDof < 0) continue;
+            bool seen = false;
+            for (int s = 0; s < otherCount; ++s)
+                if (otherDofs[s] == otherDof) { seen = true; break; }
+            if (seen) continue;
+            if (otherCount >= maxOthers) { hitCap = true; continue; } // count, do not silently break
+            otherDofs[otherCount++] = otherDof;
+        }
+    }
+    return otherCount;
+}
+
+// Node i's pairs: (i,i), (i,o), (o,i) and every (o,p) for o, p in its 1-ring,
+// (otherCount + 1)^2 of them, written from edgeListRow/Col[base].
+__device__ inline void tetDDTEmitPairs(int dofI, const int* otherDofs, int otherCount, size_t base,
+                                       int* edgeListRow, int* edgeListCol)
+{
+    size_t slot = base;
+    edgeListRow[slot] = dofI; edgeListCol[slot] = dofI; ++slot;
+    for (int s = 0; s < otherCount; ++s)
+    {
+        edgeListRow[slot] = dofI;         edgeListCol[slot] = otherDofs[s]; ++slot;
+        edgeListRow[slot] = otherDofs[s]; edgeListCol[slot] = dofI;         ++slot;
+    }
+    for (int s = 0; s < otherCount; ++s)
+        for (int t = 0; t < otherCount; ++t)
+        {
+            edgeListRow[slot] = otherDofs[s]; edgeListCol[slot] = otherDofs[t]; ++slot;
+        }
+}
+
+// Tet4 DDT sparsity edge-list kernel, DENSE scratch (MARS_DDT_TET_DENSE=1, the
+// layout before 2026-11-29): (cap+1)^2 slots per node, -1 where unused. Same
+// node-driven two-hop emission as buildDDTEdgeListKernel, but tet has 4 corners
+// and 6 SCS edges, so the per-corner incidence is nodeFacesTet[4][3]:
 //   face: 0(0,1) 1(1,2) 2(0,2) 3(0,3) 4(1,3) 5(2,3)
 //   node0 -> faces {0,2,3}, node1 -> {0,1,4}, node2 -> {1,2,5}, node3 -> {3,4,5}
 // This MUST stay in lock-step with the assembleDDTPerNodeKernelTet enumeration
@@ -1046,76 +1122,106 @@ __global__ void buildDDTEdgeListKernelTet(
 
     if (dofI < 0) return; // orphan/ghost-only node with no owned DOF
 
-    // Local copy of the Tet4 SCS L/R pairs (same as d_tetLRSCV in
-    // mars_element_traits.hpp); kept local so this header does not depend on
-    // that constant, matching buildSparsityEdgeListKernelTet below.
-    const int lr_pairs[12] = {0,1, 1,2, 0,2, 0,3, 1,3, 2,3};
-    constexpr int nodeFaces[4][3] = { {0,2,3}, {0,1,4}, {1,2,5}, {3,4,5} };
-
     // Distinct neighbour DOFs (the node's 1-ring). REAL unstructured tet
-    // interior nodes reach valence 40-70+ (tets are high-valence); the old
-    // cap of 48 SILENTLY dropped neighbours past 48 -> the A_fem sparsity lost
-    // columns -> near-singular operator. The cap below MUST equal kMaxOthers in
-    // buildDDTSparsityTet so the (cap+1)^2 slot budget matches. Overflow is now
+    // interior nodes reach valence 40-70+; the cap below MUST equal kMaxOthers
+    // in buildDDTSparsityTet so the (cap+1)^2 slot budget matches. Overflow is
     // counted (not silent) and reported by the caller.
     constexpr int MAX_OTHERS = MARS_DDT_TET_MAX_OTHERS;
     int otherDofs[MAX_OTHERS];
-    int otherCount = 0;
     bool hitCap = false;
-
-    KeyType eStart = nodeToElemOffsets[i];
-    KeyType eEnd   = nodeToElemOffsets[i + 1];
-    for (KeyType ep = eStart; ep < eEnd; ++ep)
-    {
-        KeyType e = nodeToElemList[ep];
-        KeyType en[4] = {conn0[e], conn1[e], conn2[e], conn3[e]};
-        int iLocal = -1;
-        for (int k = 0; k < 4; ++k) if (en[k] == (KeyType)i) iLocal = k;
-        if (iLocal < 0) continue;
-
-        for (int gi = 0; gi < 3; ++gi)
-        {
-            int gFace = nodeFaces[iLocal][gi];
-            int gL_local = lr_pairs[gFace * 2];
-            int gR_local = lr_pairs[gFace * 2 + 1];
-            int otherLocal = (iLocal == gL_local) ? gR_local : gL_local;
-            KeyType otherNode = en[otherLocal];
-            int otherDof = nodeToDof[otherNode];
-            if (otherDof < 0) continue;
-            bool seen = false;
-            for (int s = 0; s < otherCount; ++s)
-                if (otherDofs[s] == otherDof) { seen = true; break; }
-            if (seen) continue;
-            if (otherCount >= maxOthers) { hitCap = true; continue; } // count, do not silently break
-            otherDofs[otherCount++] = otherDof;
-        }
-    }
-
-    // Report overflow so a too-small cap can never again silently produce an
-    // incomplete (near-singular) A_fem. otherCount is the realized 1-ring valence
-    // (clamped at the cap); track its max across nodes for the cap-raise hint.
+    int otherCount = tetDDTNeighbours(i, conn0, conn1, conn2, conn3, nodeToElemOffsets, nodeToElemList,
+                                      nodeToDof, maxOthers, otherDofs, hitCap);
     if (hitCap) atomicAdd(&overflowCount[0], 1);
     atomicMax(&overflowCount[1], otherCount);
+    tetDDTEmitPairs(dofI, otherDofs, otherCount, base, edgeListRow, edgeListCol);
+}
 
-    int slot = 0;
-    auto emit = [&](int r, int c) {
-        if (slot < maxEdgesPerNode)
-        {
-            edgeListRow[base + slot] = r;
-            edgeListCol[base + slot] = c;
-            ++slot;
-        }
-    };
+// Exact-size scratch, pass 1: node i's pair count, (otherCount + 1)^2 (0 for a
+// node without a DOF), and the neighbour-cap statistics.
+template<typename KeyType>
+__global__ void countDDTPairsKernelTet(
+    const KeyType* __restrict__ conn0,
+    const KeyType* __restrict__ conn1,
+    const KeyType* __restrict__ conn2,
+    const KeyType* __restrict__ conn3,
+    const KeyType* __restrict__ nodeToElemOffsets,
+    const KeyType* __restrict__ nodeToElemList,
+    const int* __restrict__ nodeToDof,
+    size_t numNodes,
+    size_t* pairCount,
+    int* overflowCount,
+    int maxOthers)
+{
+    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= numNodes) return;
+    pairCount[i] = 0;
+    if (nodeToDof[i] < 0) return;
+    int otherDofs[MARS_DDT_TET_MAX_OTHERS];
+    bool hitCap = false;
+    int otherCount = tetDDTNeighbours(i, conn0, conn1, conn2, conn3, nodeToElemOffsets, nodeToElemList,
+                                      nodeToDof, maxOthers, otherDofs, hitCap);
+    if (hitCap) atomicAdd(&overflowCount[0], 1);
+    atomicMax(&overflowCount[1], otherCount);
+    pairCount[i] = size_t(otherCount + 1) * size_t(otherCount + 1);
+}
 
-    emit(dofI, dofI);
-    for (int s = 0; s < otherCount; ++s)
+// Exact-size scratch, pass 2: node i's pairs from pairOffset[i] (the exclusive
+// scan of pass 1), in the dense kernel's order.
+template<typename KeyType>
+__global__ void emitDDTPairsKernelTet(
+    const KeyType* __restrict__ conn0,
+    const KeyType* __restrict__ conn1,
+    const KeyType* __restrict__ conn2,
+    const KeyType* __restrict__ conn3,
+    const KeyType* __restrict__ nodeToElemOffsets,
+    const KeyType* __restrict__ nodeToElemList,
+    const int* __restrict__ nodeToDof,
+    size_t numNodes,
+    const size_t* __restrict__ pairOffset,
+    int* edgeListRow,
+    int* edgeListCol,
+    int maxOthers)
+{
+    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= numNodes) return;
+    int dofI = nodeToDof[i];
+    if (dofI < 0) return;
+    int otherDofs[MARS_DDT_TET_MAX_OTHERS];
+    bool hitCap = false;
+    int otherCount = tetDDTNeighbours(i, conn0, conn1, conn2, conn3, nodeToElemOffsets, nodeToElemList,
+                                      nodeToDof, maxOthers, otherDofs, hitCap);
+    tetDDTEmitPairs(dofI, otherDofs, otherCount, pairOffset[i], edgeListRow, edgeListCol);
+}
+
+// Setup memory probe (MARS_SETUP_MEM=1): the GPU memory in use, the maximum over
+// the ranks, printed on rank 0 with the label. Collective when MPI is up: every
+// rank must call it at the same point.
+inline void setupMemProbe(const std::string& label, double extraGiB = -1.0)
+{
+    if (std::getenv("MARS_SETUP_MEM") == nullptr) return;
+    cudaDeviceSynchronize();
+    size_t freeB = 0, totalB = 0;
+    cudaMemGetInfo(&freeB, &totalB);
+    double used = double(totalB - freeB) / double(1ull << 30), maxUsed = used, maxExtra = extraGiB;
+    int rank = 0;
+#ifdef MARS_ENABLE_MPI
+    int mpiInit = 0;
+    MPI_Initialized(&mpiInit);
+    if (mpiInit)
     {
-        emit(dofI, otherDofs[s]);
-        emit(otherDofs[s], dofI);
+        MPI_Allreduce(&used, &maxUsed, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&extraGiB, &maxExtra, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     }
-    for (int s = 0; s < otherCount; ++s)
-        for (int t = 0; t < otherCount; ++t)
-            emit(otherDofs[s], otherDofs[t]);
+#endif
+    if (rank == 0)
+    {
+        std::cout << "  [setup-mem] " << std::left << std::setw(52) << label << std::right << std::fixed
+                  << std::setprecision(2) << std::setw(8) << maxUsed << " GiB in use (max over ranks, of "
+                  << double(totalB) / double(1ull << 30) << ")";
+        if (maxExtra >= 0) std::cout << ", " << maxExtra << " GiB transient";
+        std::cout << "\n" << std::defaultfloat << std::flush;
+    }
 }
 
 template<typename KeyType>
@@ -1136,16 +1242,19 @@ int CvfemSparsityBuilder<KeyType>::buildDDTSparsityTet(
     cudaStream_t stream)
 {
     (void)numElements; // not needed -- node->element CSR encodes it
-    // Distinct-neighbour cap for the 1-ring. MUST equal MAX_OTHERS in
-    // buildDDTEdgeListKernelTet (the kernel writes the dense (cap+1)^2 candidate
-    // pairs, deduped by the sort+unique below). Shared via the macro so the two
-    // can never drift. Real tet valence can hit 40-70+; see the macro comment.
+    // Distinct-neighbour cap for the 1-ring, shared by the kernels via the macro.
+    // Real tet valence can hit 40-70+; see the macro comment.
     constexpr int kMaxOthers       = MARS_DDT_TET_MAX_OTHERS;
     constexpr int kMaxEdgesPerNode = (kMaxOthers + 1) * (kMaxOthers + 1);
-    size_t numEdges = numNodes * size_t(kMaxEdgesPerNode);
 
-    thrust::device_vector<int> d_edgeRow(numEdges);
-    thrust::device_vector<int> d_edgeCol(numEdges);
+    // The candidate pairs, deduped by the sort+unique below. Since 2026-11-29
+    // the scratch is sized exactly: a counting pass, a scan, then the pairs,
+    // sum_i (k_i+1)^2 of them (k_i the node's realized 1-ring valence, typically
+    // 13-30) instead of (cap+1)^2 = 9409 per node, the 75 KB per local node that
+    // ran large graded meshes out of GPU memory. The same pairs in the same
+    // order, so the CSR is bitwise the same. MARS_DDT_TET_DENSE=1 restores the
+    // dense scratch (for comparison).
+    const bool dense = std::getenv("MARS_DDT_TET_DENSE") != nullptr;
 
     // Overflow counter: [0]=#nodes whose realized 1-ring hit the cap (columns
     // dropped -> incomplete A_fem rows), [1]=max realized valence seen. Reported
@@ -1154,14 +1263,47 @@ int CvfemSparsityBuilder<KeyType>::buildDDTSparsityTet(
 
     int blockSize = 256;
     int numBlocks = (numNodes + blockSize - 1) / blockSize;
-    buildDDTEdgeListKernelTet<<<numBlocks, blockSize, 0, stream>>>(
-        d_conn0, d_conn1, d_conn2, d_conn3,
-        d_nodeToElemOffsets, d_nodeToElemList,
-        d_nodeToDof, numNodes, kMaxEdgesPerNode,
-        thrust::raw_pointer_cast(d_edgeRow.data()),
-        thrust::raw_pointer_cast(d_edgeCol.data()),
-        thrust::raw_pointer_cast(d_overflow.data()),
-        kMaxOthers);
+    thrust::device_vector<int> d_edgeRow;
+    thrust::device_vector<int> d_edgeCol;
+    setupMemProbe(dense ? "tet DDT sparsity: before the dense scratch" : "tet DDT sparsity: before the exact scratch");
+    if (dense)
+    {
+        size_t numEdges = numNodes * size_t(kMaxEdgesPerNode);
+        d_edgeRow.resize(numEdges);
+        d_edgeCol.resize(numEdges);
+        if (numNodes > 0)
+            buildDDTEdgeListKernelTet<<<numBlocks, blockSize, 0, stream>>>(
+                d_conn0, d_conn1, d_conn2, d_conn3,
+                d_nodeToElemOffsets, d_nodeToElemList,
+                d_nodeToDof, numNodes, kMaxEdgesPerNode,
+                thrust::raw_pointer_cast(d_edgeRow.data()),
+                thrust::raw_pointer_cast(d_edgeCol.data()),
+                thrust::raw_pointer_cast(d_overflow.data()),
+                kMaxOthers);
+    }
+    else
+    {
+        thrust::device_vector<size_t> d_pairOffset(numNodes + 1, 0);
+        if (numNodes > 0)
+            countDDTPairsKernelTet<<<numBlocks, blockSize, 0, stream>>>(
+                d_conn0, d_conn1, d_conn2, d_conn3,
+                d_nodeToElemOffsets, d_nodeToElemList, d_nodeToDof, numNodes,
+                thrust::raw_pointer_cast(d_pairOffset.data()),
+                thrust::raw_pointer_cast(d_overflow.data()), kMaxOthers);
+        thrust::exclusive_scan(thrust::device, d_pairOffset.begin(), d_pairOffset.end(), d_pairOffset.begin());
+        size_t numEdges = d_pairOffset[numNodes];
+        d_edgeRow.resize(numEdges);
+        d_edgeCol.resize(numEdges);
+        if (numNodes > 0)
+            emitDDTPairsKernelTet<<<numBlocks, blockSize, 0, stream>>>(
+                d_conn0, d_conn1, d_conn2, d_conn3,
+                d_nodeToElemOffsets, d_nodeToElemList, d_nodeToDof, numNodes,
+                thrust::raw_pointer_cast(d_pairOffset.data()),
+                thrust::raw_pointer_cast(d_edgeRow.data()),
+                thrust::raw_pointer_cast(d_edgeCol.data()), kMaxOthers);
+    }
+    setupMemProbe(dense ? "tet DDT sparsity: dense scratch filled" : "tet DDT sparsity: exact scratch filled",
+                  double(d_edgeRow.size()) * 2 * sizeof(int) / double(1ull << 30));
 
     // Read + report overflow. Only the colInd pass (d_colInd != nullptr) prints,
     // so the two-call rowPtr-then-colInd setup logs once. The rank guard uses
@@ -1191,16 +1333,19 @@ int CvfemSparsityBuilder<KeyType>::buildDDTSparsityTet(
         }
     }
 
-    auto new_end = thrust::remove_if(
-        thrust::device,
-        thrust::make_zip_iterator(thrust::make_tuple(d_edgeRow.begin(), d_edgeCol.begin())),
-        thrust::make_zip_iterator(thrust::make_tuple(d_edgeRow.end(), d_edgeCol.end())),
-        [] __device__(const thrust::tuple<int, int>& t) { return thrust::get<0>(t) < 0; });
+    if (dense)
+    {
+        auto new_end = thrust::remove_if(
+            thrust::device,
+            thrust::make_zip_iterator(thrust::make_tuple(d_edgeRow.begin(), d_edgeCol.begin())),
+            thrust::make_zip_iterator(thrust::make_tuple(d_edgeRow.end(), d_edgeCol.end())),
+            [] __device__(const thrust::tuple<int, int>& t) { return thrust::get<0>(t) < 0; });
 
-    size_t validEntries = thrust::distance(
-        thrust::make_zip_iterator(thrust::make_tuple(d_edgeRow.begin(), d_edgeCol.begin())), new_end);
-    d_edgeRow.resize(validEntries);
-    d_edgeCol.resize(validEntries);
+        size_t validEntries = thrust::distance(
+            thrust::make_zip_iterator(thrust::make_tuple(d_edgeRow.begin(), d_edgeCol.begin())), new_end);
+        d_edgeRow.resize(validEntries);
+        d_edgeCol.resize(validEntries);
+    }
 
     thrust::sort(
         thrust::device,
@@ -1216,6 +1361,7 @@ int CvfemSparsityBuilder<KeyType>::buildDDTSparsityTet(
         thrust::make_zip_iterator(thrust::make_tuple(d_edgeRow.begin(), d_edgeCol.begin())), unique_end);
     d_edgeRow.resize(nnz);
     d_edgeCol.resize(nnz);
+    setupMemProbe("tet DDT sparsity: sorted and deduped");
 
     thrust::device_vector<int> d_rowCounts(numDofs, 0);
     thrust::for_each(
