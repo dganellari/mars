@@ -102,6 +102,7 @@ struct PhaseTimer
         auto t1 = clk::now();
         float ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
         phases.emplace_back(name, ms);
+        if (sync) setupMemProbe("after " + name);  // MARS_SETUP_MEM=1
         t0 = t1;
         int worldRank = 0;
         if (liveRank >= 0)
