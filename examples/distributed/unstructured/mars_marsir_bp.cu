@@ -30,7 +30,8 @@
 //
 // --dss-ptx <dss_p{p}_sm90.ptx>: the DSS MARSIR generates from mir.dss
 // (marsir-mlir/test/dss_gpu_pipeline.py p; same bits as the hand gather, so the same
-// history) instead of the hand dss<P>.
+// history) instead of the hand dss<P>. Distributed runs use the same halo exchange.
+// --amg-dss-ptx <dss_p1_sm90.ptx> selects the gather into and out of the assembled AMG rows.
 //
 // --block B: the elements are stored in blocks of B^3 (B divides ne), block after block,
 // lexicographic inside a block (the default B = ne is the plain lexicographic cube).
@@ -111,7 +112,7 @@
 // gives the same bits on any rank count and the global sums differ by rounding, so with
 // DSS-Jacobi, or the V-cycle with Chebyshev on p = 1, the history must match one rank to
 // rounding. BoomerAMG coarsens each partition differently: its iterations may differ a
-// little. --block, --rotate, --block-dss and --dss-ptx are for one rank.
+// little. --block, --rotate and --block-dss are for one rank.
 //
 // Run: mars_marsir_bp --ptx-dir <marsir-mlir/generated> --spec bp3 --p 3 [--ne 32]
 //                     [--deform 0.05] [--stretch s] [--tol 1e-10] [--true-tol 1e-10] [--maxit 2000] [--reps 20] [--dss-ptx file]
@@ -127,6 +128,9 @@
 #include "backend/distributed/unstructured/solvers/mars_cellwise_block_dss.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cellwise_fcg.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cellwise_pmg.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include "backend/distributed/unstructured/marsir/mars_marsir_pmg.hpp"
+#endif
 #include "backend/distributed/unstructured/solvers/mars_cellwise_lines.hpp"
 #include "backend/distributed/unstructured/marsir/mars_marsir_lines.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cellwise_topology.hpp"
@@ -513,11 +517,11 @@ __global__ void difference_kernel(double* __restrict__ out, const double* __rest
     out[t] = isfinite(d) ? fabs(d) : INFINITY;   // the maximum reduction must not drop a NaN
 }
 
-__global__ void random_kernel(double* __restrict__ v, long long n)
+__global__ void random_kernel(double* __restrict__ v, long long n, unsigned rank)
 {
     const long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
-    unsigned long long h = (unsigned long long)t * 0x9E3779B97F4A7C15ull;
+    unsigned long long h = ((unsigned long long)t ^ ((unsigned long long)rank << 32)) * 0x9E3779B97F4A7C15ull;
     h ^= h >> 31;
     h *= 0xBF58476D1CE4E5B9ull;
     h ^= h >> 29;
@@ -930,7 +934,7 @@ double counted_norm(const double* v, const cellwise::UnstructuredTopology& T, cu
 struct Options {
     std::string heat_case, export_prefix;
     SliceWindow slice_window{-0.55, 1.25, -0.30, 0.30, 0.45, nullptr};
-    std::string ptx_dir, spec = "bp3", dss_ptx, block_dss;   // block_dss: "", "passes" or "nodes"
+    std::string ptx_dir, spec = "bp3", dss_ptx, amg_dss_ptx, block_dss;   // block_dss: "", "passes" or "nodes"
     // (2,2) smoothing and 3 AMG cycles: the fastest measured at equal accuracy at p = 3 and 7,
     // about 1% from the best at p = 1 (docs/design/cellwise_bp_fcg.md).
     int p = 3, ne = 32, maxit = 2000, reps = 20, block = 0, pre = 2, post = 2, coarse = 100, amg_cycles = 3;
@@ -946,6 +950,7 @@ struct Options {
     bool rotate = false, mg = false, amg = false, amg_print = false, profile = false, p1_matrix_free = false;
     bool domain = false;         // --mesh through ElementDomain instead of the Morton chunks
     bool p1_assembled = false;   // set from the others after parsing
+    bool pmg_ptx = false;
     bool lines_ptx = false;      // --smoother lines with the MARSIR-generated passes
     std::string lines_update = "full";   // --lines-update full|requested
     std::string lines_residual = "full";   // --lines-residual full|summed
@@ -962,7 +967,7 @@ struct Options {
 bool h_configuration(const Options& o)
 {
     return o.mg && o.amg && (o.p == 3 || o.p == 7) && o.spec == "bp3" && o.mesh.empty() &&
-           !o.block && !o.rotate && o.block_dss.empty() && o.dss_ptx.empty() &&
+           !o.block && !o.rotate && o.block_dss.empty() &&
            o.smoother == "jacobi" && o.cheb_interval == "mars" && o.pre == 2 && o.post == 2;
 }
 
@@ -1093,18 +1098,34 @@ int run(const Options& o)
                                                                  std::to_string(Bk) + MARS_MARSIR_KERNEL_SUFFIX,
                                                              P, Bk)
                                    : nullptr);
-    auto dss = [&topo, &skeleton, &skeleton_topo, gen = dss_gen.get(), bgen = block_gen.get(), E, Bk, h,
+    auto dss = [&topo, &skeleton, &skeleton_topo, gen = dss_gen.get(), bgen = block_gen.get(), Bk, h,
                 block = !o.block_dss.empty(), nodes = o.block_dss != "passes"](const double* in, double* out,
                                                                                  cudaStream_t st) {
         if (bgen) bgen->run(in, out, skeleton_topo, st);
         else if (block) block_dss<P>(Bk, in, out, skeleton, nodes, st);
-        else if (gen) gen->run(in, nullptr, out, topo, cellwise::ElementList{nullptr, E}, st);
+        else if (gen) gen->gather(in, out, topo, h, st);
         else cellwise::dss<P>(in, out, topo, h, st);
     };
+    long long gather_differences = 0;
+    if (dss_gen) {
+        if (N > 0) random_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(y), N, dec.rank);
+        BP_CK(cudaGetLastError());
+        BP_CK(cudaMemsetAsync(raw(q), 0xff, N * sizeof(double), stream));
+        cellwise::dss<P>(raw(y), raw(r), topo, h, stream);
+        dss(raw(y), raw(q), stream);
+        const double* reference = raw(r);
+        const double* candidate = raw(q);
+        const auto first = thrust::make_counting_iterator(0LL);
+        gather_differences = thrust::count_if(gpuPar.on(stream), first, first + N,
+            [reference, candidate] __device__(long long i) {
+                return !isfinite(candidate[i]) || __double_as_longlong(reference[i]) != __double_as_longlong(candidate[i]);
+            });
+        MARS_CELLWISE_MPI(MPI_Allreduce(MPI_IN_PLACE, &gather_differences, 1, MPI_LONG_LONG_INT, MPI_SUM, MPI_COMM_WORLD));
+    }
     // The block DSS against the hand gather on a random vector.
     double block_err = 0.0, block_scale = 0.0;
     if (!o.block_dss.empty()) {
-        random_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(y), N);
+        random_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(y), N, 0);
         cellwise::dss<P>(raw(y), raw(r), topo, nullptr, stream);
         dss(raw(y), raw(q), stream);
         difference_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(z), raw(r), raw(q), N);
@@ -1131,7 +1152,7 @@ int run(const Options& o)
     // max |A v|: relative to A u, which shrinks like h^2 while the rounding shrinks like h,
     // they tightened as the mesh was refined.
     apply(raw(ones), raw(y), stream);
-    random_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(x), N);
+    random_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(x), N, 0);
     BP_CK(cudaGetLastError());
     apply(raw(x), raw(z), stream);
     BP_CK(cudaStreamSynchronize(stream));
@@ -1247,11 +1268,23 @@ int run(const Options& o)
     using LevelApply = std::function<void(const double*, double*, cudaStream_t)>;
     using Multigrid = cellwise::PMultigrid<LevelApply>;
     std::unique_ptr<Bp3Level> L3, L1;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    std::unique_ptr<marsir::GalerkinPmgPtx> generated_stages;
+#endif
     std::unique_ptr<Multigrid> mg;
     // Host time in the BoomerAMG setup and solves (a solve with its two p = 1 DSS),
     // synchronized at both ends; the solve synchronizes inside anyway.
     double coarse_s = 0.0, amg_setup_ms = 0.0;
 #ifdef MARS_ENABLE_HYPRE
+    std::unique_ptr<marsir::DssPtx> amg_dss;
+    cellwise::P1Amg::Gather bottom_gather = cellwise::dss<1>;
+    if (!o.amg_dss_ptx.empty()) {
+        amg_dss = std::make_unique<marsir::DssPtx>(o.amg_dss_ptx, 1);
+        bottom_gather = [&amg_dss](const double* in, double* out, const cellwise::UnstructuredTopology& t,
+                                   cellwise::UnstructuredHalo* halo, cudaStream_t st) {
+            amg_dss->gather(in, out, t, halo, st);
+        };
+    }
     std::unique_ptr<cellwise::P1Amg> amg;
     std::unique_ptr<bp3_h::Hierarchy> hmg;
     auto coarse = [&](const double* in, double* out) {
@@ -1307,6 +1340,12 @@ int run(const Options& o)
             mg = std::make_unique<Multigrid>(P, level_apply, level_elem, topo,
                                              std::array<cellwise::UnstructuredHalo*, 3>{P == 7 ? h : nullptr, h3, h1},
                                              d_gid, o.pre, o.post, o.coarse, MPI_COMM_WORLD, stream, interval);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+            if (o.pmg_ptx) {
+                generated_stages = std::make_unique<marsir::GalerkinPmgPtx>(o.ptx_dir, topo, level_apply);
+                mg->set_kernels(generated_stages.get());
+            }
+#endif
             if (o.smoother == "lines") {
                 // The element lines of the rank's own elements: corners from the device geometry,
                 // vertex ids from the file or the lattice.
@@ -1430,9 +1469,9 @@ int run(const Options& o)
             const cellwise::AmgSettings settings{
                 o.amg_theta, o.amg_agg, o.amg_coarse_size, o.amg_print, o.consolidate_rows};
             if (o.h_levels)
-                hmg = std::make_unique<bp3_h::Hierarchy>(dec, topo, h1, apply1, o.h_levels, o.amg_cycles, settings, stream);
+                hmg = std::make_unique<bp3_h::Hierarchy>(dec, topo, h1, apply1, o.h_levels, o.amg_cycles, settings, stream, bottom_gather);
             else
-                amg = std::make_unique<cellwise::P1Amg>(topo, apply1, h1, MPI_COMM_WORLD, stream, o.amg_cycles, settings);
+                amg = std::make_unique<cellwise::P1Amg>(topo, apply1, h1, MPI_COMM_WORLD, stream, o.amg_cycles, settings, bottom_gather);
             BP_CK(cudaStreamSynchronize(stream));
             amg_setup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count();
             if (mg) mg->set_coarse_solve(coarse);
@@ -1621,7 +1660,7 @@ int run(const Options& o)
     const bool accurate = std::isfinite(true_rel) && true_rel <= o.true_tol;
     const bool pass = converged && accurate && heat_pass && std::fabs(oracle_err) <= 1e-12 * oracle_scale &&
                       (bp3 ? max1 <= 1e-12 * maxv : std::fabs(sum1 * o.stretch - 1.0) <= 1e-12) && (thermal || pde || err <= 1e-8 * umax) &&
-                      block_err <= 1e-13 * block_scale && block_bits == 0;
+                      block_err <= 1e-13 * block_scale && block_bits == 0 && gather_differences == 0;
 
     if (root) {
         if (meshed) {
@@ -1649,6 +1688,8 @@ int run(const Options& o)
         if (!o.block_dss.empty())
             printf("  block DSS (%s) vs hand gather, random vector: max diff %.1e of max %.1e\n", o.block_dss.c_str(),
                    block_err, block_scale);
+        if (dss_gen) printf("  generated DSS vs hand: %lld differing copies across all ranks\n", gather_differences);
+        if (!o.amg_dss_ptx.empty()) printf("  AMG row gather and correction use generated degree-one DSS\n");
         if (block_gen) printf("  generated vs hand block nodes: %lld copies differ in their bits\n", block_bits);
         if (bp3)
             printf("  BP3 applied to 1: max %.1e (of max %.1e for a random v)\n", max1, maxv);
@@ -1662,6 +1703,7 @@ int run(const Options& o)
                    o.amg ? o.amg_cycles : o.coarse, lmax[0], lmax[1], lmax[2], setup_ms);
         if (o.mg && o.cheb_interval == "mfem" && P > 1)
             printf("  Chebyshev interval MFEM's: [0.3, 1.2] lmax, 10 power steps\n");
+        if (o.pmg_ptx) printf("  polynomial transfers and default Chebyshev updates use generated PMG stages\n");
         if (o.lines_ptx) printf("  node-line passes generated by MARSIR (lines_p*_sm90.ptx)\n");
         for (const LineSizes& ls : line_sizes)
             printf("  smoother at p=%d: node lines, %.0f element lines (longest %.0f), %.0f blocks of %.1f nodes on "
@@ -1788,6 +1830,11 @@ int main(int argc, char** argv)
             continue;
         }
 #endif
+        if (!strcmp(argv[i], "--pmg-ptx")) {
+            o.pmg_ptx = true;
+            --i;
+            continue;
+        }
         if (!strcmp(argv[i], "--lines-ptx")) {
             o.lines_ptx = true;
             --i;
@@ -1842,6 +1889,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--power-steps")) o.power_steps = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--rhs")) o.rhs = argv[i + 1];
         else if (!strcmp(argv[i], "--mesh")) o.mesh = argv[i + 1];
+        else if (!strcmp(argv[i], "--amg-dss-ptx")) o.amg_dss_ptx = argv[i + 1];
         else if (!strcmp(argv[i], "--dss-ptx")) o.dss_ptx = argv[i + 1];
         else if (!strcmp(argv[i], "--block")) o.block = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--block-dss")) o.block_dss = argv[i + 1];
@@ -1870,8 +1918,9 @@ int main(int argc, char** argv)
     if (!error && o.spec != "bp1" && o.spec != "bp3" && o.spec != "bp1_tri" && o.spec != "bp3_tri")
         error = "--spec is bp1, bp3, bp1_tri or bp3_tri";
     if (!error && o.p != 1 && o.p != 3 && o.p != 7) error = "--p is 1, 3 or 7 (the generated degrees)";
-    if (!error && ranks > 1 && (o.block || o.rotate || !o.block_dss.empty() || !o.dss_ptx.empty()))
-        error = "--block, --rotate, --block-dss and --dss-ptx are for one rank";
+    if (!error && ranks > 1 && (o.block || o.rotate || !o.block_dss.empty()))
+        error = "--block, --rotate and --block-dss are for one rank";
+    if (!error && !o.amg_dss_ptx.empty() && !(o.mg && o.amg)) error = "--amg-dss-ptx requires --mg --amg";
     if (!error && (o.block < 0 || (o.block && o.ne % o.block))) error = "--block must divide --ne";
     if (!error && o.mg && o.spec.rfind("bp3", 0) != 0) error = "--mg is for bp3 and bp3_tri";
     if (!error && o.amg && !o.mg) error = "--amg goes with --mg";
@@ -1931,6 +1980,10 @@ int main(int argc, char** argv)
     if (!error && o.cheb_interval != "mars" && o.cheb_interval != "mfem") error = "--cheb-interval is mars or mfem";
     if (!error && o.smoother != "jacobi" && o.smoother != "lines") error = "--smoother is jacobi or lines";
     if (!error && o.power_steps < 0) error = "--power-steps must not be negative";
+    if (!error && o.pmg_ptx && (!o.mg || o.p == 1)) error = "--pmg-ptx requires polynomial multigrid at p=3 or p=7";
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    if (!error && o.pmg_ptx) error = "--pmg-ptx requires the CUDA PMG module";
+#endif
     if (!error && o.lines_ptx && o.smoother != "lines") error = "--lines-ptx goes with --smoother lines";
     if (!error && o.lines_update != "full" && o.lines_update != "requested")
         error = "--lines-update is full or requested";
@@ -1983,7 +2036,7 @@ int main(int argc, char** argv)
     if (error) {
         if (rank == 0)
             fprintf(stderr, "%s\nusage: %s --ptx-dir <dir> --spec bp1|bp3|bp1_tri|bp3_tri --p 1|3|7 [--ne N] [--deform a] [--stretch s] [--tol t] [--true-tol t] "
-                            "[--h-levels -1|0|1|2|3] [--maxit k] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
+                            "[--h-levels -1|0|1|2|3] [--maxit k] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--amg-dss-ptx file] [--pmg-ptx] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
         MPI_Finalize();
         return 1;
     }

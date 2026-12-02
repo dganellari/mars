@@ -36,6 +36,7 @@
 #endif
 
 #include <functional>
+#include <utility>
 #include <span>
 #include <vector>
 
@@ -166,6 +167,8 @@ public:
     // y = A u at p = 1 on the local elements, for the element matrices.
     using Apply1 = std::function<void(const double*, double*, cudaStream_t)>;
 
+    using Gather = std::function<void(const double*, double*, const UnstructuredTopology&, UnstructuredHalo*, cudaStream_t)>;
+
     // G1, M1: the p = 1 CVFEM metric and matrices; halo1: the p = 1 exchange (null on one
     // rank); cycles: V-cycles per coarse solve.
     P1Amg(const UnstructuredTopology& T, const double* G1, const CvfemMatrices<1>& M1, UnstructuredHalo* halo1,
@@ -180,8 +183,8 @@ public:
     // Any p = 1 operator (e.g. the BP3 Galerkin form), symmetric for BoomerAMG's V-cycle
     // to be a symmetric preconditioner.
     P1Amg(const UnstructuredTopology& T, const Apply1& apply1, UnstructuredHalo* halo1, MPI_Comm comm,
-          cudaStream_t stream, int cycles = 1, const AmgSettings& settings = {})
-        : T_(T), halo_(halo1), stream_(stream), y_(T.local * 8), v_(T.local * 8)
+          cudaStream_t stream, int cycles = 1, const AmgSettings& settings = {}, Gather gather = dss<1>)
+        : T_(T), halo_(halo1), stream_(stream), gather_(std::move(gather)), y_(T.local * 8), v_(T.local * 8)
     {
         using namespace amg_detail;
         int rank = 0;
@@ -207,10 +210,10 @@ public:
         thrust::device_vector<double> number(n), owner(n);
         MARS_CELLWISE_CK(cudaMemsetAsync(raw(y_), 0, n * sizeof(double), stream_));
         if (rows_ > 0) number_kernel<<<blocks(rows_), kThreads, 0, stream_>>>(raw(copy_), rows_, first_, raw(y_));
-        dss<1>(raw(y_), raw(number), T_, halo_, stream_);
+        gather_(raw(y_), raw(number), T_, halo_, stream_);
         MARS_CELLWISE_CK(cudaMemsetAsync(raw(y_), 0, n * sizeof(double), stream_));
         if (rows_ > 0) owner_kernel<<<blocks(rows_), kThreads, 0, stream_>>>(raw(copy_), rows_, rank, raw(y_));
-        dss<1>(raw(y_), raw(owner), T_, halo_, stream_);
+        gather_(raw(y_), raw(owner), T_, halo_, stream_);
 
         // The element matrices, one column per unit vector.
         thrust::device_vector<double> columns(8 * n);
@@ -322,7 +325,7 @@ public:
     void solve(const double* b1, double* x1) const
     {
         using namespace amg_detail;
-        dss<1>(b1, raw(y_), T_, halo_, stream_);   // the assembled residual on every copy
+        gather_(b1, raw(y_), T_, halo_, stream_);   // the assembled residual on every copy
         if (rows_ > 0)
             gather_kernel<<<blocks(rows_), kThreads, 0, stream_>>>(raw(y_), raw(copy_), rows_, data(f_));
         MARS_CELLWISE_CK(cudaGetLastError());
@@ -334,7 +337,7 @@ public:
         if (rows_ > 0)
             scatter_kernel<<<blocks(rows_), kThreads, 0, stream_>>>(data(u_), raw(copy_), rows_, raw(v_));
         MARS_CELLWISE_CK(cudaGetLastError());
-        dss<1>(raw(v_), x1, T_, halo_, stream_);
+        gather_(raw(v_), x1, T_, halo_, stream_);
     }
 
     // MFEM's p = 1 path: CG on the assembled matrix itself, on this rank's rows (its free
@@ -345,7 +348,7 @@ public:
     void to_rows(const double* raw_cellwise, double* rows) const
     {
         using namespace amg_detail;
-        dss<1>(raw_cellwise, raw(y_), T_, halo_, stream_);
+        gather_(raw_cellwise, raw(y_), T_, halo_, stream_);
         if (rows_ > 0) gather_kernel<<<blocks(rows_), kThreads, 0, stream_>>>(raw(y_), raw(copy_), rows_, rows);
         MARS_CELLWISE_CK(cudaGetLastError());
     }
@@ -356,7 +359,7 @@ public:
         MARS_CELLWISE_CK(cudaMemsetAsync(raw(v_), 0, v_.size() * sizeof(double), stream_));
         if (rows_ > 0) scatter_kernel<<<blocks(rows_), kThreads, 0, stream_>>>(rows, raw(copy_), rows_, raw(v_));
         MARS_CELLWISE_CK(cudaGetLastError());
-        dss<1>(raw(v_), cellwise, T_, halo_, stream_);
+        gather_(raw(v_), cellwise, T_, halo_, stream_);
     }
 
     // y = A x.
@@ -415,6 +418,7 @@ private:
     const UnstructuredTopology& T_;
     UnstructuredHalo* halo_;
     cudaStream_t stream_;
+    Gather gather_;
     mutable thrust::device_vector<double> y_, v_;   // scratch of the p = 1 size
     thrust::device_vector<int> copy_;                // the counting copy of every numbered vertex
     long long rows_ = 0, first_ = 0, rows_global_ = 0;

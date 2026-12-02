@@ -89,13 +89,12 @@ T* raw(thrust::device_vector<T>& v)
 
 }  // namespace pmg_detail
 
-class PmgPtx : public CellwisePtx, public cellwise::PmgKernels {
+// These sweeps depend on the nodal grids and shared-node tables. Each discretization
+// supplies its own level operator and geometry.
+class PmgStagesPtx : public CellwisePtx, public cellwise::PmgKernels {
 public:
-    // G3, G1: the p = 3 and p = 1 metrics of PMultigrid.
-    PmgPtx(const std::string& dir, const cellwise::UnstructuredTopology& T, const double* G3, const double* G1)
-        : CellwisePtx(dir + "/pmg_sm90.ptx", 7), T_(T), G3_(G3), G1_(G1),
-          op3_(dir + "/hl_cellwise_p3_sm90.ptx", 3, "laplacian_apply_p3"),
-          op1_(dir + "/hl_cellwise_p1_sm90.ptx", 1, "laplacian_apply_p1")
+    PmgStagesPtx(const std::string& dir, const cellwise::UnstructuredTopology& T)
+        : CellwisePtx(dir + "/pmg_sm90.ptx", 7), T_(T)
     {
         const char* kinds[3] = {"first0", "first", "next"};
         const int degrees[3] = {7, 3, 1};
@@ -113,18 +112,9 @@ public:
         dots_[0] = function("pmg_dots_p7_az");
         dots_[1] = function("pmg_dots_p7_zz");
         dots_[2] = function("pmg_dots_p7_az_zz");
-        op3m_ = pmg_detail::operator_matrices<double>(3);
-        op1m_ = pmg_detail::operator_matrices<double>(1);
         pmg_detail::interpolation_matrices<double, 7, 3>(i73_, i73t_);
         pmg_detail::interpolation_matrices<double, 3, 1>(i31_, i31t_);
         MARS_CELLWISE_CK(cudaDeviceSynchronize());   // the pageable uploads above
-    }
-
-    void apply(int p, const double* u, double* y, cudaStream_t s) override
-    {
-        using pmg_detail::raw;
-        const pmg_detail::OperatorMatrices<double>& m = p == 3 ? op3m_ : op1m_;
-        (p == 3 ? op3_ : op1_).apply(u, raw(m.btil), raw(m.dtil), raw(m.w), raw(m.d), p == 3 ? G3_ : G1_, y, T_.local, s);
     }
 
     void chebyshev(int p, int kind, const double* b, const double* y, const double* ghost, const double* diag, double* d,
@@ -183,11 +173,48 @@ private:
     static int degree_index(int p) { return p == 7 ? 0 : (p == 3 ? 1 : 2); }
 
     const cellwise::UnstructuredTopology& T_;
+    thrust::device_vector<double> i73_, i73t_, i31_, i31t_;
+    CUfunction cheb_[3][3], masked_[2], restrict73_, restrict31_, prolong37_[2], prolong13_[2], dots_[3];
+};
+
+class PmgPtx : public PmgStagesPtx {
+public:
+    // G3, G1: the p = 3 and p = 1 metrics of PMultigrid.
+    PmgPtx(const std::string& dir, const cellwise::UnstructuredTopology& T, const double* G3, const double* G1)
+        : PmgStagesPtx(dir, T), local_(T.local), G3_(G3), G1_(G1),
+          op3_(dir + "/hl_cellwise_p3_sm90.ptx", 3, "laplacian_apply_p3"),
+          op1_(dir + "/hl_cellwise_p1_sm90.ptx", 1, "laplacian_apply_p1")
+    {
+        op3m_ = pmg_detail::operator_matrices<double>(3);
+        op1m_ = pmg_detail::operator_matrices<double>(1);
+        MARS_CELLWISE_CK(cudaDeviceSynchronize());
+    }
+
+    void apply(int p, const double* u, double* y, cudaStream_t s) override
+    {
+        using pmg_detail::raw;
+        const pmg_detail::OperatorMatrices<double>& m = p == 3 ? op3m_ : op1m_;
+        (p == 3 ? op3_ : op1_).apply(u, raw(m.btil), raw(m.dtil), raw(m.w), raw(m.d), p == 3 ? G3_ : G1_, y, local_, s);
+    }
+
+private:
+    long long local_;
     const double *G3_, *G1_;
     LaplacianPtx op3_, op1_;
     pmg_detail::OperatorMatrices<double> op3m_, op1m_;
-    thrust::device_vector<double> i73_, i73t_, i31_, i31t_;
-    CUfunction cheb_[3][3], masked_[2], restrict73_, restrict31_, prolong37_[2], prolong13_[2], dots_[3];
+};
+
+class GalerkinPmgPtx : public PmgStagesPtx {
+public:
+    using ApplyLevel = std::function<void(int, const double*, double*, cudaStream_t)>;
+
+    GalerkinPmgPtx(const std::string& dir, const cellwise::UnstructuredTopology& T, const ApplyLevel& apply)
+        : PmgStagesPtx(dir, T), apply_(apply) {}
+
+    void apply(int p, const double* u, double* y, cudaStream_t stream) override { apply_(p, u, y, stream); }
+
+private:
+    ApplyLevel apply_;
 };
 
 // The V-cycle of PMultigrid with pre = 0 in single precision: the same recursion and

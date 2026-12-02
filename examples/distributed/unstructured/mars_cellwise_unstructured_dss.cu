@@ -402,12 +402,7 @@ bool several_ranks(int ne, int reps, MPI_Comm comm, marsir::DssPtx* gen)
     // The generated kernel through the same overlapped pass: interior elements while the
     // exchange runs, then the elements that read ghost copies.
     thrust::device_vector<double> out_gen(n);
-    auto dss_gen = [&] {
-        run_unstructured_pass(&halo, m.topo.local, raw(in), nullptr, 0, [&](const ElementList& set, const double* ghost, int) {
-            gen->run(raw(in), ghost, raw(out_gen), m.topo, set);
-            return 0;
-        });
-    };
+    auto dss_gen = [&] { gen->gather(raw(in), raw(out_gen), m.topo, &halo, 0); };
     int gd = 0;
     if (gen) {
         dss_gen();

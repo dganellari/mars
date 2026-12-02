@@ -142,7 +142,7 @@ class Hierarchy {
 public:
     Hierarchy(const cw::Decomposition& dec, const cw::UnstructuredTopology& fine_topology,
               cw::UnstructuredHalo* fine_halo, const Apply& fine_apply, int depth, int cycles,
-              const cw::AmgSettings& settings, cudaStream_t stream)
+              const cw::AmgSettings& settings, cudaStream_t stream, cw::P1Amg::Gather bottom_gather = cw::dss<1>)
         : comm_(dec.comm), stream_(stream)
     {
         const auto& box = dec.local;
@@ -184,7 +184,7 @@ public:
         }
         Level& last = *levels_.back();
         MARS_CELLWISE_CK(cudaStreamSynchronize(stream_));
-        bottom_.reset(new cw::P1Amg(*last.tables, last.apply, last.halo, comm_, stream_, cycles, settings));
+        bottom_.reset(new cw::P1Amg(*last.tables, last.apply, last.halo, comm_, stream_, cycles, settings, std::move(bottom_gather)));
         const long long side = (box.NX >> depth) - 1;
         mars::fem::hypreCheck(comm_, bottom_->unknowns() == side * side * side, "unexpected geometric coarse row count");
         if (dec.rank == 0) {
