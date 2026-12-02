@@ -212,7 +212,8 @@ static int run_bp3(int argc, char* argv[])
     const char* audit_prefix = "";
     int p = 3, ne = 32, maxit = 2000, cheb_order = 2, amg_cycles = 3, reps = 20, solves = 1;
     bool profile = false;
-    double tol = 1e-10, true_tol = 1e-10;
+    double tol = 1e-10, true_tol = 1e-10, backward_tol = 1e-14;
+    const char* gate = "relative";
     const char* pc = "mg";
     const char* amg_settings = "mars";
     const char* rhs = "discrete";
@@ -229,6 +230,9 @@ static int run_bp3(int argc, char* argv[])
     args.AddOption(&g_stretch, "-st", "--stretch", "z divided by this after the deformation (at least 1).");
     args.AddOption(&tol, "-t", "--tol", "CG relative tolerance on sqrt(<r,z>).");
     args.AddOption(&true_tol, "-tt", "--true-tol", "PASS needs the true relative residual at or below this.");
+    args.AddOption(&gate, "-gate", "--gate", "relative (--true-tol) or backward (--backward-tol) PASS criterion.");
+    args.AddOption(&backward_tol, "-bt", "--backward-tol",
+                   "With --gate backward, PASS needs ||b - A x|| / (||A|| ||x|| + ||b||) at or below this.");
     args.AddOption(&maxit, "-it", "--maxit", "CG iteration limit.");
     args.AddOption(&pc, "-pc", "--pc", "Preconditioner: mg (V-cycle) or jacobi.");
     args.AddOption(&cheb_order, "-cheb", "--cheb-order", "Chebyshev order on each multigrid level.");
@@ -251,7 +255,8 @@ static int run_bp3(int argc, char* argv[])
         (!mars_amg && std::strcmp(amg_settings, "mfem")) || (!pde && std::strcmp(rhs, "discrete")) ||
         !(g_stretch >= 1.0) || (pde && g_stretch != 1.0) || h_levels < 0 || h_levels > 3 || ne < 1 ||
         ne % (1 << std::max(0, std::min(3, h_levels))) ||
-        (h_levels && (ne / (1 << std::max(0, std::min(3, h_levels))) < 2 || !mg)) || (*audit_prefix && ne > 16))
+        (h_levels && (ne / (1 << std::max(0, std::min(3, h_levels))) < 2 || !mg)) || (*audit_prefix && ne > 16) ||
+        (std::strcmp(gate, "relative") && std::strcmp(gate, "backward")) || !(backward_tol > 0.0))
     {
         if (root) args.PrintUsage(std::cout);
         return 1;
@@ -444,7 +449,31 @@ static int run_bp3(int argc, char* argv[])
     A->Mult(X, Y);
     Y -= B;
     Y.Neg();
-    const double true_rel = std::sqrt(InnerProduct(MPI_COMM_WORLD, Y, Y) / InnerProduct(MPI_COMM_WORLD, B, B));
+    const double rr = InnerProduct(MPI_COMM_WORLD, Y, Y), bb = InnerProduct(MPI_COMM_WORLD, B, B);
+    const double true_rel = std::sqrt(rr / bb);
+    // Normwise backward error, defined as in mars_marsir_bp.cu: ||A|| from power steps on the
+    // operator restricted to the free true DoFs (a lower bound, so never an underestimate).
+    constexpr int kNormSteps = 50;
+    double x_norm = 0.0, a_norm = 1.0;
+    {
+        Vector V(n), W(n);
+        V.UseDevice(true);
+        V = X;
+        V.SetSubVector(ess, 0.0);
+        x_norm = std::sqrt(InnerProduct(MPI_COMM_WORLD, V, V));
+        W.UseDevice(true);
+        V.Randomize(1);
+        for (int k = 0; k <= kNormSteps; ++k) {
+            V.SetSubVector(ess, 0.0);
+            const double norm = std::sqrt(InnerProduct(MPI_COMM_WORLD, V, V));
+            if (k > 0) a_norm = norm;   // ||A v|| for the unit v of the previous step
+            if (k == kNormSteps) break;
+            V *= 1.0 / norm;
+            A->Mult(V, W);
+            V = W;
+        }
+    }
+    const double backward = std::sqrt(rr) / (a_norm * x_norm + std::sqrt(bb));
     Y = X;
     Y -= U;
     const double err = GlobalLpNorm(infinity(), Y.Normlinf(), MPI_COMM_WORLD);
@@ -470,7 +499,9 @@ static int run_bp3(int argc, char* argv[])
     tic_toc.Stop();
     const double op_ms = all_max(tic_toc.RealTime() * 1e3 / reps);
 
-    const bool accurate = std::isfinite(true_rel) && true_rel <= true_tol;
+    const bool backward_gate = !std::strcmp(gate, "backward");
+    const bool accurate = backward_gate ? std::isfinite(backward) && backward <= backward_tol
+                                        : std::isfinite(true_rel) && true_rel <= true_tol;
     const bool pass = cg.GetConverged() && accurate && (pde || err <= 1e-8 * umax);
     if (root) {
         printf("MFEM %s BP3, p=%d, q=%d, %d^3 elements (%lld), %lld unique DoFs, deform %.3f\n", MFEM_VERSION_STRING,
@@ -490,7 +521,11 @@ static int run_bp3(int argc, char* argv[])
         printf("  CG + %s: %d iterations, sqrt(<r,z>/<r0,z0>) = %.3e, true residual %.3e\n", mg ? "V-cycle" : "Jacobi",
                iterations, cg.GetFinalRelNorm(), true_rel);
         if (!cg.GetConverged()) printf("  CG did not reach tol %.1e in %d iterations\n", tol, maxit);
-        if (!accurate) printf("  true residual above --true-tol %.1e\n", true_tol);
+        printf("  backward error %.3e = ||b - A x|| / (||A|| ||x|| + ||b||); ||A|| %.6e (%d power steps), ||x|| %.6e, "
+               "||b|| %.6e; gate %s\n",
+               backward, a_norm, kNormSteps, x_norm, std::sqrt(bb), gate);
+        if (!accurate && backward_gate) printf("  backward error above --backward-tol %.1e\n", backward_tol);
+        if (!accurate && !backward_gate) printf("  true residual above --true-tol %.1e\n", true_tol);
         for (int k : {1, 5, 10, 20, 50, 100})
             if (k <= (int)history.rel.size()) printf("  it %3d  %.6e\n", k, history.rel[k - 1]);
         if (pde)
