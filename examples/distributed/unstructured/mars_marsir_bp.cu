@@ -1377,6 +1377,25 @@ int run(const Options& o)
         cellwise::dss<P>(raw(y), raw(z), topo, h, stream);
     }
     const double backward = r_norm / (a_norm * x_norm + b_norm);
+    // With the discrete right-hand side b = A u, b - A x equals A (u - x) in exact arithmetic,
+    // so their difference shows how much evaluating the residual adds. b - A u repeats the
+    // setup product: it is zero when apply and DSS are deterministic.
+    double identity_norm = -1.0, repeat_norm = -1.0;
+    if (!pde) {
+        auto assembled_norm = [&](const double* local) {
+            cellwise::dss<P>(local, raw(r), topo, h, stream);
+            if (bp3) cellwise::zero_dirichlet<P>(raw(r), topo, stream);
+            return counted_norm<P>(raw(r), topo, stream);
+        };
+        residual_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(z), raw(u), raw(x), N);   // u - x
+        BP_CK(cudaGetLastError());
+        apply(raw(z), raw(y), stream);
+        identity_norm = assembled_norm(raw(y));
+        apply(raw(u), raw(y), stream);
+        residual_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(s), raw(b), raw(y), N);
+        BP_CK(cudaGetLastError());
+        repeat_norm = assembled_norm(raw(s));
+    }
     double umax = 0.0;
     {
         std::vector<double> hu(N);
@@ -1506,6 +1525,9 @@ int run(const Options& o)
         printf("  backward error %.3e = ||b - A x|| / (||A|| ||x|| + ||b||); ||A|| %.6e (%d power steps), ||x|| %.6e, "
                "||b|| %.6e; gate %s\n",
                backward, a_norm, kNormSteps, x_norm, b_norm, o.gate.c_str());
+        if (!pde)
+            printf("  residual identity (b = A u): ||A (u - x)|| / ||b|| %.3e, ||b - A x|| / ||b|| %.3e, ||b - A u|| / ||b|| %.3e\n",
+                   identity_norm / b_norm, true_rel, repeat_norm / b_norm);
         if (!accurate && o.gate == "backward") printf("  backward error above --backward-tol %.1e\n", o.backward_tol);
         if (!accurate && o.gate != "backward") printf("  true assembled residual above --true-tol %.1e\n", o.true_tol);
         for (int k : {1, 5, 10, 20, 50, 100})
