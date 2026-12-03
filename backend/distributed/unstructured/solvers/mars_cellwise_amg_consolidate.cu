@@ -148,16 +148,24 @@ struct Audit {
     long long setups = 0, destroyed = 0, cycles = 0, empty_setups = 0, skipped_setups = 0;
     int level = -1, rows = 0, nnz = 0, threshold_rows = 0;
     long long root_calls = 0;
+    // Whole-root timings per rank, in seconds summed over calls. The clock reads sit around
+    // waits that already synchronize, so measuring adds no synchronization.
+    int rank = -1, peers = 0;
+    long long timed_calls = 0;
+    double sync_s = 0, gather_s = 0, solve_s = 0, scatter_s = 0;
     void write() const {
         const char* path = std::getenv("BP3_CONSOLIDATION_AUDIT");
         if (!path) return;
         std::ofstream out(path);
         check(bool(out),"cannot open audit file");
-        out << "{\"version\":1,\"setups\":" << setups << ",\"destroyed\":" << destroyed
+        out << "{\"version\":2,\"setups\":" << setups << ",\"destroyed\":" << destroyed
             << ",\"cycles\":" << cycles << ",\"empty_setups\":" << empty_setups
             << ",\"skipped_setups\":" << skipped_setups
             << ",\"root_calls\":" << root_calls
-            << ",\"threshold_rows\":" << threshold_rows << ",\"level\":" << level << ",\"rows\":" << rows << ",\"nnz\":" << nnz << "}\n";
+            << ",\"threshold_rows\":" << threshold_rows << ",\"level\":" << level << ",\"rows\":" << rows << ",\"nnz\":" << nnz
+            << ",\"rank\":" << rank << ",\"peers\":" << peers << ",\"timed_calls\":" << timed_calls
+            << ",\"sync_s\":" << sync_s << ",\"gather_s\":" << gather_s << ",\"solve_s\":" << solve_s
+            << ",\"scatter_s\":" << scatter_s << "}\n";
         out.close(); check(bool(out),"cannot write audit file");
     }
 } audit;
@@ -347,21 +355,30 @@ struct State {
         check(fd==bound_f && ud==bound_u,"coarse vector storage changed after request binding");
         auto start=[](std::vector<MPI_Request>& r) {if (!r.empty()) mpi(MPI_Startall(int(r.size()),r.data()));};
         auto wait=[](std::vector<MPI_Request>& r) {if (!r.empty()) mpi(MPI_Waitall(int(r.size()),r.data(),MPI_STATUSES_IGNORE));};
+        const double t0=MPI_Wtime();
         sync();
+        const double t1=MPI_Wtime();
         start(gather);
         if (rank!=0) start(scatter);
         if (rank==0 && local) copy(hypre_VectorData(hypre_ParVectorLocalVector(rhs))+first,fd,local*sizeof(double));
         wait(gather);
+        const double t2=MPI_Wtime();
+        double t3=t2;
         if (rank==0) {
             // A complete root solve keeps all its cycles between one gather and scatter.
             hypre(hypre_ParVectorSetConstantValues(solution,0));
             hypre(HYPRE_BoomerAMGSolve(solver,reinterpret_cast<HYPRE_ParCSRMatrix>(matrix),
                                      reinterpret_cast<HYPRE_ParVector>(rhs),reinterpret_cast<HYPRE_ParVector>(solution)));
             sync();
+            t3=MPI_Wtime();
             start(scatter);
             if (local) copy(ud,hypre_VectorData(hypre_ParVectorLocalVector(solution))+first,local*sizeof(double));
         }
         wait(scatter);
+        const double t4=MPI_Wtime();
+        // On other ranks the scatter wait also covers the root's solve.
+        audit.rank=rank; audit.peers=int(gather.size()); ++audit.timed_calls;
+        audit.sync_s+=t1-t0; audit.gather_s+=t2-t1; audit.solve_s+=t3-t2; audit.scatter_s+=t4-t3;
         audit.cycles += cycles_per_call;
         if (whole) ++audit.root_calls;
     }

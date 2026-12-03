@@ -111,7 +111,7 @@ def parse(directory, ranks, cutoff, audited=True, solves=3):
     audits = [json.loads((directory / ('rank%d.json' % r)).read_text()) for r in range(ranks)] if audited else []
     limit = 0 if ranks == 1 or cutoff == 0 else min(50000, max(5000, ranks * 1000)) if cutoff == -1 else cutoff
     for audit in audits:
-        if audit['version'] != 1 or audit['threshold_rows'] != limit or audit['setups'] != audit['destroyed'] or audit['skipped_setups'] != 0:
+        if audit['version'] != 2 or audit['threshold_rows'] != limit or audit['setups'] != audit['destroyed'] or audit['skipped_setups'] != 0:
             raise ValueError('Coarse lifecycle or cutoff failed')
         if not limit:
             if audit['setups'] != 0 or audit['cycles'] != 0:
