@@ -101,6 +101,8 @@
 // --solves k runs the solve k times from x = 0 and prints each time; the results reported are
 // those of the last (warm) solve. --profile brackets the last solve with cudaProfilerStart /
 // Stop (nsys --capture-range=cudaProfilerApi).
+// BP3_PHASE_PREFIX records completed coarse intervals in the last solve;
+// BP3_PHASE_DETAIL=1 also measures operators, outer DSS, smoothers and the V-cycle.
 // Reference: marsir-mlir/test/cellwise_bp_mg_ref.py. Every solve also reports the TRUE
 // assembled residual ||DSS(b - A x)|| over the free nodes, each once, relative to that
 // of b: the FCG history sqrt(<r,z>/<r0,z0>) depends on the preconditioner.
@@ -116,6 +118,7 @@
 //
 // Run: mars_marsir_bp --ptx-dir <marsir-mlir/generated> --spec bp3 --p 3 [--ne 32]
 //                     [--deform 0.05] [--stretch s] [--tol 1e-10] [--true-tol 1e-10] [--maxit 2000] [--reps 20] [--dss-ptx file]
+//                     [--gate relative|backward] [--backward-tol 1e-14]
 //                     [--block B] [--rotate] [--block-dss passes|nodes|generated]
 //                     [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t]
 //                     [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]
@@ -127,6 +130,8 @@
 #include "backend/distributed/unstructured/marsir/mars_marsir_ptx_galerkin.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cellwise_block_dss.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cellwise_fcg.hpp"
+#include "tests/performance/bp3_phases/phases.hpp"
+#define MARS_BP3_PHASES 1
 #include "backend/distributed/unstructured/solvers/mars_cellwise_pmg.hpp"
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 #include "backend/distributed/unstructured/marsir/mars_marsir_pmg.hpp"
@@ -959,6 +964,9 @@ struct Options {
     // PASS needs the true assembled residual at or below this. FCG stops on sqrt(<r,z>/<r0,z0>):
     // with the V-cycle at tol 1e-10 that left true residuals of 6.5e-10 to 1.9e-9.
     double true_tol = 1e-10;
+    // --gate backward: PASS needs the normwise backward error at or below backward_tol instead.
+    std::string gate = "relative";
+    double backward_tol = 1e-14;
     // BoomerAMG's hierarchy (cellwise::AmgSettings; these defaults are its own).
     double amg_theta = 0.25;
     int amg_agg = 0, amg_coarse_size = 9;
@@ -1044,6 +1052,7 @@ int run(const Options& o)
     const std::string path = o.ptx_dir + "/" + o.spec + "_p" + std::to_string(P) + MARS_MARSIR_KERNEL_SUFFIX;
     marsir::GalerkinPtx op(path, kernel, P, Q, bp3, tri ? 0 : K);
     auto apply = [&](const double* in, double* out, cudaStream_t st) {
+        bp3_phase::Scope phase(bp3_phase::Operator, true, true);
         if (tri) op.apply_trilinear(in, raw(dB), raw(dBt), raw(dD), raw(dDt), raw(dgq), raw(dwq), raw(X), out, E, st);
         else op.apply(in, raw(dB), raw(dBt), raw(dD), raw(dDt), raw(G), out, E, st);
     };
@@ -1101,6 +1110,7 @@ int run(const Options& o)
     auto dss = [&topo, &skeleton, &skeleton_topo, gen = dss_gen.get(), bgen = block_gen.get(), Bk, h,
                 block = !o.block_dss.empty(), nodes = o.block_dss != "passes"](const double* in, double* out,
                                                                                  cudaStream_t st) {
+        bp3_phase::Scope phase(bp3_phase::Dss, true, true);
         if (bgen) bgen->run(in, out, skeleton_topo, st);
         else if (block) block_dss<P>(Bk, in, out, skeleton, nodes, st);
         else if (gen) gen->gather(in, out, topo, h, st);
@@ -1288,6 +1298,8 @@ int run(const Options& o)
     std::unique_ptr<cellwise::P1Amg> amg;
     std::unique_ptr<bp3_h::Hierarchy> hmg;
     auto coarse = [&](const double* in, double* out) {
+        bp3_phase::entry_wait();
+        bp3_phase::Scope phase(bp3_phase::Coarse, false, true);
         BP_CK(cudaStreamSynchronize(stream));
         const auto c0 = std::chrono::steady_clock::now();
         if (hmg) hmg->solve(in, out);
@@ -1327,8 +1339,11 @@ int run(const Options& o)
         if constexpr (P > 1) L1 = bp3_level<1>(o.ptx_dir, E, o.ne, o.deform, stream);
         auto level_apply = [&](int lp, const double* in, double* out, cudaStream_t st) {
             if (lp == P) apply(in, out, st);
-            else if (lp == 3) L3->apply(in, out, st);
-            else L1->apply(in, out, st);
+            else {
+                bp3_phase::Scope phase(bp3_phase::Operator, true, true);
+                if (lp == 3) L3->apply(in, out, st);
+                else L1->apply(in, out, st);
+            }
         };
         auto level_elem = [&](int lp) -> const double* {
             return lp == P ? raw(elem_fine) : (lp == 3 ? raw(L3->elem) : raw(L1->elem));
@@ -1501,6 +1516,7 @@ int run(const Options& o)
     std::vector<float> solve_times;
     std::vector<double> wall_times;
     auto cycle = [&](const double* in, double* out, cudaStream_t) {
+        bp3_phase::Scope phase(bp3_phase::Cycle, true, true);
         if (mg) mg->cycle(in, out);
 #ifdef MARS_ENABLE_HYPRE
         else coarse(in, out);
@@ -1530,6 +1546,7 @@ int run(const Options& o)
             BP_CK(cudaProfilerStart());
         }
         BP_CK(cudaStreamSynchronize(stream));
+        if (last) bp3_phase::begin(+[] { BP_CK(cudaDeviceSynchronize()); });
         const auto wall_start = std::chrono::steady_clock::now();
         BP_CK(cudaEventRecord(t0, stream));
 #ifdef MARS_ENABLE_HYPRE
@@ -1543,7 +1560,9 @@ int run(const Options& o)
         BP_CK(cudaEventSynchronize(t1));
         const double wall_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - wall_start).count();
+        if (last) bp3_phase::end();
         wall_times.push_back(all_max(wall_ms));
+        if (last) bp3_phase::write();
         if (last && o.profile) BP_CK(cudaProfilerStop());
         BP_CK(cudaEventElapsedTime(&solve_ms, t0, t1));
         solve_times.push_back((float)all_max(solve_ms));
@@ -1560,7 +1579,52 @@ int run(const Options& o)
         cellwise::zero_dirichlet<P>(raw(r), topo, stream);
         cellwise::zero_dirichlet<P>(raw(q), topo, stream);
     }
-    const double true_rel = counted_norm<P>(raw(r), topo, stream) / counted_norm<P>(raw(q), topo, stream);
+    const double r_norm = counted_norm<P>(raw(r), topo, stream), b_norm = counted_norm<P>(raw(q), topo, stream);
+    const double true_rel = r_norm / b_norm;
+    // Normwise backward error ||b - A x|| / (||A|| ||x|| + ||b||) on the free nodes. The relative
+    // residual has an FP64 floor near eps ||A|| ||x|| / ||b||, which grows about 4x per mesh
+    // doubling: at 512^3, p = 3, it stayed at 1.2e-10 while |x - u| / |u| fell to 1.3e-15.
+    // ||A|| comes from power steps on the assembled operator, so it is a lower bound and the
+    // backward error is never underestimated.
+    constexpr int kNormSteps = 50;
+    BP_CK(cudaMemcpyAsync(raw(y), raw(x), N * sizeof(double), cudaMemcpyDeviceToDevice, stream));
+    if (bp3) cellwise::zero_dirichlet<P>(raw(y), topo, stream);
+    const double x_norm = counted_norm<P>(raw(y), topo, stream);
+    random_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(s), N, 0);
+    BP_CK(cudaGetLastError());
+    cellwise::dss<P>(raw(s), raw(z), topo, h, stream);   // the copies of a node agree
+    double a_norm = 1.0;
+    for (int k = 0; k <= kNormSteps; ++k) {
+        if (bp3) cellwise::zero_dirichlet<P>(raw(z), topo, stream);
+        const double n = counted_norm<P>(raw(z), topo, stream);
+        if (k > 0) a_norm = n;   // ||A v|| for the unit v of the previous step
+        if (n == 0.0) { a_norm = 0.0; break; }
+        if (k == kNormSteps) break;
+        scale_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(z), N, 1.0 / n);
+        BP_CK(cudaGetLastError());
+        apply(raw(z), raw(y), stream);
+        cellwise::dss<P>(raw(y), raw(z), topo, h, stream);
+    }
+    const double backward = r_norm / (a_norm * x_norm + b_norm);
+    // With the discrete right-hand side b = A u, b - A x equals A (u - x) in exact arithmetic,
+    // so their difference shows how much evaluating the residual adds. b - A u repeats the
+    // setup product: it is zero when apply and DSS are deterministic.
+    double identity_norm = -1.0, repeat_norm = -1.0;
+    if (!pde && !thermal) {
+        auto assembled_norm = [&](const double* local) {
+            cellwise::dss<P>(local, raw(r), topo, h, stream);
+            if (bp3) cellwise::zero_dirichlet<P>(raw(r), topo, stream);
+            return counted_norm<P>(raw(r), topo, stream);
+        };
+        residual_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(z), raw(u), raw(x), N);   // u - x
+        BP_CK(cudaGetLastError());
+        apply(raw(z), raw(y), stream);
+        identity_norm = assembled_norm(raw(y));
+        apply(raw(u), raw(y), stream);
+        residual_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(s), raw(b), raw(y), N);
+        BP_CK(cudaGetLastError());
+        repeat_norm = assembled_norm(raw(s));
+    }
     double err = 0.0, umax = 1.0;
     if (!thermal) {
         difference_kernel<<<blocks_for(N), cellwise::kThreads, 0, stream>>>(raw(s), raw(x), raw(u), N);
@@ -1657,7 +1721,8 @@ int run(const Options& o)
         if (o.heat_case == "slab") heat_pass &= std::fabs(heat_sums.hot - 1.0) <= 1e-8;
     }
     const bool converged = res.relative <= o.tol;
-    const bool accurate = std::isfinite(true_rel) && true_rel <= o.true_tol;
+    const bool accurate = o.gate == "backward" ? std::isfinite(backward) && backward <= o.backward_tol
+                                               : std::isfinite(true_rel) && true_rel <= o.true_tol;
     const bool pass = converged && accurate && heat_pass && std::fabs(oracle_err) <= 1e-12 * oracle_scale &&
                       (bp3 ? max1 <= 1e-12 * maxv : std::fabs(sum1 * o.stretch - 1.0) <= 1e-12) && (thermal || pde || err <= 1e-8 * umax) &&
                       block_err <= 1e-13 * block_scale && block_bits == 0 && gather_differences == 0;
@@ -1733,7 +1798,14 @@ int run(const Options& o)
         printf("  FCG + %s: %d iterations, sqrt(<r,z>/<r0,z0>) = %.3e, true assembled residual %.3e\n",
                o.mg ? "V-cycle" : "DSS-Jacobi", res.iterations, res.relative, true_rel);
         if (!converged) printf("  FCG did not reach tol %.1e in %d iterations\n", o.tol, o.maxit);
-        if (!accurate) printf("  true assembled residual above --true-tol %.1e\n", o.true_tol);
+        printf("  backward error %.3e = ||b - A x|| / (||A|| ||x|| + ||b||); ||A|| %.6e (%d power steps), ||x|| %.6e, "
+               "||b|| %.6e; gate %s\n",
+               backward, a_norm, kNormSteps, x_norm, b_norm, o.gate.c_str());
+        if (!pde && !thermal)
+            printf("  residual identity (b = A u): ||A (u - x)|| / ||b|| %.3e, ||b - A x|| / ||b|| %.3e, ||b - A u|| / ||b|| %.3e\n",
+                   identity_norm / b_norm, true_rel, repeat_norm / b_norm);
+        if (!accurate && o.gate == "backward") printf("  backward error above --backward-tol %.1e\n", o.backward_tol);
+        if (!accurate && o.gate != "backward") printf("  true assembled residual above --true-tol %.1e\n", o.true_tol);
         for (int k : {1, 5, 10, 20, 50, 100})
             if (k <= (int)res.history.size()) printf("  it %3d  %.6e\n", k, res.history[k - 1]);
         if (thermal) {
@@ -1879,6 +1951,8 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--stretch")) o.stretch = atof(argv[i + 1]);
         else if (!strcmp(argv[i], "--tol")) o.tol = atof(argv[i + 1]);
         else if (!strcmp(argv[i], "--true-tol")) o.true_tol = atof(argv[i + 1]);
+        else if (!strcmp(argv[i], "--gate")) o.gate = argv[i + 1];
+        else if (!strcmp(argv[i], "--backward-tol")) o.backward_tol = atof(argv[i + 1]);
         else if (!strcmp(argv[i], "--maxit")) o.maxit = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--reps")) o.reps = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--solves")) o.solves = atoi(argv[i + 1]);
@@ -1971,7 +2045,7 @@ int main(int argc, char** argv)
     if (!error && o.h_check && !o.h_levels) error = "--h-check needs --h-levels 1..3";
 #endif
     if (!error && (o.consolidate_rows < -2 || o.consolidate_rows > 50000 || (o.consolidate_rows > 0 && o.consolidate_rows <= 9)))
-        error = "--amg-consolidate expects root (whole bottom, at most 300000 rows), -1 (adaptive), 0 (off), or 10..50000";
+        error = "--amg-consolidate expects root (whole bottom), -1 (adaptive), 0 (off), or 10..50000";
     if (!error && o.consolidate_rows != 0 && !o.amg) error = "--amg-consolidate needs --amg";
 #ifndef MARS_BP3_COARSE_CONSOLIDATION
     if (!error && o.consolidate_rows != 0)
@@ -1984,6 +2058,8 @@ int main(int argc, char** argv)
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     if (!error && o.pmg_ptx) error = "--pmg-ptx requires the CUDA PMG module";
 #endif
+    if (!error && o.gate != "relative" && o.gate != "backward") error = "--gate must be relative or backward";
+    if (!error && !(o.backward_tol > 0.0)) error = "--backward-tol must be positive";
     if (!error && o.lines_ptx && o.smoother != "lines") error = "--lines-ptx goes with --smoother lines";
     if (!error && o.lines_update != "full" && o.lines_update != "requested")
         error = "--lines-update is full or requested";
@@ -2036,7 +2112,7 @@ int main(int argc, char** argv)
     if (error) {
         if (rank == 0)
             fprintf(stderr, "%s\nusage: %s --ptx-dir <dir> --spec bp1|bp3|bp1_tri|bp3_tri --p 1|3|7 [--ne N] [--deform a] [--stretch s] [--tol t] [--true-tol t] "
-                            "[--h-levels -1|0|1|2|3] [--maxit k] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--amg-dss-ptx file] [--pmg-ptx] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
+                            "[--h-levels -1|0|1|2|3] [--maxit k] [--gate relative|backward] [--backward-tol t] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--amg-dss-ptx file] [--pmg-ptx] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
         MPI_Finalize();
         return 1;
     }

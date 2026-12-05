@@ -2,6 +2,13 @@
 
 For imported Hex8 meshes and the offline Hilbert partitioner, see [Imported Hex8 BP3 comparison](IMPORTED_MESH.md).
 
+On procedural cubes, the driver chooses a serial seed that gives each rank the same
+number of fine elements whenever the rank grid permits it. Imported runs keep their
+supplied element ownership. Both BP3 drivers default to the relative-residual gate.
+Use `--gate backward --backward-tol 1e-14` to select the normwise backward-error
+gate used for the 512- and 1,024-GPU cube runs. The logs report both measures.
+
+
 This driver solves the dimensionless steady scalar diffusion problem on a deformed
 unit cube with homogeneous Dirichlet data. Its continuous tensor-product Qp space
 uses GLL nodes and p+2 Gauss points per axis. The benchmark right-hand side is the

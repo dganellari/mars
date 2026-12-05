@@ -3,6 +3,7 @@
 #include <_hypre_parcsr_ls.h>
 #include <mpi.h>
 
+#include <array>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <string>
 #include <type_traits>
 #include <vector>
 #ifdef BP3_CONSOLIDATE_CUDA
@@ -28,7 +30,7 @@ static_assert(std::is_same<HYPRE_Int, int>::value, "32-bit local indices require
 
 namespace bp3 {
 
-constexpr int root_row_limit = 300000;
+constexpr int root_row_limit = 493039;
 constexpr int root_entry_limit = 30000000;
 
 [[noreturn]] void fail(const char* message)
@@ -50,10 +52,20 @@ void copy(void* to, const void* from, size_t bytes)
 {
     if (bytes) gpu(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, stream()));
 }
+void to_host(double* to, const double* from, int n)
+{
+    if (n) gpu(cudaMemcpyAsync(to, from, n * sizeof(double), cudaMemcpyDeviceToHost, stream()));
+}
+void to_device(double* to, const double* from, int n)
+{
+    if (n) gpu(cudaMemcpyAsync(to, from, n * sizeof(double), cudaMemcpyHostToDevice, stream()));
+}
 #else
 constexpr HYPRE_MemoryLocation location = HYPRE_MEMORY_HOST;
 void sync() {}
 void copy(void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); }
+void to_host(double* to, const double* from, int n) { copy(to, from, n * sizeof(double)); }
+void to_device(double* to, const double* from, int n) { copy(to, from, n * sizeof(double)); }
 #endif
 
 template<class T> struct Buffer {
@@ -65,6 +77,8 @@ template<class T> struct Buffer {
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
 };
+
+#include "mars_cellwise_root_exchange.hpp"
 
 #ifdef BP3_CONSOLIDATE_CUDA
 __host__ __device__
@@ -148,16 +162,28 @@ struct Audit {
     long long setups = 0, destroyed = 0, cycles = 0, empty_setups = 0, skipped_setups = 0;
     int level = -1, rows = 0, nnz = 0, threshold_rows = 0;
     long long root_calls = 0;
+    // Whole-root seconds per call on this rank: gather (including the entry wait for the
+    // vector producers), root solve, scatter. Kept per call so that a reader can select
+    // one solve. On other ranks the scatter also covers the wait for the root solve.
+    int rank = -1, root_messages = 0, group_messages = 0;
+    std::string exchange = "direct";
+    std::vector<std::array<double, 3>> calls;
     void write() const {
         const char* path = std::getenv("BP3_CONSOLIDATION_AUDIT");
         if (!path) return;
         std::ofstream out(path);
         check(bool(out),"cannot open audit file");
-        out << "{\"version\":1,\"setups\":" << setups << ",\"destroyed\":" << destroyed
+        out << "{\"version\":3,\"setups\":" << setups << ",\"destroyed\":" << destroyed
             << ",\"cycles\":" << cycles << ",\"empty_setups\":" << empty_setups
             << ",\"skipped_setups\":" << skipped_setups
             << ",\"root_calls\":" << root_calls
-            << ",\"threshold_rows\":" << threshold_rows << ",\"level\":" << level << ",\"rows\":" << rows << ",\"nnz\":" << nnz << "}\n";
+            << ",\"threshold_rows\":" << threshold_rows << ",\"level\":" << level << ",\"rows\":" << rows << ",\"nnz\":" << nnz
+            << ",\"rank\":" << rank << ",\"exchange\":\"" << exchange << "\",\"root_messages\":" << root_messages
+            << ",\"group_messages\":" << group_messages << ",\"calls\":[";
+        out.precision(9);
+        for (size_t k = 0; k < calls.size(); ++k)
+            out << (k ? "," : "") << "[" << calls[k][0] << "," << calls[k][1] << "," << calls[k][2] << "]";
+        out << "]}\n";
         out.close(); check(bool(out),"cannot write audit file");
     }
 } audit;
@@ -172,6 +198,7 @@ struct State {
     double* bound_f = nullptr;
     double* bound_u = nullptr;
     bool bound = false;
+    std::unique_ptr<NodeExchange> node_exchange;
     const bool whole;
     const int cycles_per_call;
     hypre_ParCSRMatrix* source = nullptr; // Borrowed until the parent is destroyed.
@@ -292,6 +319,24 @@ struct State {
             hypre(original_setup()(solver,reinterpret_cast<HYPRE_ParCSRMatrix>(matrix),
                                   reinterpret_cast<HYPRE_ParVector>(rhs),reinterpret_cast<HYPRE_ParVector>(solution)));
         }
+        if (whole) {
+            // direct: one message per rank on device buffers. host: the same through pinned
+            // host memory. node: one message per physical node. node-host: node, with the
+            // messages between nodes staged through pinned host memory.
+            static const char* modes[] = {"direct", "host", "node", "node-host"};
+            const char* mode=std::getenv("BP3_ROOT_EXCHANGE");
+            int selected=-1, minimum=0, maximum=0;
+            for (int k=0;k<4;++k) if (!mode ? k==0 : std::strcmp(mode,modes[k])==0) selected=k;
+            check(selected>=0,"root exchange must be direct, host, node or node-host");
+            mpi(MPI_Allreduce(&selected,&minimum,1,MPI_INT,MPI_MIN,comm));
+            mpi(MPI_Allreduce(&selected,&maximum,1,MPI_INT,MPI_MAX,comm));
+            check(minimum==maximum,"root exchange selection differs across ranks");
+            audit.exchange=modes[selected];
+            if (selected) node_exchange=std::make_unique<NodeExchange>(comm,local,rows,counts,offsets,
+                rank==0 ? hypre_VectorData(hypre_ParVectorLocalVector(rhs)) : nullptr,
+                rank==0 ? hypre_VectorData(hypre_ParVectorLocalVector(solution)) : nullptr,
+                selected==1 ? MPI_COMM_SELF : MPI_COMM_NULL, selected==1 || selected==3);
+        }
         ++audit.setups; audit.empty_setups+=(local==0);
         audit.level=level; audit.rows=rows; audit.nnz=total_nnz;
         if (rank==0) {
@@ -338,30 +383,47 @@ struct State {
         auto* fd=hypre_VectorData(hypre_ParVectorLocalVector(f));
         auto* ud=hypre_VectorData(hypre_ParVectorLocalVector(u));
         // The assembled p=1 interface may wrap different Krylov vectors on each call.
-        if (whole && bound && (fd != bound_f || ud != bound_u)) {
+        if (!node_exchange && whole && bound && (fd != bound_f || ud != bound_u)) {
             for (auto& request : gather) mpi(MPI_Request_free(&request));
             for (auto& request : scatter) mpi(MPI_Request_free(&request));
             gather.clear(); scatter.clear(); bound = false;
         }
-        if (!bound) bind(fd,ud);
-        check(fd==bound_f && ud==bound_u,"coarse vector storage changed after request binding");
+        if (!node_exchange && !bound) bind(fd,ud);
+        check(node_exchange || (fd==bound_f && ud==bound_u),"coarse vector storage changed after request binding");
         auto start=[](std::vector<MPI_Request>& r) {if (!r.empty()) mpi(MPI_Startall(int(r.size()),r.data()));};
         auto wait=[](std::vector<MPI_Request>& r) {if (!r.empty()) mpi(MPI_Waitall(int(r.size()),r.data(),MPI_STATUSES_IGNORE));};
-        sync();
-        start(gather);
-        if (rank!=0) start(scatter);
-        if (rank==0 && local) copy(hypre_VectorData(hypre_ParVectorLocalVector(rhs))+first,fd,local*sizeof(double));
-        wait(gather);
+        // The clock reads sit next to waits that already synchronize; they add none.
+        const double t0=MPI_Wtime();
+        if (node_exchange) node_exchange->gather(fd,ud);
+        else {
+            sync(); // MPI cannot read the vector until its producers finish.
+            start(gather);
+            if (rank!=0) start(scatter);
+            if (rank==0 && local) copy(hypre_VectorData(hypre_ParVectorLocalVector(rhs))+first,fd,local*sizeof(double));
+            wait(gather);
+        }
+        const double t1=MPI_Wtime();
         if (rank==0) {
             // A complete root solve keeps all its cycles between one gather and scatter.
             hypre(hypre_ParVectorSetConstantValues(solution,0));
             hypre(HYPRE_BoomerAMGSolve(solver,reinterpret_cast<HYPRE_ParCSRMatrix>(matrix),
                                      reinterpret_cast<HYPRE_ParVector>(rhs),reinterpret_cast<HYPRE_ParVector>(solution)));
             sync();
-            start(scatter);
-            if (local) copy(ud,hypre_VectorData(hypre_ParVectorLocalVector(solution))+first,local*sizeof(double));
         }
-        wait(scatter);
+        const double t2=MPI_Wtime();
+        if (node_exchange) node_exchange->scatter();
+        else {
+            if (rank==0) {
+                start(scatter);
+                if (local) copy(ud,hypre_VectorData(hypre_ParVectorLocalVector(solution))+first,local*sizeof(double));
+            }
+            wait(scatter);
+        }
+        const double t3=MPI_Wtime();
+        audit.rank=rank;
+        audit.root_messages=node_exchange ? node_exchange->root_messages() : int(gather.size());
+        audit.group_messages=node_exchange ? node_exchange->group_messages() : 0;
+        audit.calls.push_back({t1-t0,t2-t1,t3-t2});
         audit.cycles += cycles_per_call;
         if (whole) ++audit.root_calls;
     }
@@ -370,6 +432,7 @@ struct State {
         sync();
         for (auto& r:gather) mpi(MPI_Request_free(&r));
         for (auto& r:scatter) mpi(MPI_Request_free(&r));
+        node_exchange.reset();
         if (solver) hypre(original_destroy()(solver));
         hypre(hypre_ParVectorDestroy(rhs)); hypre(hypre_ParVectorDestroy(solution));
         hypre(hypre_ParCSRMatrixDestroy(matrix));
