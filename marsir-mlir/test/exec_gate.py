@@ -23,8 +23,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 from marsir_paths import LLVM, MIROPT, MLIROPT  # noqa: E402
 RUNNER = os.path.join(LLVM, "bin", "mlir-cpu-runner")
-LIBS = [os.path.join(LLVM, "lib", "libmlir_runner_utils.dylib"),
-        os.path.join(LLVM, "lib", "libmlir_c_runner_utils.dylib")]
+_SO = ".dylib" if sys.platform == "darwin" else ".so"
+LIBS = [os.path.join(LLVM, "lib", "libmlir_runner_utils" + _SO),
+        os.path.join(LLVM, "lib", "libmlir_c_runner_utils" + _SO)]
 
 N = 4  # order p=3 -> n=4; small enough for readable dense constants
 

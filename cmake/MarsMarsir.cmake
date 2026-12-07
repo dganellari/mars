@@ -119,8 +119,6 @@ marsir_test(validate.host    marsir-host "ALL PASS \\(generated == oracle\\)" 30
             ${PROJECT_SOURCE_DIR}/marsir-compiler/tests/validate_host.py)
 marsir_test(validate.jvp     marsir-host "ALL PASS \\(symbolic Jacobian" 300
             ${PROJECT_SOURCE_DIR}/marsir-compiler/tests/validate_jvp.py)
-# Both compile their drivers into marsir-compiler/generated (ignored by git).
-set_tests_properties(marsir.validate.host marsir.validate.jvp PROPERTIES RESOURCE_LOCK marsir-compiler-generated)
 
 if(NOT MARS_BUILD_MARSIR_COMPILER)
     return()

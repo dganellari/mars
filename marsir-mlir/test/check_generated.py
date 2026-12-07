@@ -22,13 +22,15 @@ FROZEN files are older than the compiler: later schedule commits did not regener
 the current compiler no longer reproduces them. They are kept as committed, because MARS loads
 them in measured solves (hl_cellwise: the p-multigrid operators of mars_marsir_cellwise_solve
 --pmg-ptx) or because a new version needs a GPU run first (hl_full_p7_nochain, tet_laplacian).
-The check skips their regeneration but requires them unchanged in git; replacing one means
-regenerating it, validating it on the GPU and removing it from FROZEN in the same commit.
+The check skips their regeneration and requires the committed bytes (SHA-256 below), so a
+commit that replaces one fails until it is also removed from FROZEN: regenerate it, validate it
+on the GPU and remove it in the same commit.
 
 Files under generated/ not in MANIFEST are research artifacts of the older make_ptx_*.sh
 scripts; they are listed as not covered, never silently skipped. On failure the regenerated
 files are left in place for inspection; `git checkout generated/` restores them."""
 import filecmp
+import hashlib
 import os
 import shutil
 import subprocess
@@ -63,15 +65,15 @@ for p in (1, 3, 7):
         MANIFEST[f"block_dss_p{p}_b{b}_sm90.ptx"] = ["block_dss_gpu_pipeline.py", str(p), str(b)]
 MANIFEST["tet_laplacian_sm90.ptx"] = ["tet_gpu_pipeline.py"]
 
-# file -> the commit that produced the committed copy
+# file -> (the commit that produced it, SHA-256 of the committed bytes)
 FROZEN = {
-    "hl_cellwise_p1_sm90.ptx": "c01de5f80",
-    "hl_cellwise_p3_sm90.ptx": "c01de5f80",
-    "hl_cellwise_p1_f32_sm90.ptx": "c01de5f80",
-    "hl_cellwise_p3_f32_sm90.ptx": "c01de5f80",
-    "hl_cellwise_p7_f32_sm90.ptx": "698d64110",
-    "hl_full_p7_nochain_sm90.ptx": "c86669f4f",
-    "tet_laplacian_sm90.ptx": "0a93b8c4a",
+    "hl_cellwise_p1_sm90.ptx": ("c01de5f80", "085d5fb4050441b416ac676c76332ee235cc42e2e6bff9da106fc3a7f7de4570"),
+    "hl_cellwise_p3_sm90.ptx": ("c01de5f80", "5ee6fbd412f3647bc5ba156c6e2a970bd95b2c2ce689908ce6195f7be02257c1"),
+    "hl_cellwise_p1_f32_sm90.ptx": ("c01de5f80", "6d7099da70a708c57c6104f4f8b21779b43ea97fc8f768fabb8d9e6789ac4a26"),
+    "hl_cellwise_p3_f32_sm90.ptx": ("c01de5f80", "a47d74a7a1121d9629fc9587c5e7e91c1e228997cc114d716e8fbbfb7ccb843a"),
+    "hl_cellwise_p7_f32_sm90.ptx": ("698d64110", "76c5d95bdb44b7255ec40b830fca3770b6abf6346437ca254b4b5fc75fe78e46"),
+    "hl_full_p7_nochain_sm90.ptx": ("c86669f4f", "c6b7c9c63f5b889eb15595378d61807363044837c0e6cdf251dda6bc41af6007"),
+    "tet_laplacian_sm90.ptx": ("0a93b8c4a", "1553102e55e1610e1f709c348c9754f7aba2ebed82a8051af34ebf4b5fdc301b"),
 }
 
 
@@ -90,12 +92,14 @@ def main():
         if only and not any(out.startswith(o) for o in only):
             continue
         if out in FROZEN and not frozen:
-            if subprocess.run(["git", "diff", "--quiet", "HEAD", "--", os.path.join("generated", out)],
-                              cwd=ROOT).returncode != 0:
+            commit, digest = FROZEN[out]
+            with open(os.path.join(COMMITTED, out), "rb") as f:
+                same = hashlib.sha256(f.read()).hexdigest() == digest
+            if not same:
                 failed.append(out)
-                print(f"FAIL {out}: frozen (from {FROZEN[out]}) but changed in the working tree")
+                print(f"FAIL {out}: frozen (from {commit}) but its bytes changed")
             else:
-                print(f"frozen {out} (from {FROZEN[out]})")
+                print(f"frozen {out} (from {commit})")
             continue
         run = subprocess.run([sys.executable, os.path.join(HERE, args[0]), *args[1:]], cwd=ROOT,
                              capture_output=True, text=True)

@@ -21,10 +21,11 @@ set(_mg_common --spec bp3 --ne 8 --reps 1 --tol 1e-13 --true-tol 1e-10 --gate ba
 # The generated stages need the p-multigrid with the AMG bottom, so hypre.
 set(_mg_vcycle --mg --amg --pre 2 --post 2)
 
-# marsir_gpu_test(NAME RANKS REGEX ARGS...): ctest_gate.py needs exit code 0, REGEX and no FAIL.
-function(marsir_gpu_test name ranks regex)
+# marsir_gpu_test(NAME RANKS REGEXES ARGS...): REGEXES is a CMake list of lines the output must
+# contain; ctest_gate.py also needs exit code 0 and no FAIL line.
+function(marsir_gpu_test name ranks regexes)
     add_test(NAME marsir.gpu.${name}
-             COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/marsir-mlir/test/ctest_gate.py "${regex}" --
+             COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/marsir-mlir/test/ctest_gate.py ${regexes} --
                      ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
                      $<TARGET_FILE:mars_marsir_bp> ${MPIEXEC_POSTFLAGS} ${ARGN})
     # Several ranks need GPU-aware MPI (the driver refuses MPICH without it).
@@ -32,20 +33,28 @@ function(marsir_gpu_test name ranks regex)
                          ENVIRONMENT "MPICH_GPU_SUPPORT_ENABLED=1")
 endfunction()
 
+# Every run must also report the default kernel directory (no test passes --ptx-dir).
+set(_mg_pass "\\bPASS\\b" "BP3 kernels: ${_mg_dir}")
+# A generated run must say that it used the generated DSS, AMG gather and V-cycle stages; an
+# exact DSS comparison and an accurate solve alone do not show which code ran.
+set(_mg_generated "${_mg_pass}" "generated DSS vs hand: 0 differing copies"
+    "AMG row gather and correction use generated degree-one DSS"
+    "polynomial transfers and default Chebyshev updates use generated PMG stages")
+
 foreach(np 1 ${MARS_MARSIR_GPU_TEST_RANKS})
-    marsir_gpu_test(bp3_p3.hand.np${np} ${np} "\\bPASS\\b" --p 3 ${_mg_common})
+    marsir_gpu_test(bp3_p3.hand.np${np} ${np} "${_mg_pass}" --p 3 ${_mg_common})
     if(MARS_ENABLE_HYPRE)
-        marsir_gpu_test(bp3_p3.vcycle_hand.np${np} ${np} "\\bPASS\\b" --p 3 ${_mg_common} ${_mg_vcycle})
+        marsir_gpu_test(bp3_p3.vcycle_hand.np${np} ${np} "${_mg_pass}" --p 3 ${_mg_common} ${_mg_vcycle})
+    endif()
+    # The generated V-cycle stages are SM90 PTX; the HIP driver rejects --pmg-ptx.
+    if(MARS_ENABLE_HYPRE AND MARS_ENABLE_CUDA AND NOT MARS_ENABLE_HIP)
         foreach(p 3 7)
-            # The bitwise DSS comparison and the PASS of the accuracy gate, both required.
-            marsir_gpu_test(bp3_p${p}.vcycle_generated.np${np} ${np}
-                            "generated DSS vs hand: 0 differing copies(.|\\n)*\\bPASS\\b"
+            marsir_gpu_test(bp3_p${p}.vcycle_generated.np${np} ${np} "${_mg_generated}"
                             --p ${p} ${_mg_common} ${_mg_vcycle} --pmg-ptx
                             --dss-ptx ${_mg_dir}/dss_p${p}_sm90.ptx --amg-dss-ptx ${_mg_dir}/dss_p1_sm90.ptx)
         endforeach()
         # One geometric level, as in the cube runs (at ne = 8 the automatic choice is none).
-        marsir_gpu_test(bp3_p3.vcycle_generated_h1.np${np} ${np}
-                        "generated DSS vs hand: 0 differing copies(.|\\n)*\\bPASS\\b"
+        marsir_gpu_test(bp3_p3.vcycle_generated_h1.np${np} ${np} "${_mg_generated};BP3 geometric levels: 1,"
                         --p 3 ${_mg_common} ${_mg_vcycle} --h-levels 1 --pmg-ptx
                         --dss-ptx ${_mg_dir}/dss_p3_sm90.ptx --amg-dss-ptx ${_mg_dir}/dss_p1_sm90.ptx)
     endif()

@@ -176,6 +176,8 @@ namespace bp3_h = mars::cellwise::h_coarse;
 #include <thrust/execution_policy.h>
 #include <thrust/transform_reduce.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace mars;
 
@@ -1873,6 +1875,24 @@ int run(const Options& o)
     return pass ? 0 : 1;
 }
 
+#ifdef MARS_MARSIR_KERNEL_DIR
+// The kernels installed with the executable (bin/examples -> share/mars/marsir-kernels) when it
+// runs from an install, else the committed kernels of the source tree it was built from.
+std::string default_kernel_dir()
+{
+    char exe[4096];
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = 0;
+        const std::string bin(exe, std::string(exe).rfind('/'));
+        const std::string installed = bin + "/../../share/mars/marsir-kernels";
+        struct stat st;
+        if (stat(installed.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return installed;
+    }
+    return MARS_MARSIR_KERNEL_DIR;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -1989,7 +2009,7 @@ int main(int argc, char** argv)
         else error = "unknown option";
     }
 #ifdef MARS_MARSIR_KERNEL_DIR
-    if (o.ptx_dir.empty()) o.ptx_dir = MARS_MARSIR_KERNEL_DIR;   // the committed kernels, set by CMake
+    if (o.ptx_dir.empty()) o.ptx_dir = default_kernel_dir();
 #endif
     if (!error && o.ptx_dir.empty()) error = "--ptx-dir is required";
     if (!error && o.spec != "bp1" && o.spec != "bp3" && o.spec != "bp1_tri" && o.spec != "bp3_tri")
@@ -2119,6 +2139,7 @@ int main(int argc, char** argv)
         MPI_Finalize();
         return 1;
     }
+    if (rank == 0) printf("BP3 kernels: %s\n", o.ptx_dir.c_str());
     if (rank == 0) printf("BP3 h selection: requested=%s levels=%d\n", o.h_automatic ? "auto" : "explicit", o.h_levels);
     const int status = o.p == 1 ? run<1>(o) : o.p == 3 ? run<3>(o) : run<7>(o);
     MPI_Finalize();
