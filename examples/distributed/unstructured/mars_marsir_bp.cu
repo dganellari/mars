@@ -1285,13 +1285,21 @@ int run(const Options& o)
     // Host time in the BoomerAMG setup and solves (a solve with its two p = 1 DSS),
     // synchronized at both ends; the solve synchronizes inside anyway.
     double coarse_s = 0.0, amg_setup_ms = 0.0;
+    long long amg_gather_generated = 0, amg_gather_hand = 0;   // calls in the last solve, for the log
 #ifdef MARS_ENABLE_HYPRE
     std::unique_ptr<marsir::DssPtx> amg_dss;
-    cellwise::P1Amg::Gather bottom_gather = cellwise::dss<1>;
+    cellwise::P1Amg::Gather bottom_gather = [&amg_gather_hand](const double* in, double* out,
+                                                               const cellwise::UnstructuredTopology& t,
+                                                               cellwise::UnstructuredHalo* halo, cudaStream_t st) {
+        ++amg_gather_hand;
+        cellwise::dss<1>(in, out, t, halo, st);
+    };
     if (!o.amg_dss_ptx.empty()) {
         amg_dss = std::make_unique<marsir::DssPtx>(o.amg_dss_ptx, 1);
-        bottom_gather = [&amg_dss](const double* in, double* out, const cellwise::UnstructuredTopology& t,
-                                   cellwise::UnstructuredHalo* halo, cudaStream_t st) {
+        bottom_gather = [&amg_dss, &amg_gather_generated](const double* in, double* out,
+                                                          const cellwise::UnstructuredTopology& t,
+                                                          cellwise::UnstructuredHalo* halo, cudaStream_t st) {
+            ++amg_gather_generated;
             amg_dss->gather(in, out, t, halo, st);
         };
     }
@@ -1541,6 +1549,10 @@ int run(const Options& o)
     for (int k = 0; k < o.solves; ++k) {
         const bool last = k + 1 == o.solves;
         coarse_s = 0.0;   // of the last solve
+        if (last) {
+            if (mg) mg->reset_launches();
+            amg_gather_generated = amg_gather_hand = 0;
+        }
         if (last && o.profile) {
             BP_CK(cudaDeviceSynchronize());
             BP_CK(cudaProfilerStart());
@@ -1797,6 +1809,16 @@ int run(const Options& o)
                    (long long)rows, rows_ms, rows / (rows_ms * 1e6));
         printf("  FCG + %s: %d iterations, sqrt(<r,z>/<r0,z0>) = %.3e, true assembled residual %.3e\n",
                o.mg ? "V-cycle" : "DSS-Jacobi", res.iterations, res.relative, true_rel);
+        if (mg) {
+            // Rank 0's launches in the last solve. FCG and the geometric levels have no generated form yet.
+            const cellwise::VcycleLaunches& l = mg->launches();
+            printf("  last-solve launches: smoother generated %lld hand %lld lines %lld; transfer generated %lld hand "
+                   "%lld; residual generated %lld hand %lld; AMG gather generated %lld hand %lld; FCG hand; geometric "
+                   "levels %s\n",
+                   l.smoother_generated, l.smoother_hand, l.smoother_lines, l.transfer_generated, l.transfer_hand,
+                   l.residual_generated, l.residual_hand, amg_gather_generated, amg_gather_hand,
+                   o.h_levels ? "hand" : "none");
+        }
         if (!converged) printf("  FCG did not reach tol %.1e in %d iterations\n", o.tol, o.maxit);
         printf("  backward error %.3e = ||b - A x|| / (||A|| ||x|| + ||b||); ||A|| %.6e (%d power steps), ||x|| %.6e, "
                "||b|| %.6e; gate %s\n",
