@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-MIROPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "tools", "mir-opt", "mir-opt")
+from marsir_paths import MIROPT  # noqa: E402
 
 KERNEL = """func.func @k(%x: memref<?x4x4xf64>, %y: memref<?x4x4xf64>) {{
   %c0 = arith.constant 0 : index

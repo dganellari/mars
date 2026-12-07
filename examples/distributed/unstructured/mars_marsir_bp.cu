@@ -1988,6 +1988,9 @@ int main(int argc, char** argv)
         }
         else error = "unknown option";
     }
+#ifdef MARS_MARSIR_KERNEL_DIR
+    if (o.ptx_dir.empty()) o.ptx_dir = MARS_MARSIR_KERNEL_DIR;   // the committed kernels, set by CMake
+#endif
     if (!error && o.ptx_dir.empty()) error = "--ptx-dir is required";
     if (!error && o.spec != "bp1" && o.spec != "bp3" && o.spec != "bp1_tri" && o.spec != "bp3_tri")
         error = "--spec is bp1, bp3, bp1_tri or bp3_tri";

@@ -44,7 +44,7 @@ sys.stdout.write(mlir_ir.emit_block_dss({p}, {block}))
         return emulate(ir, p, block)
 
     ir = d.run([d.MIROPT, "-", "--mir-lower-to-nvvm=math=false noalias=true"], ir)
-    out = os.path.join(d.ROOT, "generated", f"block_dss_p{p}_b{block}_sm90.ptx")
+    out = d.generated(f"block_dss_p{p}_b{block}_sm90.ptx")
     print(d.run([sys.executable, os.path.join(d.HERE, "extract_ptx.py"), out, "0"], ir).strip())
     ptx = open(out).read()
     checks = [
@@ -66,7 +66,7 @@ sys.stdout.write(mlir_ir.emit_block_dss({p}, {block}))
 
 def emulate(ir, p, block):
     ir = d.run([d.MIROPT, "-", "--mir-emulate-warp"], ir)
-    work = os.path.join(d.ROOT, "build", "emu_block_dss")
+    work = os.path.join(d.WORK, "emu_block_dss")
     os.makedirs(work, exist_ok=True)
     tsan = "--emu-tsan" in sys.argv
     ir = d.run([d.MLIROPT, "-",

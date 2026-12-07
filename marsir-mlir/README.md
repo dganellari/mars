@@ -23,6 +23,21 @@ cmake -G Ninja -B build \
 ninja -C build mir-opt
 ```
 
+Or inside the MARS build (it finds Homebrew LLVM, or set `MARS_MARSIR_LLVM`):
+
+```bash
+cmake -B build -DMARS_ENABLE_TESTS=ON -DMARS_BUILD_MARSIR_COMPILER=ON
+cmake --build build --target marsir_compiler     # mir-opt in build/marsir-mlir
+cmake --build build --target marsir_kernels      # regenerate into build/marsir-kernels, compare
+ctest --test-dir build -L marsir-host            # references and host checks, no MLIR needed
+ctest --test-dir build -L marsir-emu -j8         # emulator gates, with and without TSan
+ctest --test-dir build -L marsir-regen           # every kernel byte for byte (test/check_generated.py)
+```
+
+`marsir-gpu` (BP driver solves, GPU build with `MARS_ENABLE_MARSIR`) runs on the cluster. The
+CMake build writes only into the build tree; the scripts called by hand still write into
+`generated/`. Tool paths come from `test/marsir_paths.py` (environment overrides listed there).
+
 ## The dialect (`include/mir/MirOps.td`)
 
 - `mir.contract %u, %M {axis}` — the 1D sum-factorization contraction atom

@@ -21,9 +21,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-LLVM = "/opt/homebrew/opt/llvm"
-MIROPT = os.path.join(ROOT, "build", "tools", "mir-opt", "mir-opt")
-MLIROPT = os.path.join(LLVM, "bin", "mlir-opt")
+from marsir_paths import LLVM, MIROPT, MLIROPT  # noqa: E402
 RUNNER = os.path.join(LLVM, "bin", "mlir-cpu-runner")
 LIBS = [os.path.join(LLVM, "lib", "libmlir_runner_utils.dylib"),
         os.path.join(LLVM, "lib", "libmlir_c_runner_utils.dylib")]

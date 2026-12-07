@@ -584,10 +584,14 @@ if(MARS_ENABLE_MARSIR)
     # (solvers/mars_cellwise_fcg.hpp).
     add_executable(mars_marsir_bp mars_marsir_bp.cu)
     target_link_libraries(mars_marsir_bp PRIVATE mars ${MARS_MARSIR_DRIVER_LIB})
+    target_compile_definitions(mars_marsir_bp PRIVATE MARS_MARSIR_KERNEL_DIR="${MARS_MARSIR_KERNEL_DIR}")
     if(MARS_BP3_COARSE_REQUESTED)
         include(${CMAKE_SOURCE_DIR}/cmake/MarsBP3Coarse.cmake)
     endif()
     install(TARGETS mars_marsir_bp RUNTIME DESTINATION bin/examples)
+    if(MARS_ENABLE_TESTS)
+        include(${CMAKE_SOURCE_DIR}/tests/marsir/MarsirGpuTests.cmake)
+    endif()
 endif()
 
 # End-to-end release checks on generated meshes (`ctest -L release`).

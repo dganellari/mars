@@ -9,10 +9,21 @@ building build/tools/mir-opt:
   python3 test/check_generated.py bp3 dss            only entries whose output starts with these
   python3 test/check_generated.py --snapshot=DIR     also copy every regenerated file to DIR
   python3 test/check_generated.py --against=DIR      compare with DIR instead of git HEAD
+  python3 test/check_generated.py --frozen           also regenerate the FROZEN files (they differ)
+
+With MARSIR_GENERATED set (the MARS CMake build does this), the pipelines write into that
+directory and each file is compared with the committed copy in generated/, so the source
+tree is left untouched.
 
 --snapshot/--against guard a refactor: snapshot with the unchanged compiler, then check each
-step against it. Some committed files are older than the compiler (not regenerated after a
-schedule change), so HEAD alone cannot tell a refactor's diff from that drift.
+step against it.
+
+FROZEN files are older than the compiler: later schedule commits did not regenerate them, and
+the current compiler no longer reproduces them. They are kept as committed, because MARS loads
+them in measured solves (hl_cellwise: the p-multigrid operators of mars_marsir_cellwise_solve
+--pmg-ptx) or because a new version needs a GPU run first (hl_full_p7_nochain, tet_laplacian).
+The check skips their regeneration but requires them unchanged in git; replacing one means
+regenerating it, validating it on the GPU and removing it from FROZEN in the same commit.
 
 Files under generated/ not in MANIFEST are research artifacts of the older make_ptx_*.sh
 scripts; they are listed as not covered, never silently skipped. On failure the regenerated
@@ -22,6 +33,8 @@ import os
 import shutil
 import subprocess
 import sys
+
+from marsir_paths import COMMITTED, GENERATED
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -50,31 +63,53 @@ for p in (1, 3, 7):
         MANIFEST[f"block_dss_p{p}_b{b}_sm90.ptx"] = ["block_dss_gpu_pipeline.py", str(p), str(b)]
 MANIFEST["tet_laplacian_sm90.ptx"] = ["tet_gpu_pipeline.py"]
 
+# file -> the commit that produced the committed copy
+FROZEN = {
+    "hl_cellwise_p1_sm90.ptx": "c01de5f80",
+    "hl_cellwise_p3_sm90.ptx": "c01de5f80",
+    "hl_cellwise_p1_f32_sm90.ptx": "c01de5f80",
+    "hl_cellwise_p3_f32_sm90.ptx": "c01de5f80",
+    "hl_cellwise_p7_f32_sm90.ptx": "698d64110",
+    "hl_full_p7_nochain_sm90.ptx": "c86669f4f",
+    "tet_laplacian_sm90.ptx": "0a93b8c4a",
+}
+
 
 def main():
     opt = {a.split("=", 1)[0]: a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--")}
     only = [a for a in sys.argv[1:] if not a.startswith("--")]
     snapshot, against = opt.get("--snapshot"), opt.get("--against")
+    frozen = "--frozen" in sys.argv
     if snapshot:
         os.makedirs(snapshot, exist_ok=True)
-    gen = os.path.join(ROOT, "generated")
-    uncovered = sorted(f for f in os.listdir(gen) if f not in MANIFEST)
+    gen = GENERATED
+    in_tree = os.path.realpath(GENERATED) == os.path.realpath(COMMITTED)
+    uncovered = sorted(f for f in os.listdir(COMMITTED) if f not in MANIFEST)
     failed = []
     for out, args in MANIFEST.items():
         if only and not any(out.startswith(o) for o in only):
             continue
+        if out in FROZEN and not frozen:
+            if subprocess.run(["git", "diff", "--quiet", "HEAD", "--", os.path.join("generated", out)],
+                              cwd=ROOT).returncode != 0:
+                failed.append(out)
+                print(f"FAIL {out}: frozen (from {FROZEN[out]}) but changed in the working tree")
+            else:
+                print(f"frozen {out} (from {FROZEN[out]})")
+            continue
         run = subprocess.run([sys.executable, os.path.join(HERE, args[0]), *args[1:]], cwd=ROOT,
                              capture_output=True, text=True)
         missing = not os.path.exists(os.path.join(gen, out))
-        if against:
-            same = not missing and filecmp.cmp(os.path.join(gen, out), os.path.join(against, out), shallow=False)
+        if against or not in_tree:
+            ref = os.path.join(against or COMMITTED, out)
+            same = not missing and filecmp.cmp(os.path.join(gen, out), ref, shallow=False)
         else:
             same = subprocess.run(["git", "diff", "--quiet", "--", os.path.join("generated", out)], cwd=ROOT).returncode == 0
         if snapshot and not missing:
             shutil.copy2(os.path.join(gen, out), os.path.join(snapshot, out))
         if run.returncode != 0 or not same or missing:
             why = (f"pipeline exit {run.returncode}" if run.returncode else "missing" if missing
-                   else f"differs from {against or 'HEAD'}")
+                   else f"differs from {against or ('HEAD' if in_tree else 'the committed copy')}")
             failed.append(out)
             print(f"FAIL {out}: {why}  (test/{' '.join(args)})")
             if run.returncode:

@@ -74,9 +74,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-LLVM = "/opt/homebrew/opt/llvm"
-MIROPT = os.path.join(ROOT, "build", "tools", "mir-opt", "mir-opt")
-MLIROPT = os.path.join(LLVM, "bin", "mlir-opt")
+from marsir_paths import LLVM, MIROPT, MLIROPT, WORK, generated  # noqa: E402
 
 # U (element field), the metric, and the output are per element; Btil/Dtil/Dm/W
 # are the reference operators and are shared by every element.
@@ -209,7 +207,7 @@ def finish(ir, p, tag, no_chain, prefix="hl_full", stats=None, direct=False, max
     """The batched kernel (before --mir-gpu-wrap) -> PTX in generated/, and its checks."""
     ir = run([MIROPT, "-", f"--mir-lower-to-nvvm=maxnreg={maxnreg} vector=true"], ir)
 
-    out = os.path.join(ROOT, "generated", f"{prefix}_p{p}{tag}_sm90.ptx")
+    out = generated(f"{prefix}_p{p}{tag}_sm90.ptx")
     print(run([sys.executable, os.path.join(HERE, "extract_ptx.py"), out, "0"], ir).strip())
 
     ptx = open(out).read()
@@ -247,7 +245,7 @@ def emulate(ir, p, harness="emu_hl_mma.cpp", defines=()):
     tools/emu_hl_mma.cpp against the Knaus oracle (or by another harness, with its
     -D defines: test/bp_gpu_pipeline.py)."""
     E = next((int(a.split("=", 1)[1]) for a in sys.argv if a.startswith("--emu-e=")), 3)
-    work = os.path.join(ROOT, "build", "emu")
+    work = os.path.join(WORK, "emu")
     os.makedirs(work, exist_ok=True)
     # --trace-shared: count the shared-memory wavefronts of block 0, access by access
     # (bank conflicts); the trace ids are listed in build/emu/trace_map.txt.
