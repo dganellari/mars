@@ -21,7 +21,7 @@ step against it.
 FROZEN files are older than the compiler: later schedule commits did not regenerate them, and
 the current compiler no longer reproduces them. They are kept as committed, because MARS loads
 them in measured solves (hl_cellwise: the p-multigrid operators of mars_marsir_cellwise_solve
---pmg-ptx) or because a new version needs a GPU run first (hl_full_p7_nochain, tet_laplacian).
+--pmg-ptx) or because a new version needs a GPU run first (hl_full_p7_nochain).
 The check skips their regeneration and requires the committed bytes (SHA-256 below), so a
 commit that replaces one fails until it is also removed from FROZEN: regenerate it, validate it
 on the GPU and remove it in the same commit.
@@ -73,7 +73,6 @@ FROZEN = {
     "hl_cellwise_p3_f32_sm90.ptx": ("c01de5f80", "a47d74a7a1121d9629fc9587c5e7e91c1e228997cc114d716e8fbbfb7ccb843a"),
     "hl_cellwise_p7_f32_sm90.ptx": ("698d64110", "76c5d95bdb44b7255ec40b830fca3770b6abf6346437ca254b4b5fc75fe78e46"),
     "hl_full_p7_nochain_sm90.ptx": ("c86669f4f", "c6b7c9c63f5b889eb15595378d61807363044837c0e6cdf251dda6bc41af6007"),
-    "tet_laplacian_sm90.ptx": ("0a93b8c4a", "1553102e55e1610e1f709c348c9754f7aba2ebed82a8051af34ebf4b5fdc301b"),
 }
 
 

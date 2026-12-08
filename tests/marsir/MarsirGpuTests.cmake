@@ -59,3 +59,12 @@ foreach(np 1 ${MARS_MARSIR_GPU_TEST_RANKS})
                         --dss-ptx ${_mg_dir}/dss_p3_sm90.ptx --amg-dss-ptx ${_mg_dir}/dss_p1_sm90.ptx)
     endif()
 endforeach()
+
+# The generated collapsed tet (p = 3) against the hand-written CUDA kernel and the host apply.
+if(TARGET mars_marsir_tet_apply)
+    add_test(NAME marsir.gpu.tet_p3.apply
+             COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/marsir-mlir/test/ctest_gate.py "TET APPLY: PASS" --
+                     ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:mars_marsir_tet_apply> ${MPIEXEC_POSTFLAGS} --elements 4096 --reps 10)
+    set_tests_properties(marsir.gpu.tet_p3.apply PROPERTIES LABELS marsir-gpu TIMEOUT 300)
+endif()
