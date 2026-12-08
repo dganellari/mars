@@ -356,16 +356,21 @@ def _emit_flux_sum(expr, names, lines):
     return result
 
 
-def _emit_tet_diffusion(ga, p, q, real):
+def _emit_tet_galerkin(ga, p, q, real):
     """Collapsed modal tet with p+1 points per direction; keep the GPU driver's ABI."""
     if p < 1 or q not in (None, p + 1) or real != "f64":
-        raise ValueError("tet diffusion requires p >= 1, q = p+1 in each direction and f64")
+        raise ValueError("tet Galerkin requires p >= 1, q = p+1 in each direction and f64")
     n = p + 1
     matrix, field, table_c = (f"tensor<{'x'.join([str(n)] * rank)}xf64>"
                               for rank in (2, 3, 4))
-    tables = {"A": matrix, "Ad": matrix, "AT": matrix, "AdT": matrix,
-              "B": field, "Bd": field, "C": table_c, "Cd": table_c}
-    args = [("u", field), *tables.items(), *((g, field) for g in TET_METRIC)]
+    if ga.needs_grad:
+        tables = {"A": matrix, "Ad": matrix, "AT": matrix, "AdT": matrix,
+                  "B": field, "Bd": field, "C": table_c, "Cd": table_c}
+        metric = TET_METRIC
+    else:
+        tables = {"A": matrix, "AT": matrix, "B": field, "C": table_c}
+        metric = ("g0",)
+    args = [("u", field), *tables.items(), *((g, field) for g in metric)]
     signature = ", ".join(f"%{name}: {ty}" for name, ty in args)
     lines = [f"func.func @{ga.op.name}({signature}) -> {field} {{"]
 
@@ -379,16 +384,19 @@ def _emit_tet_diffusion(ga, p, q, real):
         lines.append(f"  %{dest} = {op} %{source}, %{table} {{{', '.join(attrs)}}} "
                      f": ({field}, {tables[table]}) -> {field}")
 
-    # Differentiate one PKD factor at a time. The modal sums for C and B
-    # end at p-i-j and p-i respectively; A spans the full first axis.
-    factors = [("Ad", "B", "C"), ("A", "Bd", "C"), ("A", "B", "Cd")]
-    for d, (a, b, c) in enumerate(factors):
+    def evaluate(dest, d, a, b, c):
         sweep(f"f1_{d}", "u", c, 2)
         sweep(f"f2_{d}", f"f1_{d}", b, 1)
-        sweep(f"du{d}", f"f2_{d}", a + "T", 0)
+        sweep(dest, f"f2_{d}", a + "T", 0)
+
+    def integrate(dest, src, d, a, b, c):
+        sweep(f"h1_{d}", src, a, 0)
+        sweep(f"h2_{d}", f"h1_{d}", b, 1, transpose=True)
+        sweep(dest, f"h2_{d}", c, 2, transpose=True)
 
     def flux(dest, inputs, expr):
-        operands = ", ".join(f"%{v}" for v in inputs)
+        # In the spec u is the evaluated field; in the function %u is modal.
+        operands = ", ".join("%uq" if v == "u" else f"%{v}" for v in inputs)
         types = ", ".join([field] * len(inputs))
         names = {v: f"%arg{i}" for i, v in enumerate(inputs)}
         params = ", ".join(f"{v}: f64" for v in names.values())
@@ -397,15 +405,21 @@ def _emit_tet_diffusion(ga, p, q, real):
         result = _emit_flux_sum(expr, names, lines)
         lines.extend([f"    mir.yield {result} : f64", "  }"])
 
-    for d, (_, expr) in enumerate(ga.outputs):
-        inputs = sorted(expr.free_vars())
-        # A constant law still needs a grid to define the pointwise iteration.
-        flux(f"dv{d}", inputs or ["du0"], expr)
-    for d, (a, b, c) in enumerate(factors):
-        sweep(f"h1_{d}", f"dv{d}", a, 0)
-        sweep(f"h2_{d}", f"h1_{d}", b, 1, transpose=True)
-        sweep(f"y{d}", f"h2_{d}", c, 2, transpose=True)
-    flux("y", ["y0", "y1", "y2"], parse_expr("y0 + y1 + y2"))
+    if ga.needs_grad:
+        factors = [("Ad", "B", "C"), ("A", "Bd", "C"), ("A", "B", "Cd")]
+        for d, factor in enumerate(factors):
+            evaluate(f"du{d}", d, *factor)
+        for name, expr in ga.outputs:
+            flux(name, sorted(expr.free_vars()) or ["du0"], expr)
+        for d, factor in enumerate(factors):
+            integrate(f"y{d}", f"dv{d}", d, *factor)
+        flux("y", ["y0", "y1", "y2"], parse_expr("y0 + y1 + y2"))
+    else:
+        evaluate("uq", 0, "A", "B", "C")
+        _, expr = ga.outputs[0]
+        inputs = sorted(expr.free_vars()) or ["u"]
+        flux("v", inputs, expr)
+        integrate("y", "v", 0, "A", "B", "C")
     lines.extend([f"  return %y : {field}", "}"])
     return "\n".join(lines) + "\n"
 
@@ -431,7 +445,7 @@ def emit_galerkin(ga, p=7, q=None, real="f64"):
     from them the inputs the spec reads: wdetj = w det J and m_de = w adj adj^T / det
     (= w det J J^-1 J^-T). Nothing per Gauss point is stored or staged."""
     if ga.op.element == "tet":
-        return _emit_tet_diffusion(ga, p, q, real)
+        return _emit_tet_galerkin(ga, p, q, real)
     o = ga.op
     n = p + 1
     q = q or p + 2

@@ -32,7 +32,7 @@ def main(argv=None):
     if args.degree is not None and (op.form != "galerkin" or args.backend != "mlir"):
         ap.error("--degree applies to Galerkin --backend mlir")
     if op.element == "tet" and args.backend != "mlir":
-        ap.error("tet diffusion currently supports --backend mlir")
+        ap.error("tet operators currently support --backend mlir")
     if op.form == "galerkin" and args.backend == "mlir":
         default_degree = 3 if op.element == "tet" else 7
         text = mlir_ir.emit_galerkin(ea, p=default_degree if args.degree is None else args.degree)

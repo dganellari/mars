@@ -153,5 +153,7 @@ endforeach()
 # 9 elements so the last 8-element block is partial.
 marsir_test(emu.tet_p3      marsir-emu "TET WARP EMULATION.*: PASS" 900  test/tet_gpu_pipeline.py --cellwise --emulate --emu-e=9)
 marsir_test(emu.tet_p3.tsan marsir-emu "TET WARP EMULATION.*: PASS" 1800 test/tet_gpu_pipeline.py --cellwise --emulate --emu-tsan --emu-e=9)
+marsir_test(emu.tet_mass_p3      marsir-emu "tet BP1 warp emulation.*: PASS" 900  test/tet_gpu_pipeline.py --mass --emulate --emu-e=9)
+marsir_test(emu.tet_mass_p3.tsan marsir-emu "tet BP1 warp emulation.*: PASS" 1800 test/tet_gpu_pipeline.py --mass --emulate --emu-tsan --emu-e=9)
 
 marsir_test(regen marsir-regen "GENERATED CHECK: PASS" 3600 test/check_generated.py)

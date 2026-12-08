@@ -30,6 +30,8 @@ thread per element:
   --emulate [--emu-tsan]: the scheduled kernel on the CPU (tools/emu_tet.cpp) against MARS's
   hand-written host apply, optionally under ThreadSanitizer.
 
+--mass selects the degree-three BP1 spec and its cell-wise schedule.
+
 Run from marsir-mlir/:  python3 test/tet_gpu_pipeline.py [--cellwise [--emulate [--emu-tsan]]]
 """
 import os
@@ -56,32 +58,35 @@ def run(cmd, data):
     return p.stdout
 
 
-def cellwise(src):
+def cellwise(src, name="tet_laplacian"):
     import hl_gpu_pipeline as hl
     ir = run([MIROPT, "-", "--convert-mir-to-linalg=simplex-box=true",
               "--one-shot-bufferize=bufferize-function-boundaries=true "
               "function-boundary-type-conversion=identity-layout-map"], src)
     ir = run([MLIROPT, "-", "--canonicalize", "--buffer-results-to-out-params=hoist-static-allocs=true"], ir)
-    n_args = len(re.search(r"func\.func @tet_laplacian\((.*?)\) \{", ir, re.S).group(1).split(", "))
-    elements = sorted(PER_ELEMENT | {n_args - 1})
-    ir = run([MIROPT, "-", f"--mir-mark-kernel=func=tet_laplacian elements={','.join(map(str, elements))} "
+    n_args = len(re.search(rf"func\.func @{name}\((.*?)\) \{{", ir, re.S).group(1).split(", "))
+    mass = name == "tet_mass"
+    per_element = {0, 5} if mass else PER_ELEMENT  # mass ABI: u, A, AT, B, C, g0
+    elements = sorted(per_element | {n_args - 1})
+    ir = run([MIROPT, "-", f"--mir-mark-kernel=func={name} elements={','.join(map(str, elements))} "
               "stage-in=0 stage-out=-1"], ir)
     ir = run([MIROPT, "-", "--mir-cellwise-schedule=warps=4", "--canonicalize", "--cse",
               "--mir-fuse-phases", "--canonicalize", "--cse",
               "--mir-warp-per-element=pad-scratch=1 fit-shared=true", "--canonicalize", "--cse",
               "--loop-invariant-code-motion"], ir)
     if "--emulate" in sys.argv:
-        return hl.emulate(ir, 3, harness="emu_tet.cpp")
-    return hl.finish(ir, 3, "", no_chain=True, prefix="tet_cellwise")
+        return hl.emulate(ir, 3, harness="emu_tet_mass.cpp" if mass else "emu_tet.cpp")
+    return hl.finish(ir, 3, "", no_chain=True, prefix="tet_mass" if mass else "tet_cellwise")
 
 
 def main():
+    name = "tet_mass" if "--mass" in sys.argv else "tet_laplacian"
     compiler = os.path.join(os.path.dirname(ROOT), "marsir-compiler")
     src = run([sys.executable, os.path.join(compiler, "marsir-emit.py"),
-               os.path.join(compiler, "specs", "tet_laplacian.op"),
+               os.path.join(compiler, "specs", name + ".op"),
                "--backend", "mlir", "--degree", "3"], None)
-    if "--cellwise" in sys.argv:
-        return cellwise(src)
+    if "--cellwise" in sys.argv or name == "tet_mass":
+        return cellwise(src, name)
     ir = run([MIROPT, "-", "--convert-mir-to-linalg"], src)
     ir = run([MLIROPT, "-",
               "--one-shot-bufferize=bufferize-function-boundaries "

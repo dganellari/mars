@@ -144,14 +144,17 @@ def synthesize(op: Operator):
     if op.element == "tet":
         if op.form != "galerkin" or op.geometry != "stored":
             raise ValueError("tet requires form = galerkin with stored geometry")
-        if [k for k, _ in op.outputs] != ["dv0", "dv1", "dv2"]:
-            raise ValueError("tet diffusion requires the three gradient outputs dv0, dv1, dv2")
+        outputs = [k for k, _ in op.outputs]
+        mass = outputs == ["v"]
+        if not mass and outputs != ["dv0", "dv1", "dv2"]:
+            raise ValueError("tet requires v for mass or dv0, dv1, dv2 for diffusion")
         fv = set().union(*(expr.free_vars() for _, expr in op.outputs))
-        unknown = fv.difference(TET_METRIC, ("du0", "du1", "du2"))
+        allowed = {"u", "g0"} if mass else {*TET_METRIC, "du0", "du1", "du2"}
+        unknown = fv - allowed
         if unknown:
-            raise ValueError(f"unknown input(s) for tet diffusion: {sorted(unknown)}")
-        return GalerkinApply(op, needs_u=False, needs_grad=True, geometry=len(TET_METRIC),
-                             free_vars=fv)
+            raise ValueError(f"unknown input(s) for tet {outputs}: {sorted(unknown)}")
+        return GalerkinApply(op, needs_u=mass, needs_grad=not mass,
+                             geometry=1 if mass else len(TET_METRIC), free_vars=fv)
     if op.form == "galerkin":
         fv = set()
         for _, expr in op.outputs:

@@ -514,14 +514,9 @@ func.func @main() {{
     return ok
 
 
-def gate8(box=False, degree=3):
-    """THE FULL COLLAPSED-TET OPERATOR in high-level mir: y = B^T G_c B u on the
-    Duffy tetrahedron, sum-factorized, executed and compared against an independently assembled
-    dense modal matrix.
-
-    Six stages per gradient component. The p sweep is full-range (mir.contract);
-    the q and r sweeps are ragged (mir.simplex_contract, axis 1 / 2, forward and
-    transposed). This is the tet analogue of gate 5."""
+def gate8(box=False, degree=3, mass=False):
+    """Execute the authored tet operator and compare every modal slot with a
+    dense mass or stiffness matrix assembled directly from the basis tables."""
     D = degree
     W = n = D + 1
     rng = np.random.RandomState(23)
@@ -534,34 +529,42 @@ def gate8(box=False, degree=3):
     # Assemble all modal gradients directly at every point, independently of
     # the compiler's collapsed sweeps. Inactive modal slots contribute zero.
     modes = [(i, j, k) for i in range(W) for j in range(W - i) for k in range(W - i - j)]
-    gradients = np.empty((3, n**3, len(modes)))
-    for d, (af, bf, cf) in enumerate([(Ad, B, C), (A, Bd, C), (A, B, Cd)]):
-        for column, (i, j, k) in enumerate(modes):
-            gradients[d, :, column] = np.einsum("a,b,c->abc", af[i], bf[i, j],
-                                                 cf[i, j, k]).ravel()
-    stiffness = np.einsum("aqi,abq,bqj->ij", gradients, G.reshape(3, 3, -1),
-                          gradients, optimize=True)
+    def modal_values(af, bf, cf):
+        return np.column_stack([np.einsum("a,b,c->abc", af[i], bf[i, j], cf[i, j, k]).ravel()
+                                for i, j, k in modes])
+
+    if mass:
+        weights = rng.uniform(0.1, 2., (n, n, n))
+        basis = modal_values(A, B, C)
+        matrix = basis.T @ (weights.reshape(-1, 1) * basis)
+        name = "tet_mass"
+        arguments = [("u", u), ("Am", A), ("AmT", A.T), ("Bm", B), ("Cm", C), ("g0", weights)]
+    else:
+        gradients = np.stack([modal_values(Ad, B, C), modal_values(A, Bd, C), modal_values(A, B, Cd)])
+        matrix = np.einsum("aqi,abq,bqj->ij", gradients, G.reshape(3, 3, -1),
+                           gradients, optimize=True)
+        name = "tet_laplacian"
+        arguments = [("u", u), ("Am", A), ("Adm", Ad), ("AmT", A.T), ("AdmT", Ad.T),
+                     ("Bm", B), ("Bdm", Bd), ("Cm", C), ("Cdm", Cd)]
+        arguments.extend((f"g{a}{b}", G[a, b]) for a in range(3) for b in range(3))
     indices = tuple(np.asarray(modes).T)
     expected = np.zeros_like(u)
-    expected[indices] = stiffness @ u[indices]
+    expected[indices] = matrix @ u[indices]
 
     T3 = f"tensor<{W}x{W}x{W}xf64>"
-    arguments = [("u", u), ("Am", A), ("Adm", Ad), ("AmT", A.T), ("AdmT", Ad.T),
-                 ("Bm", B), ("Bdm", Bd), ("Cm", C), ("Cdm", Cd)]
-    arguments.extend((f"g{a}{b}", G[a, b]) for a in range(3) for b in range(3))
     decls = [cst(name, data) for name, data in arguments]
     args = ", ".join("%" + name for name, _ in arguments)
     types = ", ".join(f"tensor<{'x'.join(map(str, data.shape))}xf64>" for _, data in arguments)
     compiler = os.path.join(os.path.dirname(ROOT), "marsir-compiler")
     source = subprocess.check_output([sys.executable, os.path.join(compiler, "marsir-emit.py"),
-                                      os.path.join(compiler, "specs", "tet_laplacian.op"),
+                                      os.path.join(compiler, "specs", name + ".op"),
                                       "--backend", "mlir", "--degree", str(D)], text=True)
     payload = f"""
 {source}
 func.func private @printMemrefF64(tensor<*xf64>)
 func.func @main() {{
 {chr(10).join(decls)}
-    %y = call @tet_laplacian({args}) : ({types}) -> {T3}
+    %y = call @{name}({args}) : ({types}) -> {T3}
 {cst("exp", expected)}
     %scale = arith.constant 1.0e12 : f64
     %diff = mir.flux ins(%y, %exp) : ({T3}, {T3}) -> {T3} {{
@@ -579,12 +582,13 @@ func.func @main() {{
     got = run_pipeline(payload, "--convert-mir-to-linalg=simplex-box=true" if box else "--convert-mir-to-linalg")
     scaled = np.max(np.abs(got)) if len(got) else 9e9
     ok = len(got) == W * W * W and scaled < 1.0
-    print(f"gate 8{'b' if box else ' '}(tet .op vs dense matrix, p={D}): max|err| = {scaled:.3e}e-12  {'PASS' if ok else 'FAIL'}")
+    print(f"gate 8{'b' if box else ' '}({name}.op vs dense matrix, p={D}): max|err| = {scaled:.3e}e-12  {'PASS' if ok else 'FAIL'}")
     return ok
 
 
 if __name__ == "__main__":
     # 7b / 8b: the same tet stages with mir.simplex_contract lowered as a masked box (simplex-box).
     ok = gate1() & gate2() & gate3() & gate4() & gate5() & gate6() & gate7() & gate8() & gate7(True) & gate8(True)
+    ok = gate8(mass=True) & gate8(box=True, mass=True) & ok
     print("ALL PASS (mir lowering executes correctly)" if ok else "FAILED")
     sys.exit(0 if ok else 1)
