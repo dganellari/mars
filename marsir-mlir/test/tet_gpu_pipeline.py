@@ -2,7 +2,7 @@
 """P4: the collapsed-tet operator from high-level mir to a GPU kernel, by passes
 only -- no Python low-level emit.
 
-    test/tet_laplacian.mlir                 high-level mir (hand-authored)
+    specs/tet_laplacian.op                  collapsed basis sweeps and authored flux -> mir
       --convert-mir-to-linalg               ragged scf nests + linalg
       one-shot-bufferize                    tensors -> memrefs
       --buffer-results-to-out-params        destination-passing (a kernel cannot
@@ -17,7 +17,7 @@ only -- no Python low-level emit.
       --gpu-lower-to-nvvm-pipeline          PTX
 
 Numerics for the operator are gated separately by exec_gate.py gate 8 (against
-tet_galerkin.py) and the four ragged stages by gate 7.
+a dense modal matrix) and the four ragged stages by gate 7.
 
 --cellwise: the schedule the hexahedral operators use for small elements instead of one
 thread per element:
@@ -45,7 +45,7 @@ from marsir_paths import MIROPT, MLIROPT, generated  # noqa: E402
 # C/Cd (1..8) are the PKD reference tables -- identical for every element, so
 # batching them would be wrong. They share a type with the metrics, which is why
 # --mir-batch-elements takes an explicit marker instead of guessing from shapes.
-# In a real front-end these markers come from the operator spec.
+# This driver uses the fixed stored-metric ABI.
 PER_ELEMENT = {0} | set(range(9, 18))     # u, then g00..g22; the out-param is appended
 
 
@@ -76,7 +76,10 @@ def cellwise(src):
 
 
 def main():
-    src = open(os.path.join(HERE, "tet_laplacian.mlir")).read()
+    compiler = os.path.join(os.path.dirname(ROOT), "marsir-compiler")
+    src = run([sys.executable, os.path.join(compiler, "marsir-emit.py"),
+               os.path.join(compiler, "specs", "tet_laplacian.op"),
+               "--backend", "mlir", "--degree", "3"], None)
     if "--cellwise" in sys.argv:
         return cellwise(src)
     ir = run([MIROPT, "-", "--convert-mir-to-linalg"], src)

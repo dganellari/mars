@@ -160,15 +160,32 @@ generated primal == hand kernel at `gen_vs_hand_rel = 3.357e-16`; the JVP gate
 differences on the nonlinear demo. Host sweeps p=1..8 are bit-identical
 (`parity_rel = 0`).
 
+## Tetrahedral diffusion from a specification
+
+Run this from `marsir-compiler/` to see the degree-three operator:
+
+```sh
+python3 marsir-emit.py specs/tet_laplacian.op --backend mlir --degree 3
+```
+
+The three expressions in the spec give the flux at a quadrature point. The driver
+supplies the nine weighted metric fields and the collapsed basis tables. The front
+end emits two sweeps with mode-dependent bounds and one full sweep per gradient
+component, then integrates each flux component back to the modes. At degree three
+there are 20 active modes in a 4 × 4 × 4 array. This path uses FP64 and
+`p+1` quadrature points along each axis.
+
+From `marsir-mlir/`, `python3 test/tet_gpu_pipeline.py --cellwise` compiles that
+spec to the scheduled degree-three NVIDIA kernel. `python3 test/exec_gate.py`
+checks the emitted operator against a separately assembled dense matrix.
+
 ## Status / roadmap
 
 - **Done:** `.op` → IR → CUDA/HIP/host source; host parity bit-identical p=1..8;
   symbolic JVP (linear J==A ~2e-16, nonlinear vs FD ~1e-10); GH200 CUDA parity;
   collapsed-tet Galerkin backend (== dense oracle p=2..5); the mlir backends
   feeding Stage 2 (all six Stage-2 execution gates pass on their output).
-- **Next:** a CUDA/HIP tet kernel from the tet backend; a proper `element = tet`
-  spec with authored flux + tet symbolic diff; persist the tet reference basis
-  library (`validate_tet.py` still needs `MARSIR_TET_ORACLE`); wire the generated
+- **Next:** a tetrahedral mass specification and tet symbolic differentiation; wire the generated
   JVP as the Newton matvec; the launch-parameter autotuner.
 - **Stage 2 (real, alive):** the `mir` MLIR dialect in `marsir-mlir/` — lowering
   passes, FP64 DMMA tensor-core schedule, warp distribution. See

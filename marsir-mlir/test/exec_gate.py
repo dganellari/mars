@@ -514,15 +514,15 @@ func.func @main() {{
     return ok
 
 
-def gate8(box=False):
+def gate8(box=False, degree=3):
     """THE FULL COLLAPSED-TET OPERATOR in high-level mir: y = B^T G_c B u on the
-    Duffy tetrahedron, sum-factorized, executed and compared against a NumPy
-    transcription of tet_galerkin.py (the validated reference).
+    Duffy tetrahedron, sum-factorized, executed and compared against an independently assembled
+    dense modal matrix.
 
     Six stages per gradient component. The p sweep is full-range (mir.contract);
     the q and r sweeps are ragged (mir.simplex_contract, axis 1 / 2, forward and
     transposed). This is the tet analogue of gate 5."""
-    D = 3
+    D = degree
     W = n = D + 1
     rng = np.random.RandomState(23)
     u  = rng.uniform(-1, 1, (W, W, W))
@@ -531,100 +531,37 @@ def gate8(box=False):
     C  = rng.uniform(-1, 1, (W, W, W, n)); Cd = rng.uniform(-1, 1, (W, W, W, n))
     G  = rng.uniform(-1, 1, (3, 3, n, n, n))
 
-    # --- NumPy oracle: tet_galerkin.py, transcribed ---
-    def sweep(Af, Bf, Cf):
-        f1 = np.zeros((W, W, n)); f2 = np.zeros((W, n, n)); g = np.zeros((n, n, n))
-        for p in range(W):
-            for q in range(W - p):
-                for k in range(n):
-                    f1[p, q, k] = sum(u[p, q, r] * Cf[p, q, r, k] for r in range(W - p - q))
-        for p in range(W):
-            for j in range(n):
-                for k in range(n):
-                    f2[p, j, k] = sum(Bf[p, q, j] * f1[p, q, k] for q in range(W - p))
-        for i in range(n):
-            for j in range(n):
-                for k in range(n):
-                    g[i, j, k] = sum(Af[p, i] * f2[p, j, k] for p in range(W))
-        return g
-    grad = [sweep(Ad, B, C), sweep(A, Bd, C), sweep(A, B, Cd)]
-    flux = [sum(G[a, b] * grad[b] for b in range(3)) for a in range(3)]
-
-    def tsweep(Af, Bf, Cf, fl):
-        h1 = np.zeros((W, n, n)); h2 = np.zeros((W, W, n)); yy = np.zeros((W, W, W))
-        for p in range(W):
-            for j in range(n):
-                for k in range(n):
-                    h1[p, j, k] = sum(Af[p, i] * fl[i, j, k] for i in range(n))
-        for p in range(W):
-            for q in range(W - p):
-                for k in range(n):
-                    h2[p, q, k] = sum(Bf[p, q, j] * h1[p, j, k] for j in range(n))
-        for p in range(W):
-            for q in range(W - p):
-                for r in range(W - p - q):
-                    yy[p, q, r] = sum(Cf[p, q, r, k] * h2[p, q, k] for k in range(n))
-        return yy
-    expected = (tsweep(Ad, B, C, flux[0]) + tsweep(A, Bd, C, flux[1])
-                + tsweep(A, B, Cd, flux[2]))
+    # Assemble all modal gradients directly at every point, independently of
+    # the compiler's collapsed sweeps. Inactive modal slots contribute zero.
+    modes = [(i, j, k) for i in range(W) for j in range(W - i) for k in range(W - i - j)]
+    gradients = np.empty((3, n**3, len(modes)))
+    for d, (af, bf, cf) in enumerate([(Ad, B, C), (A, Bd, C), (A, B, Cd)]):
+        for column, (i, j, k) in enumerate(modes):
+            gradients[d, :, column] = np.einsum("a,b,c->abc", af[i], bf[i, j],
+                                                 cf[i, j, k]).ravel()
+    stiffness = np.einsum("aqi,abq,bqj->ij", gradients, G.reshape(3, 3, -1),
+                          gradients, optimize=True)
+    indices = tuple(np.asarray(modes).T)
+    expected = np.zeros_like(u)
+    expected[indices] = stiffness @ u[indices]
 
     T3 = f"tensor<{W}x{W}x{W}xf64>"
-    TQ = f"tensor<{n}x{n}x{n}xf64>"
-    TF1 = f"tensor<{W}x{W}x{n}xf64>"
-    TF2 = f"tensor<{W}x{n}x{n}xf64>"
-    TB = f"tensor<{W}x{W}x{n}xf64>"
-    TC = f"tensor<{W}x{W}x{W}x{n}xf64>"
-    TA = f"tensor<{W}x{n}xf64>"
-    TAT = f"tensor<{n}x{W}xf64>"
-
-    decls = [cst("u", u), cst("Am", A), cst("Adm", Ad), cst("AmT", A.T),
-             cst("AdmT", Ad.T), cst("Bm", B), cst("Bdm", Bd),
-             cst("Cm", C), cst("Cdm", Cd)]
-    for a in range(3):
-        for b in range(3):
-            decls.append(cst(f"g{a}{b}", G[a, b]))
-
-    body = []
-    # forward: per component, ragged r sweep -> ragged q sweep -> full p sweep
-    for c, (af, bf, cf) in enumerate([("AdmT", "Bm", "Cm"), ("AmT", "Bdm", "Cm"),
-                                      ("AmT", "Bm", "Cdm")]):
-        body.append(f"""    %f1_{c} = mir.simplex_contract %u, %{cf} {{degree = {D} : i64, axis = 2 : i64}}
-         : ({T3}, {TC}) -> {TF1}
-    %f2_{c} = mir.simplex_contract %f1_{c}, %{bf} {{degree = {D} : i64, axis = 1 : i64}}
-         : ({TF1}, {TB}) -> {TF2}
-    %gr{c} = mir.contract %f2_{c}, %{af} {{axis = 0 : i64}} : ({TF2}, {TAT}) -> {TQ}""")
-    # pointwise flux: the 3x3 collapse metric maps gradient -> flux
-    for a in range(3):
-        body.append(f"""    %fx{a} = mir.flux ins(%gr0, %gr1, %gr2, %g{a}0, %g{a}1, %g{a}2)
-         : ({TQ}, {TQ}, {TQ}, {TQ}, {TQ}, {TQ}) -> {TQ} {{
-    ^bb0(%d0: f64, %d1: f64, %d2: f64, %m0: f64, %m1: f64, %m2: f64):
-      %p0 = arith.mulf %m0, %d0 : f64
-      %p1 = arith.mulf %m1, %d1 : f64
-      %p2 = arith.mulf %m2, %d2 : f64
-      %s0 = arith.addf %p0, %p1 : f64
-      %s1 = arith.addf %s0, %p2 : f64
-      mir.yield %s1 : f64
-    }}""")
-    # transpose: integrate the flux back to modal coefficients
-    for c, (af, bf, cf) in enumerate([("Adm", "Bm", "Cm"), ("Am", "Bdm", "Cm"),
-                                      ("Am", "Bm", "Cdm")]):
-        body.append(f"""    %h1_{c} = mir.contract %fx{c}, %{af} {{axis = 0 : i64}} : ({TQ}, {TA}) -> {TF2}
-    %h2_{c} = mir.simplex_contract %h1_{c}, %{bf} {{degree = {D} : i64, axis = 1 : i64, transposed = true}}
-         : ({TF2}, {TB}) -> {TF1}
-    %y{c} = mir.simplex_contract %h2_{c}, %{cf} {{degree = {D} : i64, axis = 2 : i64, transposed = true}}
-         : ({TF1}, {TC}) -> {T3}""")
-    body.append(f"""    %y = mir.flux ins(%y0, %y1, %y2) : ({T3}, {T3}, {T3}) -> {T3} {{
-    ^bb0(%a0: f64, %a1: f64, %a2: f64):
-      %t0 = arith.addf %a0, %a1 : f64
-      %t1 = arith.addf %t0, %a2 : f64
-      mir.yield %t1 : f64
-    }}""")
-
+    arguments = [("u", u), ("Am", A), ("Adm", Ad), ("AmT", A.T), ("AdmT", Ad.T),
+                 ("Bm", B), ("Bdm", Bd), ("Cm", C), ("Cdm", Cd)]
+    arguments.extend((f"g{a}{b}", G[a, b]) for a in range(3) for b in range(3))
+    decls = [cst(name, data) for name, data in arguments]
+    args = ", ".join("%" + name for name, _ in arguments)
+    types = ", ".join(f"tensor<{'x'.join(map(str, data.shape))}xf64>" for _, data in arguments)
+    compiler = os.path.join(os.path.dirname(ROOT), "marsir-compiler")
+    source = subprocess.check_output([sys.executable, os.path.join(compiler, "marsir-emit.py"),
+                                      os.path.join(compiler, "specs", "tet_laplacian.op"),
+                                      "--backend", "mlir", "--degree", str(D)], text=True)
     payload = f"""
+{source}
 func.func private @printMemrefF64(tensor<*xf64>)
 func.func @main() {{
 {chr(10).join(decls)}
-{chr(10).join(body)}
+    %y = call @tet_laplacian({args}) : ({types}) -> {T3}
 {cst("exp", expected)}
     %scale = arith.constant 1.0e12 : f64
     %diff = mir.flux ins(%y, %exp) : ({T3}, {T3}) -> {T3} {{
@@ -642,7 +579,7 @@ func.func @main() {{
     got = run_pipeline(payload, "--convert-mir-to-linalg=simplex-box=true" if box else "--convert-mir-to-linalg")
     scaled = np.max(np.abs(got)) if len(got) else 9e9
     ok = len(got) == W * W * W and scaled < 1.0
-    print(f"gate 8{'b' if box else ' '}(FULL TET operator vs tet_galerkin): max|err| = {scaled:.3e}e-12  {'PASS' if ok else 'FAIL'}")
+    print(f"gate 8{'b' if box else ' '}(tet .op vs dense matrix, p={D}): max|err| = {scaled:.3e}e-12  {'PASS' if ok else 'FAIL'}")
     return ok
 
 

@@ -14,7 +14,7 @@ skeleton. The emitted text round-trips through the real dialect parser
 lowering path, not just a pretty dump.
 """
 
-from ..ir import ElementApply  # noqa: F401  (kept for callers/type context)
+from ..ir import TET_METRIC, ElementApply  # noqa: F401  (kept for callers/type context)
 from ..expr import Num, Var, Unary, Binary, parse_expr
 from .common import AUTOGEN_BANNER
 
@@ -339,6 +339,77 @@ def emit_full(ea, p=7, pad_faces=False, real="f64"):
     return text if real == "f64" else text.replace("f64", real)
 
 
+def _emit_flux_sum(expr, names, lines):
+    # Compute the independent terms of a left-associated sum before adding
+    # them, as in the scheduled tet kernel. Preserve the FP addition order.
+    terms = []
+    while isinstance(expr, Binary) and expr.op == "+":
+        terms.append(expr.rhs)
+        expr = expr.lhs
+    counter = [0]
+    result = to_mlir_ssa(expr, names, lines, counter)
+    values = [to_mlir_ssa(term, names, lines, counter) for term in reversed(terms)]
+    for value in values:
+        dest = _fresh(counter)
+        lines.append(f"    {dest} = arith.addf {result}, {value} : f64")
+        result = dest
+    return result
+
+
+def _emit_tet_diffusion(ga, p, q, real):
+    """Collapsed modal tet with p+1 points per direction; keep the GPU driver's ABI."""
+    if p < 1 or q not in (None, p + 1) or real != "f64":
+        raise ValueError("tet diffusion requires p >= 1, q = p+1 in each direction and f64")
+    n = p + 1
+    matrix, field, table_c = (f"tensor<{'x'.join([str(n)] * rank)}xf64>"
+                              for rank in (2, 3, 4))
+    tables = {"A": matrix, "Ad": matrix, "AT": matrix, "AdT": matrix,
+              "B": field, "Bd": field, "C": table_c, "Cd": table_c}
+    args = [("u", field), *tables.items(), *((g, field) for g in TET_METRIC)]
+    signature = ", ".join(f"%{name}: {ty}" for name, ty in args)
+    lines = [f"func.func @{ga.op.name}({signature}) -> {field} {{"]
+
+    def sweep(dest, source, table, axis, transpose=False):
+        op = "mir.contract" if axis == 0 else "mir.simplex_contract"
+        attrs = [f"axis = {axis} : i64"]
+        if axis:
+            attrs.append(f"degree = {p} : i64")
+            if transpose:
+                attrs.append("transposed = true")
+        lines.append(f"  %{dest} = {op} %{source}, %{table} {{{', '.join(attrs)}}} "
+                     f": ({field}, {tables[table]}) -> {field}")
+
+    # Differentiate one PKD factor at a time. The modal sums for C and B
+    # end at p-i-j and p-i respectively; A spans the full first axis.
+    factors = [("Ad", "B", "C"), ("A", "Bd", "C"), ("A", "B", "Cd")]
+    for d, (a, b, c) in enumerate(factors):
+        sweep(f"f1_{d}", "u", c, 2)
+        sweep(f"f2_{d}", f"f1_{d}", b, 1)
+        sweep(f"du{d}", f"f2_{d}", a + "T", 0)
+
+    def flux(dest, inputs, expr):
+        operands = ", ".join(f"%{v}" for v in inputs)
+        types = ", ".join([field] * len(inputs))
+        names = {v: f"%arg{i}" for i, v in enumerate(inputs)}
+        params = ", ".join(f"{v}: f64" for v in names.values())
+        lines.extend([f"  %{dest} = mir.flux ins({operands}) : ({types}) -> {field} {{",
+                      f"  ^bb0({params}):"])
+        result = _emit_flux_sum(expr, names, lines)
+        lines.extend([f"    mir.yield {result} : f64", "  }"])
+
+    for d, (_, expr) in enumerate(ga.outputs):
+        inputs = sorted(expr.free_vars())
+        # A constant law still needs a grid to define the pointwise iteration.
+        flux(f"dv{d}", inputs or ["du0"], expr)
+    for d, (a, b, c) in enumerate(factors):
+        sweep(f"h1_{d}", f"dv{d}", a, 0)
+        sweep(f"h2_{d}", f"h1_{d}", b, 1, transpose=True)
+        sweep(f"y{d}", f"h2_{d}", c, 2, transpose=True)
+    flux("y", ["y0", "y1", "y2"], parse_expr("y0 + y1 + y2"))
+    lines.extend([f"  return %y : {field}", "}"])
+    return "\n".join(lines) + "\n"
+
+
 def emit_galerkin(ga, p=7, q=None, real="f64"):
     """A form-galerkin operator (marsir.ir.GalerkinApply) on one element as mir: u
     (n^3 GLL values, n = p + 1) -> B along each axis to the q^3 Gauss points (q =
@@ -359,6 +430,8 @@ def emit_galerkin(ga, p=7, q=None, real="f64"):
     them) and forms, in registers, J[a][b] (3 FMAs each), the adjugate and det J, and
     from them the inputs the spec reads: wdetj = w det J and m_de = w adj adj^T / det
     (= w det J J^-1 J^-T). Nothing per Gauss point is stored or staged."""
+    if ga.op.element == "tet":
+        return _emit_tet_diffusion(ga, p, q, real)
     o = ga.op
     n = p + 1
     q = q or p + 2

@@ -23,12 +23,20 @@ def main(argv=None):
                          "host-jvp = Jacobian-action host source (symbolic diff); "
                          "mlir = mir-dialect partial-assembly MLIR")
     ap.add_argument("-o", "--out", help="output file (default: stdout)")
+    ap.add_argument("--degree", type=int, help="polynomial degree for Galerkin MLIR output")
     args = ap.parse_args(argv)
 
     op = parse_spec_file(args.spec)
     ea = synthesize(op)
 
-    if args.backend == "ir":
+    if args.degree is not None and (op.form != "galerkin" or args.backend != "mlir"):
+        ap.error("--degree applies to Galerkin --backend mlir")
+    if op.element == "tet" and args.backend != "mlir":
+        ap.error("tet diffusion currently supports --backend mlir")
+    if op.form == "galerkin" and args.backend == "mlir":
+        default_degree = 3 if op.element == "tet" else 7
+        text = mlir_ir.emit_galerkin(ea, p=default_degree if args.degree is None else args.degree)
+    elif args.backend == "ir":
         text = dump(ea) + "\n"
     elif args.backend == "cuda":
         text = cuda.emit(ea)
