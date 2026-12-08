@@ -19,7 +19,18 @@ only -- no Python low-level emit.
 Numerics for the operator are gated separately by exec_gate.py gate 8 (against
 tet_galerkin.py) and the four ragged stages by gate 7.
 
-Run from marsir-mlir/:  python3 test/tet_gpu_pipeline.py
+--cellwise: the schedule the hexahedral operators use for small elements instead of one
+thread per element:
+      --convert-mir-to-linalg=simplex-box   each simplex sweep as a masked linalg.generic
+                                            over its bounding box (gates 7b and 8b), which
+                                            the schedule distributes over lanes
+      --mir-cellwise-schedule, --mir-fuse-phases, --mir-warp-per-element
+                                            as in hl_gpu_pipeline.py --cellwise
+  -> tet_cellwise_p3_sm90.ptx: kernel tet_laplacian, launch shape tet_laplacian__launch.
+  --emulate [--emu-tsan]: the scheduled kernel on the CPU (tools/emu_tet.cpp) against MARS's
+  hand-written host apply, optionally under ThreadSanitizer.
+
+Run from marsir-mlir/:  python3 test/tet_gpu_pipeline.py [--cellwise [--emulate [--emu-tsan]]]
 """
 import os
 import re
@@ -45,8 +56,29 @@ def run(cmd, data):
     return p.stdout
 
 
+def cellwise(src):
+    import hl_gpu_pipeline as hl
+    ir = run([MIROPT, "-", "--convert-mir-to-linalg=simplex-box=true",
+              "--one-shot-bufferize=bufferize-function-boundaries=true "
+              "function-boundary-type-conversion=identity-layout-map"], src)
+    ir = run([MLIROPT, "-", "--canonicalize", "--buffer-results-to-out-params=hoist-static-allocs=true"], ir)
+    n_args = len(re.search(r"func\.func @tet_laplacian\((.*?)\) \{", ir, re.S).group(1).split(", "))
+    elements = sorted(PER_ELEMENT | {n_args - 1})
+    ir = run([MIROPT, "-", f"--mir-mark-kernel=func=tet_laplacian elements={','.join(map(str, elements))} "
+              "stage-in=0 stage-out=-1"], ir)
+    ir = run([MIROPT, "-", "--mir-cellwise-schedule=warps=4", "--canonicalize", "--cse",
+              "--mir-fuse-phases", "--canonicalize", "--cse",
+              "--mir-warp-per-element=pad-scratch=1 fit-shared=true", "--canonicalize", "--cse",
+              "--loop-invariant-code-motion"], ir)
+    if "--emulate" in sys.argv:
+        return hl.emulate(ir, 3, harness="emu_tet.cpp")
+    return hl.finish(ir, 3, "", no_chain=True, prefix="tet_cellwise")
+
+
 def main():
     src = open(os.path.join(HERE, "tet_laplacian.mlir")).read()
+    if "--cellwise" in sys.argv:
+        return cellwise(src)
     ir = run([MIROPT, "-", "--convert-mir-to-linalg"], src)
     ir = run([MLIROPT, "-",
               "--one-shot-bufferize=bufferize-function-boundaries "

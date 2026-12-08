@@ -1,13 +1,14 @@
-// The MARSIR-generated collapsed-tet Laplacian (marsir-mlir/generated/tet_laplacian_sm90.ptx, p = 3)
-// against MARS's hand-written CUDA kernel (ho_laplacian_tet_apply_scalar) and the host reference
-// (applyHoLaplacianTetElement) on E affine tets. Single GPU, no MPI.
+// A MARSIR-generated collapsed-tet Laplacian (p = 3) against MARS's hand-written CUDA kernel
+// (ho_laplacian_tet_apply_scalar) and the host reference (applyHoLaplacianTetElement) on E affine
+// tets. Single GPU, no MPI.
 //
-//   mars_marsir_tet_apply [--ptx tet_laplacian_sm90.ptx] [--elements E] [--reps r]
+//   mars_marsir_tet_apply [--ptx tet_laplacian_sm90.ptx | tet_cellwise_p3_sm90.ptx] [--elements E] [--reps r]
 //
 // Generated kernel contract (marsir-mlir/test/tet_gpu_pipeline.py): tet_laplacian(u, A, Ad, AT, AdT,
 // B, Bd, C, Cd, g00 .. g22, y), every argument an MLIR memref descriptor; u, g.. and y have a
-// leading element dimension, one block per element. The kernel does not use the thread index, so it
-// is launched with one thread per block.
+// leading element dimension. The scheduled kernel (--cellwise) publishes its launch shape as
+// tet_laplacian__launch = {threads per block, elements per block}; the unscheduled one has none,
+// does not use the thread index and runs one thread per block, one element each.
 
 #include "backend/distributed/unstructured/fem/mars_ho_laplacian_tet.hpp"
 #include "backend/distributed/unstructured/marsir/mars_marsir_ptx_operator.hpp"
@@ -140,6 +141,17 @@ int main(int argc, char** argv)
     CUmodule module = mars::marsir::load_ptx(ptx);
     CUfunction fn = nullptr;
     MARS_MARSIR_CU(cuModuleGetFunction(&fn, module, "tet_laplacian"));
+    unsigned threads = 1;
+    long long per_block = 1;
+    CUdeviceptr shape = 0;
+    size_t shape_bytes = 0;
+    if (cuModuleGetGlobal(&shape, &shape_bytes, module, "tet_laplacian__launch") == CUDA_SUCCESS &&
+        shape_bytes == sizeof(long long[2])) {
+        long long v[2];
+        MARS_MARSIR_CU(cuMemcpyDtoH(v, shape, sizeof(v)));
+        threads = (unsigned)v[0];
+        per_block = v[1];
+    }
     std::vector<Memref> refs;
     refs.emplace_back(d_u, std::vector<long long>{E, n, n, n});
     refs.emplace_back(d_A, std::vector<long long>{n, n});
@@ -156,7 +168,8 @@ int main(int argc, char** argv)
     for (auto& r : refs) r.push(args);
 
     auto generated = [&] {
-        MARS_MARSIR_CU(cuLaunchKernel(fn, (unsigned)E, 1, 1, 1, 1, 1, 0, nullptr, args.data(), nullptr));
+        MARS_MARSIR_CU(cuLaunchKernel(fn, (unsigned)((E + per_block - 1) / per_block), 1, 1, threads, 1, 1, 0, nullptr,
+                                      args.data(), nullptr));
     };
     auto hand = [&] {
         ho_laplacian_tet_apply_scalar<double, P><<<(unsigned)((E + 127) / 128), 128>>>(d_u, d_yh, d_A, d_Ad, d_B, d_Bd,
@@ -186,12 +199,13 @@ int main(int argc, char** argv)
             gen_hand = std::max(gen_hand, std::fabs(yg[x] - yh[x]));
         }
     const double tol = 1e-12 * scale;
-    std::printf("tet p=%d, %lld affine elements, %d modes each\n", P, E, o.nModes);
+    std::printf("tet p=%d, %lld affine elements, %d modes each; generated kernel %s: %u threads, %lld elements per block\n",
+                P, E, o.nModes, ptx.c_str(), threads, per_block);
     std::printf("  max |generated - host| = %.3e, max |hand - host| = %.3e, max |generated - hand| = %.3e (scale %.3e)\n",
                 err_gen, err_hand, gen_hand, scale);
 
     const float ms_gen = time_ms(reps, generated), ms_hand = time_ms(reps, hand);
-    std::printf("  time per apply (unscheduled prototypes, not a performance result): generated %.3f ms, hand %.3f ms\n",
+    std::printf("  time per apply: generated %.3f ms, hand %.3f ms (the hand kernel is a one-thread-per-element prototype)\n",
                 ms_gen, ms_hand);
     const bool pass = err_gen <= tol && err_hand <= tol;
     std::printf("TET APPLY: %s\n", pass ? "PASS" : "FAIL");

@@ -133,6 +133,18 @@ std::optional<std::pair<Value, Value>> mulAdd(Block *region, BlockArgument out) 
   return std::make_pair(mul.getLhs(), mul.getRhs());
 }
 
+// Clones a linalg body at loop indices `ivs`; linalg.index d becomes ivs[d] (the masked
+// simplex sweeps of --convert-mir-to-linalg=simplex-box read their indices).
+void cloneBody(OpBuilder &b, Block *region, IRMapping &map, ValueRange ivs) {
+  for (Operation &rop : region->without_terminator()) {
+    if (auto index = dyn_cast<linalg::IndexOp>(rop)) {
+      map.map(index.getResult(), ivs[index.getDim()]);
+      continue;
+    }
+    b.clone(rop, map);
+  }
+}
+
 bool inConstantSpace(Value v) {
   auto t = dyn_cast<MemRefType>(v.getType());
   auto space = t ? dyn_cast_or_null<IntegerAttr>(t.getMemorySpace()) : IntegerAttr();
@@ -168,7 +180,7 @@ LogicalResult lowerLinalg(linalg::LinalgOp op, Value init, int64_t lanes, int64_
                     ? pb.create<memref::LoadOp>(pl, v, indices(op.getMatchingIndexingMap(in), ivs)).getResult()
                     : v);
       }
-      for (Operation &rop : region->without_terminator()) pb.clone(rop, map);
+      cloneBody(pb, region, map, ivs);
       for (unsigned k = 0; k < outs.size(); ++k)
         pb.create<memref::StoreOp>(pl, map.lookup(region->getTerminator()->getOperand(k)), outs[k]->get(),
                                    indices(op.getMatchingIndexingMap(outs[k]), ivs));
@@ -255,7 +267,7 @@ LogicalResult lowerLinalg(linalg::LinalgOp op, Value init, int64_t lanes, int64_
                                                 accs[kb]));
           continue;
         }
-        for (Operation &rop : region->without_terminator()) bb.clone(rop, map);
+        cloneBody(bb, region, map, ivs);
         next.push_back(map.lookup(region->getTerminator()->getOperand(0)));
       }
       return next;

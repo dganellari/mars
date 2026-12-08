@@ -42,11 +42,11 @@ def cst(name, a):
     return f"    %{name} = arith.constant dense<{fmt_tensor(a)}> : tensor<{shape}>"
 
 
-def run_pipeline(payload):
+def run_pipeline(payload, lowering="--convert-mir-to-linalg"):
     """mir -> linalg -> loops -> LLVM -> execute; return printed floats."""
     env = dict(os.environ, PATH=f"{LLVM}/bin:" + os.environ.get("PATH", ""))
     p1 = subprocess.run(
-        [MIROPT, "-", "--convert-mir-to-linalg",
+        [MIROPT, "-", lowering,
          "--one-shot-bufferize=bufferize-function-boundaries=true "
          "function-boundary-type-conversion=identity-layout-map"],
         input=payload, capture_output=True, text=True, env=env)
@@ -440,7 +440,7 @@ func.func @main() {{
     return ok
 
 
-def gate7():
+def gate7(box=False):
     """The four RAGGED stages of the collapsed tet operator, each executed and
     compared against a NumPy reference. gate4 covers only axis=2 forward; the
     full operator also needs the q-axis sweep and both integrate-back
@@ -505,16 +505,16 @@ func.func @main() {{
     return
 }}
 """
-        got = run_pipeline(payload)
+        got = run_pipeline(payload, "--convert-mir-to-linalg=simplex-box=true" if box else "--convert-mir-to-linalg")
         scaled = np.max(np.abs(got)) if len(got) else 9e9
         good = len(got) == int(np.prod(os_)) and scaled < 1.0
         ok &= good
         label = f"axis={axis}{' transposed' if tr else '          '}"
-        print(f"gate 7 ({label})           : max|err| = {scaled:.3e}e-12  {'PASS' if good else 'FAIL'}")
+        print(f"gate 7{'b' if box else ' '}({label})           : max|err| = {scaled:.3e}e-12  {'PASS' if good else 'FAIL'}")
     return ok
 
 
-def gate8():
+def gate8(box=False):
     """THE FULL COLLAPSED-TET OPERATOR in high-level mir: y = B^T G_c B u on the
     Duffy tetrahedron, sum-factorized, executed and compared against a NumPy
     transcription of tet_galerkin.py (the validated reference).
@@ -639,14 +639,15 @@ func.func @main() {{
     return
 }}
 """
-    got = run_pipeline(payload)
+    got = run_pipeline(payload, "--convert-mir-to-linalg=simplex-box=true" if box else "--convert-mir-to-linalg")
     scaled = np.max(np.abs(got)) if len(got) else 9e9
     ok = len(got) == W * W * W and scaled < 1.0
-    print(f"gate 8 (FULL TET operator vs tet_galerkin): max|err| = {scaled:.3e}e-12  {'PASS' if ok else 'FAIL'}")
+    print(f"gate 8{'b' if box else ' '}(FULL TET operator vs tet_galerkin): max|err| = {scaled:.3e}e-12  {'PASS' if ok else 'FAIL'}")
     return ok
 
 
 if __name__ == "__main__":
-    ok = gate1() & gate2() & gate3() & gate4() & gate5() & gate6() & gate7() & gate8()
+    # 7b / 8b: the same tet stages with mir.simplex_contract lowered as a masked box (simplex-box).
+    ok = gate1() & gate2() & gate3() & gate4() & gate5() & gate6() & gate7() & gate8() & gate7(True) & gate8(True)
     print("ALL PASS (mir lowering executes correctly)" if ok else "FAILED")
     sys.exit(0 if ok else 1)
