@@ -109,8 +109,7 @@ function(marsir_test name label regex timeout script)
 endfunction()
 
 # The references that check themselves. cellwise_bp_ref, _bp_mg_ref, _mixed_ref, _pmg_ref and
-# cellwise_fem are libraries and demos without a pass/fail result; validate_tet waits for a
-# permanent oracle (plan item 4A).
+# cellwise_fem are libraries and demos without a pass/fail result.
 marsir_test(ref.krylov       marsir-host "KRYLOV REFERENCE: PASS"       120 test/cellwise_krylov_ref.py)
 marsir_test(ref.multigrid    marsir-host "MULTIGRID REFERENCE: PASS"    120 test/cellwise_multigrid_ref.py)
 marsir_test(ref.unstructured marsir-host "UNSTRUCTURED REFERENCE: PASS" 120 test/cellwise_unstructured_ref.py)
@@ -119,6 +118,8 @@ marsir_test(validate.host    marsir-host "ALL PASS \\(generated == oracle\\)" 30
             ${PROJECT_SOURCE_DIR}/marsir-compiler/tests/validate_host.py)
 marsir_test(validate.jvp     marsir-host "ALL PASS \\(symbolic Jacobian" 300
             ${PROJECT_SOURCE_DIR}/marsir-compiler/tests/validate_jvp.py)
+marsir_test(validate.tet     marsir-host "ALL PASS \\(generated tet apply == dense oracle == hand apply\\)" 300
+            ${PROJECT_SOURCE_DIR}/marsir-compiler/tests/validate_tet.py)
 
 if(NOT MARS_BUILD_MARSIR_COMPILER)
     return()
