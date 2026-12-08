@@ -13,6 +13,11 @@ and requires A.1 = 0 and symmetry. The PKD tables and the collapse metric come f
 buildHoTetOps / computeHoTetMetric, the same code the hand-written path uses; the external
 tet_ho_ref library this check used before is no longer needed.
 
+It also checks the host Helmholtz apply K + M (the operator of the NektarIR comparison): against
+the dense oracle with the mass term, and on Nektar++'s collapsed quadrature (P+2 Gauss-Lobatto-
+Legendre, P+1 Gauss-Radau-Jacobi (1,0) and (2,0); buildHoTetOpsNektar) against the default P+1
+Gauss-Jacobi rule. Both rules integrate the affine element exactly, so the two must agree.
+
 Run from marsir-compiler/:  python3 tests/validate_tet.py   (MARSIR_WORK: output directory)
 """
 
@@ -48,8 +53,8 @@ int main() {
     std::vector<double> Minv;
     if (!invertDense(std::vector<double>(Bm, Bm + 9), 3, Minv)) { std::printf("singular tet\n"); return 1; }
 
-    std::printf(" p | modes | max|gen - dense| | max|gen - hand| |  A.1=0   | symmetry\n");
-    std::printf("---+-------+------------------+-----------------+----------+---------\n");
+    std::printf(" p | modes | max|gen - dense| | max|gen - hand| |  A.1=0   | symmetry | K+M vs dense | K+M rules\n");
+    std::printf("---+-------+------------------+-----------------+----------+----------+--------------+----------\n");
     int fails = 0;
     for (int D = 2; D <= 5; ++D) {
         const HoTetOps<double> o = buildHoTetOps<double>(D);
@@ -131,9 +136,43 @@ int main() {
         std::vector<double> Av(N), Au(N); Agen(v, Av); Agen(u, Au);
         double uAv = 0, vAu = 0; for (int m = 0; m < Mn; ++m) { uAv += u[slot(m)]*Av[slot(m)]; vAu += v[slot(m)]*Au[slot(m)]; }
         const double sym = std::fabs(uAv - vAu);
-        const bool ok = err_dense < 1e-11*scale && err_hand < 1e-12*scale && a1 < 1e-12*scale && sym < 1e-11*scale;
-        std::printf(" %d | %5d |     %.2e     |    %.2e     | %.1e  | %.1e  %s\n", D, Mn, err_dense, err_hand, a1, sym,
-                    ok ? "OK" : "FAIL");
+
+        // Helmholtz K + M: the dense oracle adds psi_m psi_l at the same points; the host apply runs
+        // on this rule and on Nektar++'s collapsed rule.
+        std::vector<double> PSI((size_t)Mn * NQ);
+        for (int m = 0; m < Mn; ++m) {
+            const int p = o.modes[m][0], q = o.modes[m][1], r = o.modes[m][2];
+            for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) for (int k = 0; k < n; ++k)
+                PSI[(size_t)m*NQ + ((size_t)i*n + j)*n + k] =
+                    o.A[(size_t)p*n+i] * o.B[((size_t)p*W_+q)*n+j] * o.C[(((size_t)p*W_+q)*W_+r)*n+k];
+        }
+        std::vector<double> yhd, yh(N), yn(N);
+        Aden(u, yhd);
+        std::vector<double> uq(NQ, 0.0);
+        for (int m = 0; m < Mn; ++m) for (int x = 0; x < NQ; ++x) uq[x] += u[slot(m)]*PSI[(size_t)m*NQ + x];
+        for (int m = 0; m < Mn; ++m) { double s = 0;
+            for (int x = 0; x < NQ; ++x) s += Wq[x]*PSI[(size_t)m*NQ + x]*uq[x];
+            yhd[slot(m)] += s; }
+        const std::vector<double> Wm = computeHoTetMassWeights<double>(V, o);
+        applyHoHelmholtzTetElement<double>(o, G6.data(), Wm.data(), 1.0, u.data(), yh.data());
+        const HoTetOps<double> on = buildHoTetOpsNektar<double>(D);
+        const std::vector<double> G6n = computeHoTetMetric<double>(V, on), Wmn = computeHoTetMassWeights<double>(V, on);
+        applyHoHelmholtzTetElement<double>(on, G6n.data(), Wmn.data(), 1.0, u.data(), yn.data());
+        double scale_h = 0, err_helm = 0, err_rule = 0;
+        for (int m = 0; m < Mn; ++m) {
+            const size_t x = slot(m);
+            if (!std::isfinite(yhd[x]) || !std::isfinite(yh[x]) || !std::isfinite(yn[x])) {
+                std::fprintf(stderr, "Nonfinite Helmholtz output at degree %d, mode %d\n", D, m);
+                return 1;
+            }
+            scale_h = std::max(scale_h, std::fabs(yhd[x]));
+            err_helm = std::max(err_helm, std::fabs(yh[x] - yhd[x]));
+            err_rule = std::max(err_rule, std::fabs(yn[x] - yh[x]));
+        }
+        const bool ok = err_dense < 1e-11*scale && err_hand < 1e-12*scale && a1 < 1e-12*scale && sym < 1e-11*scale &&
+                        err_helm < 1e-11*scale_h && err_rule < 1e-12*scale_h;
+        std::printf(" %d | %5d |     %.2e     |    %.2e     | %.1e  | %.1e  |   %.2e   | %.2e  %s\n", D, Mn, err_dense,
+                    err_hand, a1, sym, err_helm, err_rule, ok ? "OK" : "FAIL");
         if (!ok) ++fails;
     }
     std::printf(fails ? "\n%d FAILED\n" : "\nALL PASS (generated tet apply == dense oracle == hand apply)\n", fails);

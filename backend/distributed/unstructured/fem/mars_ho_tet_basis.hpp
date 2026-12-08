@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <vector>
 #include <array>
+#include <utility>
 
 namespace mars {
 namespace fem {
@@ -44,22 +45,28 @@ inline double djacobiP(int n, double a, double b, double x) {
 
 struct GaussJacobi { std::vector<double> x, w; };
 
-// n-point Gauss-Jacobi rule on [-1,1] for weight (1-x)^a (1+x)^b. Newton with Maehly deflation so the
-// asymmetric (a>0) roots do not collapse -- the c-axis rule (a=2) fails without it.
-inline GaussJacobi gaussJacobi(int n, double a, double b) {
-    GaussJacobi q; q.x.resize(n); q.w.resize(n);
-    for (int i = 0; i < n; ++i) {
-        double xi = -std::cos(M_PI * (2 * i + 1) / (double)(2 * n));
+// The m zeros of P_m^{(a,b)}. Newton with Maehly deflation so the asymmetric (a>0) roots do not
+// collapse -- the c-axis rule (a=2) fails without it.
+inline std::vector<double> jacobiZeros(int m, double a, double b) {
+    std::vector<double> x(m);
+    for (int i = 0; i < m; ++i) {
+        double xi = -std::cos(M_PI * (2 * i + 1) / (double)(2 * m));
         for (int it = 0; it < 200; ++it) {
-            const double f = jacobiP(n, a, b, xi), fp = djacobiP(n, a, b, xi);
+            const double f = jacobiP(m, a, b, xi), fp = djacobiP(m, a, b, xi);
             double defl = 0.0;
-            for (int j = 0; j < i; ++j) defl += 1.0 / (xi - q.x[j]);
+            for (int j = 0; j < i; ++j) defl += 1.0 / (xi - x[j]);
             const double dx = f / (fp - f * defl);
             xi -= dx;
             if (std::fabs(dx) < 1e-15) break;
         }
-        q.x[i] = xi;
+        x[i] = xi;
     }
+    return x;
+}
+
+// n-point Gauss-Jacobi rule on [-1,1] for weight (1-x)^a (1+x)^b.
+inline GaussJacobi gaussJacobi(int n, double a, double b) {
+    GaussJacobi q; q.x = jacobiZeros(n, a, b); q.w.resize(n);
     const double mu0 = std::pow(2.0, a + b + 1.0) * std::tgamma(a + 1.0) * std::tgamma(b + 1.0)
                      / std::tgamma(a + b + 2.0);
     double sum = 0.0;
@@ -80,46 +87,55 @@ inline GaussJacobi gaussJacobi(int n, double a, double b) {
 // Ad/Bd/Cd are the coordinate derivatives (d/da etc = 2 d/dx on [-1,1]).
 template <typename RealType>
 struct HoTetOps {
-    int P = 0, n = 0, W = 0;                 // W = P+1 (mode-index stride)
-    int nq = 0, nModes = 0;                  // nq = n^3 quad points, nModes = (P+1)(P+2)(P+3)/6
+    int P = 0, n = 0, W = 0;                 // W = P+1 (mode-index stride); n: points per direction if equal, else 0
+    int na = 0, nb = 0, nc = 0;              // points per collapsed direction a, b, c
+    int nq = 0, nModes = 0;                  // nq = na nb nc quad points, nModes = (P+1)(P+2)(P+3)/6
     GaussJacobi ga, gb, gc;                  // a: GJ(0,0), b: GJ(1,0), c: GJ(2,0)
     std::vector<RealType> A, Ad, B, Bd, C, Cd;
     std::vector<std::array<int,3>> modes;    // (p,q,r), p+q+r<=P
 };
 
+// The factor tables at the rule's points (o.P, o.W, o.na/nb/nc and o.ga/gb/gc set).
 template <typename RealType>
-HoTetOps<RealType> buildHoTetOps(int P) {
-    HoTetOps<RealType> o;
-    o.P = P; o.n = P + 1; o.W = P + 1;
-    const int n = o.n, W = o.W;
-    o.nq = n * n * n;
-    o.ga = gaussJacobi(n, 0.0, 0.0);
-    o.gb = gaussJacobi(n, 1.0, 0.0);
-    o.gc = gaussJacobi(n, 2.0, 0.0);
+void fillHoTetTables(HoTetOps<RealType>& o) {
+    const int P = o.P, W = o.W, na = o.na, nb = o.nb, nc = o.nc;
+    o.nq = na * nb * nc;
     for (int p = 0; p <= P; ++p) for (int q = 0; q <= P - p; ++q) for (int r = 0; r <= P - p - q; ++r)
         o.modes.push_back({p, q, r});
     o.nModes = (int)o.modes.size();
 
-    o.A.assign((size_t)W * n, 0);  o.Ad.assign((size_t)W * n, 0);
-    o.B.assign((size_t)W * W * n, 0);  o.Bd.assign((size_t)W * W * n, 0);
-    o.C.assign((size_t)W * W * W * n, 0);  o.Cd.assign((size_t)W * W * W * n, 0);
-    for (int p = 0; p <= P; ++p) for (int i = 0; i < n; ++i) {
-        o.A[(size_t)p * n + i]  = jacobiP(p, 0.0, 0.0, o.ga.x[i]);
-        o.Ad[(size_t)p * n + i] = 2.0 * djacobiP(p, 0.0, 0.0, o.ga.x[i]);
+    o.A.assign((size_t)W * na, 0);  o.Ad.assign((size_t)W * na, 0);
+    o.B.assign((size_t)W * W * nb, 0);  o.Bd.assign((size_t)W * W * nb, 0);
+    o.C.assign((size_t)W * W * W * nc, 0);  o.Cd.assign((size_t)W * W * W * nc, 0);
+    for (int p = 0; p <= P; ++p) for (int i = 0; i < na; ++i) {
+        o.A[(size_t)p * na + i]  = jacobiP(p, 0.0, 0.0, o.ga.x[i]);
+        o.Ad[(size_t)p * na + i] = 2.0 * djacobiP(p, 0.0, 0.0, o.ga.x[i]);
     }
-    for (int p = 0; p <= P; ++p) for (int q = 0; q <= P - p; ++q) for (int j = 0; j < n; ++j) {
+    for (int p = 0; p <= P; ++p) for (int q = 0; q <= P - p; ++q) for (int j = 0; j < nb; ++j) {
         const double x = o.gb.x[j], w = 0.5 * (1 - x);
         const double J = jacobiP(q, 2.0*p+1, 0.0, x), dJ = djacobiP(q, 2.0*p+1, 0.0, x);
-        o.B[((size_t)p*W+q)*n+j]  = std::pow(w, p) * J;
-        o.Bd[((size_t)p*W+q)*n+j] = ((p>0) ? -(double)p*std::pow(w,p-1)*J : 0.0) + std::pow(w,p)*2.0*dJ;
+        o.B[((size_t)p*W+q)*nb+j]  = std::pow(w, p) * J;
+        o.Bd[((size_t)p*W+q)*nb+j] = ((p>0) ? -(double)p*std::pow(w,p-1)*J : 0.0) + std::pow(w,p)*2.0*dJ;
     }
     for (int p = 0; p <= P; ++p) for (int q = 0; q <= P - p; ++q) for (int r = 0; r <= P - p - q; ++r)
-    for (int k = 0; k < n; ++k) {
+    for (int k = 0; k < nc; ++k) {
         const int e = p + q; const double x = o.gc.x[k], w = 0.5 * (1 - x);
         const double J = jacobiP(r, 2.0*e+2, 0.0, x), dJ = djacobiP(r, 2.0*e+2, 0.0, x);
-        o.C[(((size_t)p*W+q)*W+r)*n+k]  = std::pow(w, e) * J;
-        o.Cd[(((size_t)p*W+q)*W+r)*n+k] = ((e>0) ? -(double)e*std::pow(w,e-1)*J : 0.0) + std::pow(w,e)*2.0*dJ;
+        o.C[(((size_t)p*W+q)*W+r)*nc+k]  = std::pow(w, e) * J;
+        o.Cd[(((size_t)p*W+q)*W+r)*nc+k] = ((e>0) ? -(double)e*std::pow(w,e-1)*J : 0.0) + std::pow(w,e)*2.0*dJ;
     }
+}
+
+// P+1 Gauss-Jacobi points per direction: exact for the Laplacian and the mass on affine tets.
+template <typename RealType>
+HoTetOps<RealType> buildHoTetOps(int P) {
+    HoTetOps<RealType> o;
+    o.P = P; o.n = P + 1; o.W = P + 1;
+    o.na = o.nb = o.nc = o.n;
+    o.ga = gaussJacobi(o.n, 0.0, 0.0);
+    o.gb = gaussJacobi(o.n, 1.0, 0.0);
+    o.gc = gaussJacobi(o.n, 2.0, 0.0);
+    fillHoTetTables(o);
     return o;
 }
 
@@ -158,6 +174,50 @@ inline bool invertDense(std::vector<double> A, int N, std::vector<double>& Ainv)
         }
     }
     return true;
+}
+
+// Weights of the interpolatory rule on the nodes x for the weight (1-x)^a (1+x)^b: the rule integrates
+// P_k^{(a,b)}, k < n, exactly, and orthogonality makes those moments mu0 for k = 0 and zero otherwise.
+inline GaussJacobi interpolatoryRule(std::vector<double> x, double a, double b) {
+    const int n = (int)x.size();
+    std::vector<double> M((size_t)n * n), Minv;
+    for (int k = 0; k < n; ++k) for (int i = 0; i < n; ++i) M[(size_t)k * n + i] = jacobiP(k, a, b, x[i]);
+    invertDense(M, n, Minv);
+    const double mu0 = std::pow(2.0, a + b + 1.0) * std::tgamma(a + 1.0) * std::tgamma(b + 1.0)
+                     / std::tgamma(a + b + 2.0);
+    GaussJacobi q; q.x = std::move(x); q.w.resize(n);
+    for (int i = 0; i < n; ++i) q.w[i] = Minv[(size_t)i * n] * mu0;
+    return q;
+}
+
+// n-point Gauss-Lobatto-Legendre rule: the end points and the zeros of P_{n-2}^{(1,1)}.
+inline GaussJacobi gaussLobattoLegendre(int n) {
+    std::vector<double> x = {-1.0};
+    for (double z : jacobiZeros(n - 2, 1.0, 1.0)) x.push_back(z);
+    x.push_back(1.0);
+    return interpolatoryRule(std::move(x), 0.0, 0.0);
+}
+
+// n-point Gauss-Radau-Jacobi rule for the weight (1-x)^a with the node -1: -1 and the zeros of
+// P_{n-1}^{(a,1)} (Nektar++ eGaussRadauMAlpha{a}Beta0).
+inline GaussJacobi gaussRadauJacobiMinus(int n, double a) {
+    std::vector<double> x = {-1.0};
+    for (double z : jacobiZeros(n - 1, a, 1.0)) x.push_back(z);
+    return interpolatoryRule(std::move(x), a, 0.0);
+}
+
+// The collapsed-tet quadrature of Nektar++ (and NektarIR's tet operators): P+2 Gauss-Lobatto-Legendre
+// points along a, P+1 Gauss-Radau-Jacobi (1,0) along b and P+1 Gauss-Radau-Jacobi (2,0) along c.
+template <typename RealType>
+HoTetOps<RealType> buildHoTetOpsNektar(int P) {
+    HoTetOps<RealType> o;
+    o.P = P; o.W = P + 1;
+    o.na = P + 2; o.nb = o.nc = P + 1;
+    o.ga = gaussLobattoLegendre(o.na);
+    o.gb = gaussRadauJacobiMinus(o.nb, 1.0);
+    o.gc = gaussRadauJacobiMinus(o.nc, 2.0);
+    fillHoTetTables(o);
+    return o;
 }
 
 // Nodal layer for C0 assembly: equispaced barycentric nodes (vertex/edge/face/interior structure)
