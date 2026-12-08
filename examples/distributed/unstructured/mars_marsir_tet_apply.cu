@@ -1,6 +1,6 @@
 // The MARSIR-generated collapsed-tet Laplacian (marsir-mlir/generated/tet_laplacian_sm90.ptx, p = 3)
 // against MARS's hand-written CUDA kernel (ho_laplacian_tet_apply_scalar) and the host reference
-// (applyHoLaplacianTetElement) on E random affine tets. Single GPU, no MPI.
+// (applyHoLaplacianTetElement) on E affine tets. Single GPU, no MPI.
 //
 //   mars_marsir_tet_apply [--ptx tet_laplacian_sm90.ptx] [--elements E] [--reps r]
 //
@@ -18,7 +18,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <limits>
 #include <string>
 #include <vector>
 
@@ -176,15 +175,18 @@ int main(int argc, char** argv)
         for (int m = 0; m < o.nModes; ++m) {
             const auto& mm = o.modes[m];
             const size_t x = (size_t)e * W3 + ((size_t)mm[0] * W + mm[1]) * W + mm[2];
+            if (!std::isfinite(yg[x]) || !std::isfinite(yh[x]) || !std::isfinite(yref[x])) {
+                std::fprintf(stderr, "Nonfinite tet output at element %lld, mode %d: generated %g, hand %g, host %g\n",
+                             e, m, yg[x], yh[x], yref[x]);
+                return 1;
+            }
             scale = std::max(scale, std::fabs(yref[x]));
-            // NaN compares false, so test for agreement explicitly.
-            auto diff = [](double a, double b) { return std::isfinite(a) ? std::fabs(a - b) : std::numeric_limits<double>::infinity(); };
-            err_gen = std::max(err_gen, diff(yg[x], yref[x]));
-            err_hand = std::max(err_hand, diff(yh[x], yref[x]));
-            gen_hand = std::max(gen_hand, diff(yg[x], yh[x]));
+            err_gen = std::max(err_gen, std::fabs(yg[x] - yref[x]));
+            err_hand = std::max(err_hand, std::fabs(yh[x] - yref[x]));
+            gen_hand = std::max(gen_hand, std::fabs(yg[x] - yh[x]));
         }
     const double tol = 1e-12 * scale;
-    std::printf("tet p=%d, %lld random affine elements, %d modes each\n", P, E, o.nModes);
+    std::printf("tet p=%d, %lld affine elements, %d modes each\n", P, E, o.nModes);
     std::printf("  max |generated - host| = %.3e, max |hand - host| = %.3e, max |generated - hand| = %.3e (scale %.3e)\n",
                 err_gen, err_hand, gen_hand, scale);
 

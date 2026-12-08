@@ -105,11 +105,28 @@ int main() {
         for (int m = 0; m < Mn; ++m) { u[slot(m)] = std::sin(0.9*m + 0.4); v[slot(m)] = std::cos(0.5*m + 1.1); }
         Agen(u, y1); Aden(u, y2); Ahand(u, y3);
         double scale = 0, err_dense = 0, err_hand = 0;
-        for (int m = 0; m < Mn; ++m) { const size_t x = slot(m); scale = std::max(scale, std::fabs(y2[x]));
-            err_dense = std::max(err_dense, std::fabs(y1[x] - y2[x])); err_hand = std::max(err_hand, std::fabs(y1[x] - y3[x])); }
+        for (int m = 0; m < Mn; ++m) {
+            const size_t x = slot(m);
+            if (!std::isfinite(y1[x]) || !std::isfinite(y2[x]) || !std::isfinite(y3[x])) {
+                std::fprintf(stderr, "Nonfinite tet output at degree %d, mode %d: generated %g, dense %g, hand %g\n",
+                             D, m, y1[x], y2[x], y3[x]);
+                return 1;
+            }
+            scale = std::max(scale, std::fabs(y2[x]));
+            err_dense = std::max(err_dense, std::fabs(y1[x] - y2[x]));
+            err_hand = std::max(err_hand, std::fabs(y1[x] - y3[x]));
+        }
 
         std::vector<double> one(N, 0.0), yo(N); one[0] = 1.0; Agen(one, yo);   // psi_000 is the constant mode
-        double a1 = 0; for (int m = 0; m < Mn; ++m) a1 = std::max(a1, std::fabs(yo[slot(m)]));
+        double a1 = 0;
+        for (int m = 0; m < Mn; ++m) {
+            const double y = yo[slot(m)];
+            if (!std::isfinite(y)) {
+                std::fprintf(stderr, "Nonfinite constant-mode result at degree %d, mode %d\n", D, m);
+                return 1;
+            }
+            a1 = std::max(a1, std::fabs(y));
+        }
 
         std::vector<double> Av(N), Au(N); Agen(v, Av); Agen(u, Au);
         double uAv = 0, vAu = 0; for (int m = 0; m < Mn; ++m) { uAv += u[slot(m)]*Av[slot(m)]; vAu += v[slot(m)]*Au[slot(m)]; }
