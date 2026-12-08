@@ -8,6 +8,10 @@ only -- no Python low-level emit.
       --buffer-results-to-out-params        destination-passing (a kernel cannot
                                             return a buffer)
       --convert-linalg-to-loops             the NVVM pipeline does not take linalg
+      --promote-buffers-to-stack            the intermediates (each 4x4x4 or smaller) as stack
+                                            arrays: left on the heap they are device mallocs
+                                            in every block, never freed, and 4096 blocks
+                                            exhaust the 8 MB device heap (job 5565611)
       --mir-batch-elements                  warp-per-element (gpu.block_id x)
       --mir-gpu-wrap                        gpu.module { gpu.func ... kernel }
       --gpu-lower-to-nvvm-pipeline          PTX
@@ -47,7 +51,8 @@ def main():
     ir = run([MLIROPT, "-",
               "--one-shot-bufferize=bufferize-function-boundaries "
               "function-boundary-type-conversion=identity-layout-map",
-              "--buffer-results-to-out-params", "--convert-linalg-to-loops"], ir)
+              "--buffer-results-to-out-params", "--convert-linalg-to-loops",
+              "--promote-buffers-to-stack=max-alloc-size-in-bytes=4096"], ir)
 
     n_args = len(re.search(r"func\.func @tet_laplacian\((.*?)\) \{", ir, re.S).group(1).split(", "))
     elements = sorted(PER_ELEMENT | {n_args - 1})          # + the appended out-parameter
@@ -67,6 +72,7 @@ def main():
         ("element index (ctaid)", "ctaid.x" in p),
         ("fp64 multiply-add",   p.count("mul.rn.f64") > 0 and p.count("add.rn.f64") > 0),
         ("no tensor cores (tets do not fit m8n8k4)", p.count("mma.sync") == 0),
+        ("no device malloc (intermediates on the stack)", "malloc" not in p),
     ]
     for name, good in checks:
         print(f"  {'ok  ' if good else 'FAIL'} {name}")
