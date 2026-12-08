@@ -72,3 +72,12 @@ if(TARGET mars_marsir_tet_apply)
         set_tests_properties(marsir.gpu.${kernel}.apply PROPERTIES LABELS marsir-gpu TIMEOUT 300)
     endforeach()
 endif()
+
+# The generated tet Helmholtz (p = 3, Nektar++'s collapsed quadrature) against the host apply.
+if(TARGET mars_marsir_tet_helmholtz)
+    add_test(NAME marsir.gpu.tet_helmholtz_p3.apply
+             COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/marsir-mlir/test/ctest_gate.py "TET HELMHOLTZ: PASS" --
+                     ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:mars_marsir_tet_helmholtz> ${MPIEXEC_POSTFLAGS} --elements 4096 --reps 10)
+    set_tests_properties(marsir.gpu.tet_helmholtz_p3.apply PROPERTIES LABELS marsir-gpu TIMEOUT 300)
+endif()
