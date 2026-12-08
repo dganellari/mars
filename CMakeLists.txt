@@ -128,6 +128,7 @@ enable_testing()
 if(MARS_ENABLE_TESTS)
     include(cmake/Tests.cmake)
 endif()
+include(cmake/MarsMarsir.cmake)
 
 include(cmake/MarsCMakeFunctions.cmake)
 include(cmake/MarsDependencies.cmake)

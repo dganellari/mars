@@ -25,7 +25,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 FEM = os.path.abspath(os.path.join(
     ROOT, "..", "backend", "distributed", "unstructured", "fem"))
-GEN = os.path.join(ROOT, "generated")
+# CTest sets MARSIR_WORK, so the generated headers and drivers stay in the build tree.
+GEN = os.environ.get("MARSIR_WORK", os.path.join(ROOT, "generated"))
 
 sys.path.insert(0, ROOT)
 from marsir import parse_spec_file, synthesize          # noqa: E402

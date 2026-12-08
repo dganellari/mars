@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 
-MIROPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "tools", "mir-opt", "mir-opt")
+from marsir_paths import MIROPT  # noqa: E402
 
 # w[a][k]: phase 1 writes w[a][k] for its point a (k kept in the thread), phase 2 reads w[{READ}][k].
 KERNEL = """func.func @k(%x: memref<?x4xf64>, %y: memref<?x4xf64>) {{

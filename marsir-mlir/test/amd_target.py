@@ -55,7 +55,7 @@ def finish_amd(ir, p, tag, no_chain, prefix="hl_full", stats=None, direct=False,
     # --mir-amdgpu-grid-dim reads the grid size from the dispatch packet, so no ROCm
     # device-library function may remain.
     assert "@__ockl_" not in ll, "a ROCm device-library call survived the lowering"
-    out = os.path.join(os.path.dirname(HERE), "generated", f"{prefix}_p{p}{tag}_gfx942.s")
+    out = hl.generated(f"{prefix}_p{p}{tag}_gfx942.s")
     cov = os.environ.get("AMD_COV")   # code object version, for an older ROCm runtime
     llc = [os.path.join(hl.LLVM, "bin", "llc"), "-march=amdgcn", "-mcpu=gfx942", "-O3"]
     if cov:

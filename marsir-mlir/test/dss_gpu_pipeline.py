@@ -59,9 +59,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 MARS = os.path.dirname(ROOT)
-LLVM = "/opt/homebrew/opt/llvm"
-MIROPT = os.path.join(ROOT, "build", "tools", "mir-opt", "mir-opt")
-MLIROPT = os.path.join(LLVM, "bin", "mlir-opt")
+from marsir_paths import LLVM, MIROPT, MLIROPT, WORK, generated  # noqa: E402
 
 
 def run(cmd, data):
@@ -111,7 +109,7 @@ sys.stdout.write(mlir_ir.{emitter}({repr(real) if pmg else p}))
 
     name = ("pmg_f32" if real == "f32" else "pmg") if pmg else f"lines_p{p}" if lines else f"bicgstab_p{p}" if bicg else (
         f"precond_p{p}" if precond else f"dss_p{p}")
-    out = os.path.join(ROOT, "generated", f"{name}_sm90.ptx")
+    out = generated(f"{name}_sm90.ptx")
     print(run([sys.executable, os.path.join(HERE, "extract_ptx.py"), out, "0"], ir).strip())
     ptx = open(out).read()
     checks = [
@@ -137,7 +135,7 @@ sys.stdout.write(mlir_ir.{emitter}({repr(real) if pmg else p}))
 
 def emulate(ir, p, precond, bicg, pmg=False, lines=False):
     ir = run([MIROPT, "-", "--mir-emulate-warp"], ir)
-    work = os.path.join(ROOT, "build", "emu_dss")
+    work = os.path.join(WORK, "emu_dss")
     os.makedirs(work, exist_ok=True)
     tsan = "--emu-tsan" in sys.argv
     ir = run([MLIROPT, "-",
