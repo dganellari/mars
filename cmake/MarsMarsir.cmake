@@ -149,4 +149,12 @@ foreach(p 3 7)
     marsir_test(emu.lines_p${p}.tsan marsir-emu "${_emu}" 900 test/dss_gpu_pipeline.py ${p} --lines --emulate --emu-tsan)
 endforeach()
 
+# The scheduled tet operator (masked simplex sweeps) against MARS's hand-written host apply,
+# 9 elements so the last 8-element block is partial.
+marsir_test(emu.tet_p3      marsir-emu "TET WARP EMULATION.*: PASS" 900  test/tet_gpu_pipeline.py --cellwise --emulate --emu-e=9)
+marsir_test(emu.tet_p3.tsan marsir-emu "TET WARP EMULATION.*: PASS" 1800 test/tet_gpu_pipeline.py --cellwise --emulate --emu-tsan --emu-e=9)
+# The tet Helmholtz K + M on Nektar++'s collapsed quadrature (the NektarIR comparison's operator).
+marsir_test(emu.tet_helmholtz_p3      marsir-emu "TET WARP EMULATION.*: PASS" 900  test/tet_gpu_pipeline.py --helmholtz --emulate --emu-e=9)
+marsir_test(emu.tet_helmholtz_p3.tsan marsir-emu "TET WARP EMULATION.*: PASS" 1800 test/tet_gpu_pipeline.py --helmholtz --emulate --emu-tsan --emu-e=9)
+
 marsir_test(regen marsir-regen "GENERATED CHECK: PASS" 3600 test/check_generated.py)

@@ -305,6 +305,77 @@ struct SimplexContractLowering
   }
 };
 
+// mir.simplex_contract -> one linalg.generic over the bounding box, with a mask that keeps
+// only the simplex terms (--convert-mir-to-linalg=simplex-box=true). The box form is what
+// the cell-wise schedule distributes over lanes; the loop nest above has bounds that depend
+// on the outer indices, which it cannot. The reduction is the innermost loop dimension, so
+// every output sums the same terms in the same order as the loop nest, and a masked step
+// is select(keep, acc + u*T, acc): it leaves the sum unchanged, also where the unused
+// entries hold NaN. Outputs outside the simplex keep the zero fill.
+//   loops (o0, o1, o2, red)       mask
+//   axis 2:  (p, q, k, r)         p + q + r <= D
+//   axis 2T: (p, q, r, k)         p + q + r <= D
+//   axis 1:  (p, j, k, q)         p + q <= D
+//   axis 1T: (p, q, k, j)         p + q <= D
+struct SimplexContractBoxLowering : public OpRewritePattern<mir::SimplexContractOp> {
+  using OpRewritePattern<mir::SimplexContractOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(mir::SimplexContractOp op, PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto resType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    auto inType = dyn_cast<RankedTensorType>(op.getInput().getType());
+    auto tabType = dyn_cast<RankedTensorType>(op.getTable().getType());
+    if (!resType || !inType || !tabType || !resType.hasStaticShape() || !inType.hasStaticShape() ||
+        !tabType.hasStaticShape())
+      return failure();
+    const int64_t D = op.getDegree(), W = D + 1, axis = op.getAxis();
+    const bool tr = op.getTransposed();
+    if (axis != 1 && axis != 2)
+      return op.emitOpError("axis must be 1 (q) or 2 (r); the p sweep is full-range and is a plain mir.contract");
+    if (inType.getDimSize(0) != W)
+      return op.emitOpError("degree+1 must equal the modal cube extent");
+    if (tabType.getRank() != (axis == 2 ? 4 : 3))
+      return op.emitOpError("table rank must be 4 for axis=2, 3 for axis=1");
+    MLIRContext *ctx = rewriter.getContext();
+    AffineExpr d0 = getAffineDimExpr(0, ctx), d1 = getAffineDimExpr(1, ctx), d2 = getAffineDimExpr(2, ctx),
+               d3 = getAffineDimExpr(3, ctx);
+    SmallVector<AffineExpr> inMap, tabMap;
+    SmallVector<unsigned> maskDims;   // loop dimensions whose sum must stay <= D
+    if (axis == 2 && !tr) {
+      inMap = {d0, d1, d3}; tabMap = {d0, d1, d3, d2}; maskDims = {0, 1, 3};
+    } else if (axis == 2) {
+      inMap = {d0, d1, d3}; tabMap = {d0, d1, d2, d3}; maskDims = {0, 1, 2};
+    } else if (!tr) {
+      inMap = {d0, d3, d2}; tabMap = {d0, d3, d1}; maskDims = {0, 3};
+    } else {
+      inMap = {d0, d3, d2}; tabMap = {d0, d1, d3}; maskDims = {0, 1};
+    }
+    SmallVector<AffineMap> maps = {AffineMap::get(4, 0, inMap, ctx), AffineMap::get(4, 0, tabMap, ctx),
+                                   AffineMap::get(4, 0, {d0, d1, d2}, ctx)};
+    SmallVector<utils::IteratorType> iters(3, utils::IteratorType::parallel);
+    iters.push_back(utils::IteratorType::reduction);
+
+    Type elemTy = resType.getElementType();
+    Value fzero = rewriter.create<arith::ConstantOp>(loc, rewriter.getZeroAttr(elemTy));
+    Value empty = rewriter.create<tensor::EmptyOp>(loc, resType.getShape(), elemTy);
+    Value init = rewriter.create<linalg::FillOp>(loc, ValueRange{fzero}, ValueRange{empty}).getResult(0);
+    auto generic = rewriter.create<linalg::GenericOp>(
+        loc, TypeRange{resType}, ValueRange{op.getInput(), op.getTable()}, ValueRange{init}, maps, iters,
+        [&](OpBuilder &b, Location l, ValueRange args) {
+          Value m = b.create<arith::MulFOp>(l, args[0], args[1]);
+          Value sum = b.create<arith::AddFOp>(l, args[2], m);
+          Value s = b.create<linalg::IndexOp>(l, maskDims[0]);
+          for (unsigned k = 1; k < maskDims.size(); ++k)
+            s = b.create<arith::AddIOp>(l, s, b.create<linalg::IndexOp>(l, maskDims[k]));
+          Value keep = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::ule, s,
+                                               b.create<arith::ConstantIndexOp>(l, D));
+          b.create<linalg::YieldOp>(l, b.create<arith::SelectOp>(l, keep, sum, args[2]).getResult());
+        });
+    rewriter.replaceOp(op, generic.getResults());
+    return success();
+  }
+};
+
 // mir.flux -> linalg.generic, but as an ELEMENTWISE MAP (no reduction): every
 // quadrature point is independent, so all indexing maps are the identity and all
 // iterators are parallel. The flux's own region (the authored pointwise math) is
@@ -406,11 +477,19 @@ struct ConvertMirToLinalgPass
                             llvm::cl::desc("write pointwise results in place and accumulate transposed "
                                            "sweeps into their sum (less scratch, not always faster)"),
                             llvm::cl::init(true)};
+  Option<bool> simplexBox{*this, "simplex-box",
+                          llvm::cl::desc("mir.simplex_contract as a masked linalg.generic over the bounding "
+                                         "box (for the cell-wise schedule) instead of a triangular loop nest"),
+                          llvm::cl::init(false)};
 
   void runOnOperation() override {
     if (reuseBuffers) accumulateContractions(getOperation());
     RewritePatternSet patterns(&getContext());
-    patterns.add<ContractLowering, SimplexContractLowering>(&getContext());
+    patterns.add<ContractLowering>(&getContext());
+    if (simplexBox)
+      patterns.add<SimplexContractBoxLowering>(&getContext());
+    else
+      patterns.add<SimplexContractLowering>(&getContext());
     patterns.add<FluxLowering>(&getContext(), reuseBuffers);
     if (failed(applyPatternsAndFoldGreedily(getOperation(),
                                             std::move(patterns))))
