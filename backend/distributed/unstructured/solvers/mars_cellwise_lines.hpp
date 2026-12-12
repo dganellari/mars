@@ -682,6 +682,12 @@ public:
             thrust::copy(keys.begin(), keys.end(), h_keys.begin());
             for (long long w = 0; w < warps; ++w) h_off[w + 1] = h_off[w] + h_keys[w * 32];
             mean_ = blocks_ > 0 ? (double)rows_ / (double)blocks_ : 0.0;
+            longest_block_ = blocks_ > 0 ? h_keys[0] : 0;
+            for (int len : h_keys) {
+                int bin = 0;
+                while (bin + 1 < kLengthBins && len > (64 << bin)) ++bin;
+                ++length_bins_[bin];
+            }
         }
         slots_ = h_off[warps];
         for (long long w = warps; w < padded_ / 32; ++w) h_off[w + 1] = slots_;   // the padding: no rows
@@ -897,6 +903,10 @@ public:
     long long rows() const { return rows_; }
     double mean_rows() const { return mean_; }
     long long slots() const { return slots_; }   // padded row slots per lane
+    // Rows of the longest block, and block counts by length: <= 64, <= 128, ..., <= 1024, more.
+    int longest_block() const { return longest_block_; }
+    static constexpr int kLengthBins = 6;
+    const std::array<long long, kLengthBins>& length_bins() const { return length_bins_; }
 
     // The generated passes (null: the hand kernels).
     void set_kernels(LineKernels* kernels) { gen_ = kernels; }
@@ -907,7 +917,8 @@ private:
     long long local_;
     cudaStream_t stream_;
     long long element_lines_ = 0, blocks_ = 0, rows_ = 0, slots_ = 0;
-    int longest_ = 0;
+    int longest_ = 0, longest_block_ = 0;
+    std::array<long long, kLengthBins> length_bins_{};
     double mean_ = 0.0;
     thrust::device_vector<double> L_, s_, z_;
     thrust::device_vector<long long> copy_, warp_off_;
