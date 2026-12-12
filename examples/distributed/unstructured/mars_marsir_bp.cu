@@ -927,11 +927,11 @@ void print_line_stats(const cellwise::NodeLines<PL>& nl, long long local, int re
     BP_CK(cudaEventElapsedTime(&ms, a, b));
     BP_CK(cudaEventDestroy(a));
     BP_CK(cudaEventDestroy(b));
-    constexpr int bins = cellwise::NodeLines<PL>::kLengthBins, n = 8 + bins;
+    constexpr int bins = cellwise::NodeLines<PL>::kLengthBins, n = 9 + bins;
     double row[n] = {(double)local,     (double)nl.element_lines(), (double)nl.longest(),
                      (double)nl.blocks(), (double)nl.rows(),        (double)nl.slots(),
-                     (double)nl.longest_block(), ms / reps};
-    for (int k = 0; k < bins; ++k) row[8 + k] = (double)nl.length_bins()[k];
+                     (double)nl.longest_block(), ms / reps,          (double)nl.warp_blocks()};
+    for (int k = 0; k < bins; ++k) row[9 + k] = (double)nl.length_bins()[k];
     int rank = 0, size = 1;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
@@ -942,9 +942,9 @@ void print_line_stats(const cellwise::NodeLines<PL>& nl, long long local, int re
         const double* v = &all[(size_t)r * n];
         printf("line-stats {\"p\": %d, \"rank\": %d, \"elements\": %.0f, \"element_lines\": %.0f, "
                "\"longest_line_elements\": %.0f, \"blocks\": %.0f, \"rows\": %.0f, \"slots\": %.0f, "
-               "\"longest_block_rows\": %.0f, \"solve_ms\": %.4f, \"blocks_by_length\": [",
-               PL, r, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
-        for (int k = 0; k < bins; ++k) printf("%s%.0f", k ? ", " : "", v[8 + k]);
+               "\"longest_block_rows\": %.0f, \"solve_ms\": %.4f, \"warp_blocks\": %.0f, \"blocks_by_length\": [",
+               PL, r, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+        for (int k = 0; k < bins; ++k) printf("%s%.0f", k ? ", " : "", v[9 + k]);
         printf("]}\n");
     }
     fflush(stdout);
@@ -989,6 +989,7 @@ struct Options {
     std::string lines_update = "full";   // --lines-update full|requested
     std::string lines_residual = "full";   // --lines-residual full|summed
     int lines_max_block = 0;   // > 0: node-line blocks of at most this many rows
+    int lines_warp_rows = 0;   // > 0: blocks of at least this many rows are solved by a warp each
     std::string cheb_interval = "mars", rhs = "discrete", mesh, smoother = "jacobi";
     double deform = 0.05, stretch = 1.0, tol = 1e-10;
     // PASS needs the true assembled residual at or below this. FCG stops on sqrt(<r,z>/<r0,z0>):
@@ -1425,7 +1426,7 @@ int run(const Options& o)
                 };
                 lines_top = std::make_unique<cellwise::NodeLines<P>>(lines, topo, h, raw(G), raw(dB), raw(dDB),
                                                                      mg->diag<P>(), MPI_COMM_WORLD, stream,
-                                                                     o.lines_max_block);
+                                                                     o.lines_max_block, o.lines_warp_rows);
                 if (o.lines_ptx) {
                     lines_gen_top = std::make_unique<marsir::LinesPtx>(o.ptx_dir, P, topo);
                     lines_top->set_kernels(lines_gen_top.get());
@@ -1441,7 +1442,7 @@ int run(const Options& o)
                 if constexpr (P == 7) {
                     lines_three = std::make_unique<cellwise::NodeLines<3>>(lines, topo, h3, raw(L3->G), raw(L3->B),
                                                                            raw(L3->DB), mg->diag<3>(), MPI_COMM_WORLD,
-                                                                           stream, o.lines_max_block);
+                                                                           stream, o.lines_max_block, o.lines_warp_rows);
                     if (o.lines_ptx) {
                         lines_gen_three = std::make_unique<marsir::LinesPtx>(o.ptx_dir, 3, topo);
                         lines_three->set_kernels(lines_gen_three.get());
@@ -1456,6 +1457,21 @@ int run(const Options& o)
                         },
                         MPI_COMM_WORLD, line_steps);
                     sizes(3, *lines_three, h3);
+                }
+                if (o.line_stats && lines_top && o.lines_warp_rows > 0) {
+                    // The warp solve against the one-thread solve of the same blocks.
+                    const double top = lines_top->compare_solve(
+                        cellwise::NodeLines<P>(lines, topo, h, raw(G), raw(dB), raw(dDB), mg->diag<P>(), MPI_COMM_WORLD,
+                                               stream, o.lines_max_block),
+                        MPI_COMM_WORLD);
+                    if (root) printf("line-check {\"p\": %d, \"relative\": %.3e}\n", P, top);
+                    if constexpr (P == 7) {
+                        const double three = lines_three->compare_solve(
+                            cellwise::NodeLines<3>(lines, topo, h3, raw(L3->G), raw(L3->B), raw(L3->DB), mg->diag<3>(),
+                                                   MPI_COMM_WORLD, stream, o.lines_max_block),
+                            MPI_COMM_WORLD);
+                        if (root) printf("line-check {\"p\": 3, \"relative\": %.3e}\n", three);
+                    }
                 }
             }
             if (o.line_stats && lines_top) {
@@ -1710,6 +1726,7 @@ int run(const Options& o)
             printf("  Chebyshev interval MFEM's: [0.3, 1.2] lmax, 10 power steps\n");
         if (o.lines_ptx) printf("  node-line passes generated by MARSIR (lines_p*_sm90.ptx)\n");
         if (o.lines_max_block > 0) printf("  node-line blocks cut at %d rows\n", o.lines_max_block);
+        if (o.lines_warp_rows > 0) printf("  node-line blocks of %d rows or more solved by a warp each\n", o.lines_warp_rows);
         for (const LineSizes& ls : line_sizes)
             printf("  smoother at p=%d: node lines, %.0f element lines (longest %.0f), %.0f blocks of %.1f nodes on "
                    "average\n",
@@ -1892,6 +1909,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--lines-update")) o.lines_update = argv[i + 1];
         else if (!strcmp(argv[i], "--lines-residual")) o.lines_residual = argv[i + 1];
         else if (!strcmp(argv[i], "--lines-max-block")) o.lines_max_block = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--lines-warp-rows")) o.lines_warp_rows = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--power-steps")) o.power_steps = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--rhs")) o.rhs = argv[i + 1];
         else if (!strcmp(argv[i], "--mesh")) o.mesh = argv[i + 1];
@@ -1996,6 +2014,9 @@ int main(int argc, char** argv)
     if (!error && o.lines_max_block < 0) error = "--lines-max-block must not be negative";
     if (!error && o.lines_max_block > 0 && o.smoother != "lines")
         error = "--lines-max-block goes with --smoother lines";
+    if (!error && o.lines_warp_rows < 0) error = "--lines-warp-rows must not be negative";
+    if (!error && o.lines_warp_rows > 0 && o.smoother != "lines")
+        error = "--lines-warp-rows goes with --smoother lines";
     if (!error && o.smoother == "lines" && (!o.mg || o.p == 1 || o.block || o.rotate || !o.block_dss.empty()))
         error = "--smoother lines goes with --mg at p = 3 or 7, without --block, --rotate or --block-dss";
     if (!error && o.rhs != "discrete" && !(o.rhs == "pde" && o.spec.rfind("bp3", 0) == 0))
@@ -2039,7 +2060,7 @@ int main(int argc, char** argv)
     if (error) {
         if (rank == 0)
             fprintf(stderr, "%s\nusage: %s --ptx-dir <dir> --spec bp1|bp3|bp1_tri|bp3_tri --p 1|3|7 [--ne N] [--deform a] [--stretch s] [--tol t] [--true-tol t] "
-                            "[--h-levels -1|0|1|2|3] [--maxit k] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed] [--lines-max-block rows] [--line-stats]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
+                            "[--h-levels -1|0|1|2|3] [--maxit k] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed] [--lines-max-block rows] [--lines-warp-rows rows] [--line-stats]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
         MPI_Finalize();
         return 1;
     }

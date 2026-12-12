@@ -21,6 +21,7 @@
 #include "backend/distributed/unstructured/solvers/mars_cellwise_lines_host.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cellwise_topology.hpp"
 #include "backend/distributed/unstructured/utils/mars_gpu_thrust.hpp"
+#include "backend/distributed/unstructured/utils/mars_gpu_warp.cuh"
 
 #include <thrust/device_vector.h>
 #include <thrust/fill.h>
@@ -415,13 +416,15 @@ __global__ void build_kernel(const int* __restrict__ start, const int* __restric
 
 // Blocks in order of decreasing length, 32 to a warp: lane q % 32 of warp q / 32 holds sorted
 // block q; row r of a warp's blocks is stored lane-interleaved at row slot warp_off[w] + r.
+// Blocks from q0 on (the ones before are solved by warps).
 template <int P>
 __global__ void interleave_kernel(const int* __restrict__ order, const long long* __restrict__ block_row,
                                   const int* __restrict__ block_len, const long long* __restrict__ warp_off,
-                                  const double* __restrict__ A, const long long* __restrict__ row_copy, long long blocks,
-                                  double* __restrict__ L, long long* __restrict__ copy, int* __restrict__ len)
+                                  const double* __restrict__ A, const long long* __restrict__ row_copy, long long q0,
+                                  long long blocks, double* __restrict__ L, long long* __restrict__ copy,
+                                  int* __restrict__ len)
 {
-    const long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long q = q0 + (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= blocks) return;
     const int b = order[q], lane = (int)(q & 31), m = block_len[b];
     const long long base = warp_off[q >> 5], r0 = block_row[b];
@@ -481,6 +484,197 @@ solve_kernel(const double* __restrict__ L, const long long* __restrict__ copy, c
         z[t] = v;
 #pragma unroll
         for (int d = 1; d <= P; ++d) ring[d - 1] = (d < P ? ring[d] : 0.0) + Lr[d * 32] * v;
+    }
+}
+
+// Long blocks, one warp each. One thread walks a block row by row and every row waits on two
+// dependent loads (copy index, then s), so a rank's solve time follows its longest block once
+// the GPU is not full (wing, 128 GPUs). Here the block is cut into 32 segments of m =
+// ceil(rows / 32) rows, one per lane: row r is in lane r / m, stored at group g0 + r % m, so a
+// warp's 32 rows of one step are contiguous. Each lane solves its segment twice: first from a
+// zero incoming state, together with the response to each of the P incoming values (the P x P
+// transfer matrix); then the lanes pass the true incoming state along the warp (P values, 32
+// steps); then each lane solves its segment again from it. Same matrices as the one-thread
+// solve; the rounding differs.
+template <int P>
+struct WarpBlock {
+    const double* L;
+    const long long* copy;
+    long long g0;   // first group of the block
+    int rows, m, k, mk;   // block rows, rows per segment, this lane, its rows
+
+    __host__ __device__ WarpBlock(const double* L_, const long long* copy_, long long g0_, int rows_, int k_)
+        : L(L_), copy(copy_), g0(g0_), rows(rows_), m((rows_ + 31) / 32), k(k_)
+    {
+        const int left = rows - k * m;
+        mk = left < 0 ? 0 : (left < m ? left : m);
+    }
+    __host__ __device__ long long slot(int r) const { return (g0 + r % m) * 32 + r / m; }
+    // L(r, r - d) for d = 0..P, stored with row r.
+    __host__ __device__ double lower(int r, int d) const
+    {
+        const long long q = slot(r);
+        return L[((q >> 5) * (P + 1) + d) * 32 + (q & 31)];
+    }
+    // L(r + d, r), zero past the block's end.
+    __host__ __device__ double upper(int r, int d) const { return r + d < rows ? lower(r + d, d) : 0.0; }
+};
+
+// The lane's segment forward from state w (w[d] = y at row start - 1 - d), leaving the last P
+// values in w. RESPONSE: also carry H[j] (the state from unit incoming value j) and write
+// nothing; otherwise write y to z.
+template <int P, bool RESPONSE>
+__host__ __device__ void warp_forward(const WarpBlock<P>& B, const double* __restrict__ s, double* __restrict__ z,
+                                      double (&w)[P], double (&H)[P][P])
+{
+    for (int t = 0; t < B.mk; ++t) {
+        const int r = B.k * B.m + t;
+        const long long c = B.copy[B.slot(r)];
+        double l[P];
+#pragma unroll
+        for (int d = 0; d < P; ++d) l[d] = B.lower(r, d + 1);
+        const double inv = 1.0 / B.lower(r, 0);
+        double acc = s[c];
+#pragma unroll
+        for (int d = 0; d < P; ++d) acc -= l[d] * w[d];
+        const double v = acc * inv;
+        if (!RESPONSE) z[c] = v;
+#pragma unroll
+        for (int d = P - 1; d > 0; --d) w[d] = w[d - 1];
+        w[0] = v;
+        if (RESPONSE) {
+#pragma unroll
+            for (int j = 0; j < P; ++j) {
+                double h = 0.0;
+#pragma unroll
+                for (int d = 0; d < P; ++d) h -= l[d] * H[j][d];
+#pragma unroll
+                for (int d = P - 1; d > 0; --d) H[j][d] = H[j][d - 1];
+                H[j][0] = h * inv;
+            }
+        }
+    }
+}
+
+// The lane's segment backward from state v (v[d] = x at row end + d), reading y from z: x_r =
+// (y_r - sum_d L(r + 1 + d, r) v[d]) / L(r, r). RESPONSE as in warp_forward; otherwise write x.
+template <int P, bool RESPONSE>
+__host__ __device__ void warp_backward(const WarpBlock<P>& B, double* __restrict__ z, double (&v)[P],
+                                       double (&H)[P][P])
+{
+    for (int t = B.mk - 1; t >= 0; --t) {
+        const int r = B.k * B.m + t;
+        const long long c = B.copy[B.slot(r)];
+        double u[P];
+#pragma unroll
+        for (int d = 0; d < P; ++d) u[d] = B.upper(r, d + 1);
+        const double inv = 1.0 / B.lower(r, 0);
+        double acc = z[c];
+#pragma unroll
+        for (int d = 0; d < P; ++d) acc -= u[d] * v[d];
+        const double x = acc * inv;
+        if (!RESPONSE) z[c] = x;
+#pragma unroll
+        for (int d = P - 1; d > 0; --d) v[d] = v[d - 1];
+        v[0] = x;
+        if (RESPONSE) {
+#pragma unroll
+            for (int j = 0; j < P; ++j) {
+                double h = 0.0;
+#pragma unroll
+                for (int d = 0; d < P; ++d) h -= u[d] * H[j][d];
+#pragma unroll
+                for (int d = P - 1; d > 0; --d) H[j][d] = H[j][d - 1];
+                H[j][0] = h * inv;
+            }
+        }
+    }
+}
+
+// The lane's outgoing state from incoming state in: a + T in, T's column j = H[j].
+template <int P>
+__host__ __device__ void warp_transfer(const double (&a)[P], const double (&H)[P][P], const double (&in)[P],
+                                       double (&out)[P])
+{
+#pragma unroll
+    for (int i = 0; i < P; ++i) {
+        double o = a[i];
+#pragma unroll
+        for (int j = 0; j < P; ++j) o += H[j][i] * in[j];
+        out[i] = o;
+    }
+}
+
+template <int P>
+__host__ __device__ void warp_unit(double (&w)[P], double (&H)[P][P])
+{
+#pragma unroll
+    for (int i = 0; i < P; ++i) {
+        w[i] = 0.0;
+#pragma unroll
+        for (int j = 0; j < P; ++j) H[i][j] = i == j ? 1.0 : 0.0;
+    }
+}
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+// Every lane's incoming state, passed along the warp: lane 0 (FORWARD) or 31 starts from zero.
+template <int P, bool FORWARD>
+__device__ void warp_states(int k, const double (&a)[P], const double (&H)[P][P], double (&in)[P])
+{
+    double st[P];
+#pragma unroll
+    for (int i = 0; i < P; ++i) st[i] = 0.0, in[i] = 0.0;
+    for (int step = 0; step < 32; ++step) {
+        const int from = FORWARD ? step : 31 - step;
+#pragma unroll
+        for (int i = 0; i < P; ++i) in[i] = k == from ? st[i] : in[i];
+        double out[P];
+        warp_transfer<P>(a, H, st, out);
+#pragma unroll
+        for (int i = 0; i < P; ++i) st[i] = mars::shflGroup(out[i], from, 32);
+    }
+}
+
+// z = L^-T L^-1 s for the long blocks, one warp per block (WarpBlock layout).
+template <int P>
+__global__ void __launch_bounds__(kThreads)
+warp_solve_kernel(const double* __restrict__ L, const long long* __restrict__ copy, const int* __restrict__ len,
+                  const long long* __restrict__ group, const double* __restrict__ s, double* __restrict__ z,
+                  long long blocks)
+{
+    const long long q = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (q >= blocks || len[q] == 0) return;   // the same for the whole warp
+    const WarpBlock<P> B(L, copy, group[q], len[q], (int)(threadIdx.x & 31));
+    double a[P], H[P][P], in[P];
+    warp_unit<P>(a, H);
+    warp_forward<P, true>(B, s, z, a, H);
+    warp_states<P, true>(B.k, a, H, in);
+    warp_forward<P, false>(B, s, z, in, H);
+    warp_unit<P>(a, H);
+    warp_backward<P, true>(B, z, a, H);
+    warp_states<P, false>(B.k, a, H, in);
+    warp_backward<P, false>(B, z, in, H);
+}
+#endif
+
+// The long blocks' rows into the WarpBlock layout (one thread per block).
+template <int P>
+__global__ void interleave_warp_kernel(const int* __restrict__ order, const long long* __restrict__ block_row,
+                                       const int* __restrict__ block_len, const long long* __restrict__ group,
+                                       const double* __restrict__ A, const long long* __restrict__ row_copy,
+                                       long long blocks, double* __restrict__ L, long long* __restrict__ copy,
+                                       int* __restrict__ len)
+{
+    const long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= blocks) return;
+    const int b = order[q], rows = block_len[b];
+    const long long r0 = block_row[b];
+    len[q] = rows;
+    const WarpBlock<P> B(L, copy, group[q], rows, 0);
+    for (int r = 0; r < rows; ++r) {
+        const long long t = B.slot(r);
+        for (int d = 0; d <= P; ++d) L[((t >> 5) * (P + 1) + d) * 32 + (t & 31)] = A[(r0 + r) * (P + 1) + d];
+        copy[t] = row_copy[r0 + r];
     }
 }
 
@@ -549,6 +743,18 @@ struct CountedDifference {
     }
 };
 
+// |a| at the counting copies of free nodes, 0 elsewhere.
+struct CountedAbs {
+    const int* src;
+    const double* a;
+    __host__ __device__ double operator()(long long t) const
+    {
+        if (src[t] != t) return 0.0;
+        const double v = a[t];
+        return v == v && v - v == 0.0 ? (v < 0 ? -v : v) : 1e300;
+    }
+};
+
 }  // namespace line_detail
 
 // The three passes of a smoothing step generated by MARSIR (marsir::LinesPtx,
@@ -578,7 +784,7 @@ class NodeLines {
 public:
     NodeLines(const ElementLines& lines, const UnstructuredTopology& T, UnstructuredHalo* halo, const double* G,
               const double* B, const double* DB, const double* diag, MPI_Comm comm, cudaStream_t stream,
-              int max_block = 0)
+              int max_block = 0, int warp_rows = 0)
         : T_(view(T)), halo_(halo), local_(T.local), stream_(stream)
     {
         using namespace line_detail;
@@ -687,7 +893,19 @@ public:
         {
             std::vector<int> h_keys(keys.size());
             thrust::copy(keys.begin(), keys.end(), h_keys.begin());
-            for (long long w = 0; w < warps; ++w) h_off[w + 1] = h_off[w] + h_keys[w * 32];
+            // Blocks of at least warp_rows rows are solved by a warp each, rounded up to the
+            // generated solve's 128 blocks so the rest starts on its boundary.
+            long long count = 0;
+            if (warp_rows > 0)
+                while (count < blocks_ && h_keys[count] >= warp_rows) ++count;
+            warp_blocks_ = std::min((count + kSolvePad - 1) / kSolvePad * kSolvePad, padded_);
+            std::vector<long long> h_group(warp_blocks_ + 1, 0);
+            for (long long q = 0; q < warp_blocks_; ++q)
+                h_group[q + 1] = h_group[q] + (q < blocks_ ? (h_keys[q] + 31) / 32 : 0);
+            warp_groups_ = h_group[warp_blocks_];
+            group_ = h_group;
+            for (long long w = 0; w < warps; ++w)
+                h_off[w + 1] = h_off[w] + (w < warp_blocks_ / 32 ? 0 : h_keys[w * 32]);
             mean_ = blocks_ > 0 ? (double)rows_ / (double)blocks_ : 0.0;
             longest_block_ = blocks_ > 0 ? h_keys[0] : 0;
             for (int len : h_keys) {
@@ -702,11 +920,23 @@ public:
         L_.assign(slots_ * 32 * (P + 1), 0.0);
         copy_.assign(slots_ * 32, -1);
         len_.assign(padded_, 0);
-        if (blocks_ > 0)
-            interleave_kernel<P><<<grid_for(blocks_), kThreads, 0, stream_>>>(
+        if (blocks_ > warp_blocks_)
+            interleave_kernel<P><<<grid_for(blocks_ - warp_blocks_), kThreads, 0, stream_>>>(
                 raw_pointer_cast(order.data()), raw_pointer_cast(block_row.data()), raw_pointer_cast(block_len.data()),
                 raw_pointer_cast(warp_off_.data()), raw_pointer_cast(A.data()), raw_pointer_cast(row_copy.data()),
-                blocks_, raw_pointer_cast(L_.data()), raw_pointer_cast(copy_.data()), raw_pointer_cast(len_.data()));
+                warp_blocks_, blocks_, raw_pointer_cast(L_.data()), raw_pointer_cast(copy_.data()),
+                raw_pointer_cast(len_.data()));
+        MARS_CELLWISE_CK(cudaGetLastError());
+        WL_.assign(warp_groups_ * 32 * (P + 1), 0.0);
+        wcopy_.assign(warp_groups_ * 32, -1);
+        wlen_.assign(warp_blocks_, 0);
+        const long long warp_real = std::min(warp_blocks_, blocks_);
+        if (warp_real > 0)
+            interleave_warp_kernel<P><<<grid_for(warp_real), kThreads, 0, stream_>>>(
+                raw_pointer_cast(order.data()), raw_pointer_cast(block_row.data()), raw_pointer_cast(block_len.data()),
+                raw_pointer_cast(group_.data()), raw_pointer_cast(A.data()), raw_pointer_cast(row_copy.data()),
+                warp_real, raw_pointer_cast(WL_.data()), raw_pointer_cast(wcopy_.data()),
+                raw_pointer_cast(wlen_.data()));
         MARS_CELLWISE_CK(cudaGetLastError());
         s_.assign(copies, 0.0);
         z_.assign(copies, 0.0);
@@ -749,19 +979,28 @@ public:
     void solve() const
     {
         using namespace line_detail;
+        using thrust::raw_pointer_cast;
+        const double* s = raw_pointer_cast(s_.data());
+        double* z = const_cast<double*>(raw_pointer_cast(z_.data()));
+        // The long blocks (warps), then the rest from block warp_blocks_ on: offset len and
+        // warp_off; warp_off holds absolute row slots, so L and copy stay.
+        if (warp_blocks_ > 0)
+            warp_solve_kernel<P><<<grid_for(warp_blocks_ * 32), kThreads, 0, stream_>>>(
+                raw_pointer_cast(WL_.data()), raw_pointer_cast(wcopy_.data()), raw_pointer_cast(wlen_.data()),
+                raw_pointer_cast(group_.data()), s, z, warp_blocks_);
+        MARS_CELLWISE_CK(cudaGetLastError());
+        const int* len = raw_pointer_cast(len_.data()) + warp_blocks_;
+        const long long* warp_off = raw_pointer_cast(warp_off_.data()) + warp_blocks_ / 32;
         if (gen_) {
-            if (blocks_ > 0)
-                gen_->solve(thrust::raw_pointer_cast(L_.data()), thrust::raw_pointer_cast(copy_.data()), slots_,
-                            thrust::raw_pointer_cast(len_.data()), thrust::raw_pointer_cast(warp_off_.data()), padded_,
-                            thrust::raw_pointer_cast(s_.data()), const_cast<double*>(thrust::raw_pointer_cast(z_.data())),
-                            stream_);
+            if (padded_ > warp_blocks_)
+                gen_->solve(raw_pointer_cast(L_.data()), raw_pointer_cast(copy_.data()), slots_, len, warp_off,
+                            padded_ - warp_blocks_, s, z, stream_);
             return;
         }
-        if (blocks_ > 0)
-            solve_kernel<P><<<grid_for(blocks_), kThreads, 0, stream_>>>(
-                thrust::raw_pointer_cast(L_.data()), thrust::raw_pointer_cast(copy_.data()),
-                thrust::raw_pointer_cast(len_.data()), thrust::raw_pointer_cast(warp_off_.data()),
-                thrust::raw_pointer_cast(s_.data()), const_cast<double*>(thrust::raw_pointer_cast(z_.data())), blocks_);
+        if (blocks_ > warp_blocks_)
+            solve_kernel<P><<<grid_for(blocks_ - warp_blocks_), kThreads, 0, stream_>>>(
+                raw_pointer_cast(L_.data()), raw_pointer_cast(copy_.data()), len, warp_off, s, z,
+                blocks_ - warp_blocks_);
         MARS_CELLWISE_CK(cudaGetLastError());
     }
 
@@ -910,6 +1149,36 @@ public:
     long long rows() const { return rows_; }
     double mean_rows() const { return mean_; }
     long long slots() const { return slots_; }   // padded row slots per lane
+    long long warp_blocks() const { return warp_blocks_; }
+
+    // solve() here and in other (the same lines, other warp_rows) from the same random s: the
+    // largest |z - z_other| at the counting copies of free nodes, over the largest |z_other|,
+    // the maximum over the ranks.
+    double compare_solve(const NodeLines& other, MPI_Comm comm) const
+    {
+        using namespace line_detail;
+        const long long copies = local_ * n3;
+        const auto it = thrust::counting_iterator<long long>(0);
+        int rank = 0;
+        MARS_CELLWISE_MPI(MPI_Comm_rank(comm, &rank));
+        auto& s = const_cast<thrust::device_vector<double>&>(s_);
+        auto& so = const_cast<thrust::device_vector<double>&>(other.s_);
+        thrust::transform(thrust::device, it, it + copies, s.begin(), RandomValue{7 + 2ULL * (unsigned)rank});
+        thrust::copy(thrust::device, s.begin(), s.end(), so.begin());
+        MARS_CELLWISE_CK(cudaDeviceSynchronize());
+        solve();
+        other.solve();
+        MARS_CELLWISE_CK(cudaDeviceSynchronize());
+        const double* src_z = thrust::raw_pointer_cast(z_.data());
+        const double* ref_z = thrust::raw_pointer_cast(other.z_.data());
+        const int* src = thrust::raw_pointer_cast(src_.data());
+        double v[2] = {mars::transformReduce(it, it + copies, CountedDifference{src, src_z, ref_z}, 0.0,
+                                             thrust::maximum<double>()),
+                       mars::transformReduce(it, it + copies, CountedAbs{src, ref_z}, 0.0,
+                                             thrust::maximum<double>())};
+        MARS_CELLWISE_MPI(MPI_Allreduce(MPI_IN_PLACE, v, 2, MPI_DOUBLE, MPI_MAX, comm));
+        return v[1] > 0.0 ? v[0] / v[1] : v[0];
+    }
     // Rows of the longest block, and block counts by length: <= 64, <= 128, ..., <= 1024, more.
     int longest_block() const { return longest_block_; }
     static constexpr int kLengthBins = 6;
@@ -931,6 +1200,11 @@ private:
     thrust::device_vector<long long> copy_, warp_off_;
     thrust::device_vector<int> len_, src_;
     long long padded_ = 0;   // blocks_ rounded up to kSolvePad
+    // The first warp_blocks_ sorted blocks, solved by warps (WarpBlock layout, warp_groups_ groups).
+    long long warp_blocks_ = 0, warp_groups_ = 0;
+    thrust::device_vector<double> WL_;
+    thrust::device_vector<long long> wcopy_, group_;
+    thrust::device_vector<int> wlen_;
     LineKernels* gen_ = nullptr;
     std::unique_ptr<RequestedHalo> requested_;
     SummedHalo* summed_ = nullptr;
