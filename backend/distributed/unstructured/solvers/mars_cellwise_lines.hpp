@@ -9,7 +9,9 @@
 // line on a face or an edge of it (their line matrices from their stored geometry). Neighbours
 // on other ranks have no geometry here and give the diagonal only, which keeps the block
 // positive definite. It is banded (bandwidth P), factored once by banded Cholesky and solved by
-// one thread. A scaled own-line form without the neighbours was tried and fails where lines are
+// one thread, so the longest block sets the solve time on a rank once its GPU is not full;
+// max_block > 0 cuts runs into blocks of at most that many rows (a weaker smoother, opt-in).
+// A scaled own-line form without the neighbours was tried and fails where lines are
 // cut: rows scaled by different factors lose the near-zero row sums along a strongly coupled
 // line (docs/design/cellwise_bp_fcg.md, "Node-line smoother on the GPU").
 // Evidence: docs/design/cellwise_bp_fcg.md ("Smoothers for stretched elements", "Real wing
@@ -30,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -224,23 +227,23 @@ __global__ void claim_kernel(const int* __restrict__ start, const int* __restric
     });
 }
 
-// Rows (won nodes) and blocks (runs of won nodes) of every chain.
+// Rows (won nodes) and blocks of every chain: runs of won nodes, cut every cap rows.
 template <int P>
 __global__ void count_kernel(const int* __restrict__ start, const int* __restrict__ elem,
                              const unsigned char* __restrict__ code, const long long* __restrict__ own,
-                             const unsigned long long* __restrict__ claim, long long chains, long long* __restrict__ rows,
-                             long long* __restrict__ runs)
+                             const unsigned long long* __restrict__ claim, long long chains, int cap,
+                             long long* __restrict__ rows, long long* __restrict__ runs)
 {
     const long long chain = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (chain >= chains) return;
     long long r = 0, b = 0;
-    bool prev = false;
+    int len = 0;   // rows of the current run so far
     walk_chain<P>(chain, start, elem, code, [&](int, int, int, int, int, long long t) {
         const long long cc = own[t];
         const bool won = cc >= 0 && claim[cc] == (unsigned long long)chain;
         r += won;
-        b += won && !prev;
-        prev = won;
+        len = won ? len + 1 : 0;
+        b += won && (len - 1) % cap == 0;
     });
     rows[chain] = r;
     runs[chain] = b;
@@ -259,13 +262,15 @@ struct LineNeighbours {
 // then banded Cholesky in place (L(row, row - d)). At an edge of valence 3 one lateral element
 // borders two consecutive line elements and the node line turns a corner in it: its couplings
 // between the nodes before and after the joint are added too (element_entry). One thread per
-// chain. bad is set when a pivot is not positive.
+// chain. bad is set when a pivot is not positive. A run longer than cap rows is cut into blocks
+// of cap rows; the factorization only couples rows of one block, so couplings across a cut drop.
 template <int P>
 __global__ void build_kernel(const int* __restrict__ start, const int* __restrict__ elem,
                              const unsigned char* __restrict__ code, const long long* __restrict__ own,
                              const unsigned long long* __restrict__ claim, const double* __restrict__ M,
                              LineNeighbours nb, const double* __restrict__ diag, const long long* __restrict__ row_off,
-                             const long long* __restrict__ run_off, long long chains, long long* __restrict__ row_copy,
+                             const long long* __restrict__ run_off, long long chains, int cap,
+                             long long* __restrict__ row_copy,
                              long long* __restrict__ block_row, int* __restrict__ block_len, double* __restrict__ A,
                              int* __restrict__ bad)
 {
@@ -376,7 +381,7 @@ __global__ void build_kernel(const int* __restrict__ start, const int* __restric
         const bool won = cc >= 0 && claim[cc] == (unsigned long long)chain;
         kseg[s] = k;
         if (won) {
-            if (!prev) {
+            if (!prev || row - block_row[b] == cap) {
                 ++b;
                 block_row[b] = row;
             }
@@ -572,7 +577,8 @@ class NodeLines {
 
 public:
     NodeLines(const ElementLines& lines, const UnstructuredTopology& T, UnstructuredHalo* halo, const double* G,
-              const double* B, const double* DB, const double* diag, MPI_Comm comm, cudaStream_t stream)
+              const double* B, const double* DB, const double* diag, MPI_Comm comm, cudaStream_t stream,
+              int max_block = 0)
         : T_(view(T)), halo_(halo), local_(T.local), stream_(stream)
     {
         using namespace line_detail;
@@ -631,13 +637,14 @@ public:
 
         // Claims, rows and blocks per chain.
         const long long chains = element_lines_ * n2;
+        const int cap = max_block > 0 ? max_block : INT_MAX;
         thrust::device_vector<unsigned long long> claim(copies, ~0ULL);
         thrust::device_vector<long long> rows(chains), runs(chains), row_off(chains), run_off(chains);
         if (chains > 0) {
             claim_kernel<P><<<grid_for(chains), kThreads, 0, stream_>>>(start, elem, code, raw_pointer_cast(own.data()),
                                                                         raw_pointer_cast(claim.data()), chains);
             count_kernel<P><<<grid_for(chains), kThreads, 0, stream_>>>(
-                start, elem, code, raw_pointer_cast(own.data()), raw_pointer_cast(claim.data()), chains,
+                start, elem, code, raw_pointer_cast(own.data()), raw_pointer_cast(claim.data()), chains, cap,
                 raw_pointer_cast(rows.data()), raw_pointer_cast(runs.data()));
         }
         MARS_CELLWISE_CK(cudaGetLastError());
@@ -660,7 +667,7 @@ public:
             build_kernel<P><<<grid_for(chains), kThreads, 0, stream_>>>(
                 start, elem, code, raw_pointer_cast(own.data()), raw_pointer_cast(claim.data()),
                 raw_pointer_cast(M.data()), nb, diag, raw_pointer_cast(row_off.data()), raw_pointer_cast(run_off.data()),
-                chains, raw_pointer_cast(row_copy.data()), raw_pointer_cast(block_row.data()),
+                chains, cap, raw_pointer_cast(row_copy.data()), raw_pointer_cast(block_row.data()),
                 raw_pointer_cast(block_len.data()), raw_pointer_cast(A.data()), raw_pointer_cast(bad.data()));
         MARS_CELLWISE_CK(cudaGetLastError());
         MARS_CELLWISE_CK(cudaStreamSynchronize(stream_));
