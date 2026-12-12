@@ -10,7 +10,8 @@
 // on other ranks have no geometry here and give the diagonal only, which keeps the block
 // positive definite. It is banded (bandwidth P), factored once by banded Cholesky and solved by
 // one thread, so the longest block sets the solve time on a rank once its GPU is not full;
-// max_block > 0 cuts runs into blocks of at most that many rows (a weaker smoother, opt-in).
+// max_block > 0 cuts runs into blocks of at most that many rows (a weaker smoother, opt-in);
+// ahead > 0 loads each row's values that many rows early (solve_ahead_kernel, same bits, opt-in).
 // A scaled own-line form without the neighbours was tried and fails where lines are
 // cut: rows scaled by different factors lose the near-zero row sums along a strongly coupled
 // line (docs/design/cellwise_bp_fcg.md, "Node-line smoother on the GPU").
@@ -487,6 +488,102 @@ solve_kernel(const double* __restrict__ L, const long long* __restrict__ copy, c
     }
 }
 
+// solve_kernel with each row's loads issued D rows early. There, a row waits on its copy index,
+// then on s (forward) or z (backward), then on the row before it: two memory round trips a row,
+// about 1.7 us on the wing at 128 GPUs, so a rank's longest block (1,231 rows at p = 7) set its
+// solve time. Here row r is solved from registers while L and s (or z) of row r + D (r - D going
+// back) are on their way, and the copy index of row r + 2D, since s and z are read at it. The
+// backward reads z of rows it has not written yet, so loading them early is safe. Same
+// operations in the same order as solve_kernel and the generated solve: the same bits.
+template <int P, int D>
+__global__ void __launch_bounds__(kThreads)
+solve_ahead_kernel(const double* __restrict__ L, const long long* __restrict__ copy, const int* __restrict__ len,
+                   const long long* __restrict__ warp_off, const double* __restrict__ s, double* __restrict__ z,
+                   long long blocks)
+{
+    const long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= blocks) return;
+    const int m = len[q];
+    const long long base = warp_off[q >> 5], lane = q & 31;
+    const double* Lb = L + base * (P + 1) * 32 + lane;   // row r, entry d at Lb[(r (P + 1) + d) 32]
+    const long long* cb = copy + base * 32 + lane;        // row r at cb[r 32]
+    auto load_row = [&](int r, double(&l)[P + 1]) {
+#pragma unroll
+        for (int d = 0; d <= P; ++d) l[d] = Lb[((long long)r * (P + 1) + d) * 32];
+    };
+    // Slot j holds a row's copy index t, its s or z value x and its L; tn: the copy index D rows on.
+    // Copy indices fit an int (NodeLines checks the copy count).
+    int t[D], tn[D];
+    double x[D], l[D][P + 1], ring[P];
+
+#pragma unroll
+    for (int j = 0; j < D; ++j) {
+        t[j] = j < m ? (int)cb[(long long)j * 32] : 0;
+        tn[j] = D + j < m ? (int)cb[(long long)(D + j) * 32] : 0;
+    }
+#pragma unroll
+    for (int j = 0; j < D; ++j) {
+        x[j] = j < m ? s[t[j]] : 0.0;
+        if (j < m) load_row(j, l[j]);
+    }
+#pragma unroll
+    for (int d = 0; d < P; ++d) ring[d] = 0.0;
+    for (int r0 = 0; r0 < m; r0 += D) {
+#pragma unroll
+        for (int j = 0; j < D; ++j) {
+            const int r = r0 + j;
+            if (r < m) {
+                double acc = x[j];
+#pragma unroll
+                for (int d = 1; d <= P; ++d) acc = fma(-l[j][d], ring[d - 1], acc);
+                const double v = acc / l[j][0];
+                z[t[j]] = v;
+#pragma unroll
+                for (int d = P - 1; d > 0; --d) ring[d] = ring[d - 1];
+                ring[0] = v;
+                t[j] = tn[j];
+                if (r + D < m) {
+                    x[j] = s[t[j]];
+                    load_row(r + D, l[j]);
+                }
+                if (r + 2 * D < m) tn[j] = (int)cb[(long long)(r + 2 * D) * 32];
+            }
+        }
+    }
+
+    // Backward: slot j holds row m - 1 - k for k = k0 + j.
+#pragma unroll
+    for (int j = 0; j < D; ++j) {
+        t[j] = j < m ? (int)cb[(long long)(m - 1 - j) * 32] : 0;
+        tn[j] = D + j < m ? (int)cb[(long long)(m - 1 - D - j) * 32] : 0;
+    }
+#pragma unroll
+    for (int j = 0; j < D; ++j) {
+        x[j] = j < m ? z[t[j]] : 0.0;
+        if (j < m) load_row(m - 1 - j, l[j]);
+    }
+#pragma unroll
+    for (int d = 0; d < P; ++d) ring[d] = 0.0;
+    for (int k0 = 0; k0 < m; k0 += D) {
+#pragma unroll
+        for (int j = 0; j < D; ++j) {
+            const int k = k0 + j;
+            if (k < m) {
+                const double v = (x[j] - ring[0]) / l[j][0];
+                z[t[j]] = v;
+#pragma unroll
+                for (int d = 1; d <= P; ++d) ring[d - 1] = fma(l[j][d], v, d < P ? ring[d] : 0.0);
+                t[j] = tn[j];
+                if (k + D < m) {
+                    x[j] = z[t[j]];
+                    load_row(m - 1 - k - D, l[j]);
+                }
+                if (k + 2 * D < m) tn[j] = (int)cb[(long long)(m - 1 - k - 2 * D) * 32];
+            }
+        }
+    }
+}
+
 // Long blocks, one warp each. One thread walks a block row by row and every row waits on two
 // dependent loads (copy index, then s), so a rank's solve time follows its longest block once
 // the GPU is not full (wing, 128 GPUs). Here the block is cut into 32 segments of m =
@@ -784,8 +881,8 @@ class NodeLines {
 public:
     NodeLines(const ElementLines& lines, const UnstructuredTopology& T, UnstructuredHalo* halo, const double* G,
               const double* B, const double* DB, const double* diag, MPI_Comm comm, cudaStream_t stream,
-              int max_block = 0, int warp_rows = 0)
-        : T_(view(T)), halo_(halo), local_(T.local), stream_(stream)
+              int max_block = 0, int warp_rows = 0, int ahead = 0)
+        : T_(view(T)), halo_(halo), local_(T.local), stream_(stream), ahead_(ahead)
     {
         using namespace line_detail;
         using thrust::raw_pointer_cast;
@@ -794,6 +891,10 @@ public:
         const long long copies = local_ * n3;
         if (T.elements * n3 >= 0x7fffffffLL) {   // src holds local and ghost copy indices as int
             fprintf(stderr, "node lines: %lld copies on rank %d exceed an int\n", T.elements * n3, rank);
+            MPI_Abort(comm, 1);
+        }
+        if ((ahead != 0 && ahead != 2 && ahead != 4 && ahead != 8) || (ahead > 0 && warp_rows > 0)) {
+            fprintf(stderr, "node lines: ahead %d (0, 2, 4 or 8, not with warp_rows) on rank %d\n", ahead, rank);
             MPI_Abort(comm, 1);
         }
         element_lines_ = lines.lines();
@@ -982,6 +1083,22 @@ public:
         using thrust::raw_pointer_cast;
         const double* s = raw_pointer_cast(s_.data());
         double* z = const_cast<double*>(raw_pointer_cast(z_.data()));
+        if (ahead_ > 0) {
+            if (blocks_ == 0) return;
+            const auto* L = raw_pointer_cast(L_.data());
+            const auto* copy = raw_pointer_cast(copy_.data());
+            const auto* len = raw_pointer_cast(len_.data());
+            const auto* off = raw_pointer_cast(warp_off_.data());
+            const unsigned grid = grid_for(blocks_);
+            if (ahead_ == 2)
+                solve_ahead_kernel<P, 2><<<grid, kThreads, 0, stream_>>>(L, copy, len, off, s, z, blocks_);
+            else if (ahead_ == 4)
+                solve_ahead_kernel<P, 4><<<grid, kThreads, 0, stream_>>>(L, copy, len, off, s, z, blocks_);
+            else
+                solve_ahead_kernel<P, 8><<<grid, kThreads, 0, stream_>>>(L, copy, len, off, s, z, blocks_);
+            MARS_CELLWISE_CK(cudaGetLastError());
+            return;
+        }
         // The long blocks (warps), then the rest from block warp_blocks_ on: offset len and
         // warp_off; warp_off holds absolute row slots, so L and copy stay.
         if (warp_blocks_ > 0)
@@ -1151,7 +1268,7 @@ public:
     long long slots() const { return slots_; }   // padded row slots per lane
     long long warp_blocks() const { return warp_blocks_; }
 
-    // solve() here and in other (the same lines, other warp_rows) from the same random s: the
+    // solve() here and in other (the same lines, other warp_rows or ahead) from the same random s: the
     // largest |z - z_other| at the counting copies of free nodes, over the largest |z_other|,
     // the maximum over the ranks.
     double compare_solve(const NodeLines& other, MPI_Comm comm) const
@@ -1206,6 +1323,7 @@ private:
     thrust::device_vector<long long> wcopy_, group_;
     thrust::device_vector<int> wlen_;
     LineKernels* gen_ = nullptr;
+    int ahead_ = 0;   // > 0: solve_ahead_kernel with that depth, in place of the generated or hand solve
     std::unique_ptr<RequestedHalo> requested_;
     SummedHalo* summed_ = nullptr;
 };
