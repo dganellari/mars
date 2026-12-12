@@ -493,8 +493,11 @@ solve_kernel(const double* __restrict__ L, const long long* __restrict__ copy, c
 // about 1.7 us on the wing at 128 GPUs, so a rank's longest block (1,231 rows at p = 7) set its
 // solve time. Here row r is solved from registers while L and s (or z) of row r + D (r - D going
 // back) are on their way, and the copy index of row r + 2D, since s and z are read at it. The
-// backward reads z of rows it has not written yet, so loading them early is safe. Same
-// operations in the same order as solve_kernel and the generated solve: the same bits.
+// backward reads z of rows it has not written yet, so loading them early is safe. The early loads
+// are not guarded but clamped to the block's last (first) row, whose extra values go unused: with
+// a guard the compiler loaded into a scratch register and copied it into the slot right away,
+// which waited for the load (ncu, job 5618076). Same operations in the same order as solve_kernel
+// and the generated solve: the same bits.
 template <int P, int D>
 __global__ void __launch_bounds__(kThreads)
 solve_ahead_kernel(const double* __restrict__ L, const long long* __restrict__ copy, const int* __restrict__ len,
@@ -504,12 +507,32 @@ solve_ahead_kernel(const double* __restrict__ L, const long long* __restrict__ c
     const long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= blocks) return;
     const int m = len[q];
+    if (m == 0) return;
+    const int last = m - 1;
     const long long base = warp_off[q >> 5], lane = q & 31;
     const double* Lb = L + base * (P + 1) * 32 + lane;   // row r, entry d at Lb[(r (P + 1) + d) 32]
     const long long* cb = copy + base * 32 + lane;        // row r at cb[r 32]
     auto load_row = [&](int r, double(&l)[P + 1]) {
 #pragma unroll
         for (int d = 0; d <= P; ++d) l[d] = Lb[((long long)r * (P + 1) + d) * 32];
+    };
+    auto up = [&](int r) { return r < last ? r : last; };   // forward rows, clamped
+    auto down = [&](int k) { return k < last ? last - k : 0; };   // row of backward step k, clamped
+    auto forward = [&](double(&ring)[P], double x, const double(&l)[P + 1], int t) {
+        double acc = x;
+#pragma unroll
+        for (int d = 1; d <= P; ++d) acc = fma(-l[d], ring[d - 1], acc);
+        const double v = acc / l[0];
+        z[t] = v;
+#pragma unroll
+        for (int d = P - 1; d > 0; --d) ring[d] = ring[d - 1];
+        ring[0] = v;
+    };
+    auto backward = [&](double(&ring)[P], double x, const double(&l)[P + 1], int t) {
+        const double v = (x - ring[0]) / l[0];
+        z[t] = v;
+#pragma unroll
+        for (int d = 1; d <= P; ++d) ring[d - 1] = fma(l[d], v, d < P ? ring[d] : 0.0);
     };
     // Slot j holds a row's copy index t, its s or z value x and its L; tn: the copy index D rows on.
     // Copy indices fit an int (NodeLines checks the copy count).
@@ -518,70 +541,60 @@ solve_ahead_kernel(const double* __restrict__ L, const long long* __restrict__ c
 
 #pragma unroll
     for (int j = 0; j < D; ++j) {
-        t[j] = j < m ? (int)cb[(long long)j * 32] : 0;
-        tn[j] = D + j < m ? (int)cb[(long long)(D + j) * 32] : 0;
+        t[j] = (int)cb[(long long)up(j) * 32];
+        tn[j] = (int)cb[(long long)up(D + j) * 32];
     }
 #pragma unroll
     for (int j = 0; j < D; ++j) {
-        x[j] = j < m ? s[t[j]] : 0.0;
-        if (j < m) load_row(j, l[j]);
+        x[j] = s[t[j]];
+        load_row(up(j), l[j]);
     }
 #pragma unroll
     for (int d = 0; d < P; ++d) ring[d] = 0.0;
-    for (int r0 = 0; r0 < m; r0 += D) {
+    int r0 = 0;
+    for (; r0 + D <= m; r0 += D) {
 #pragma unroll
         for (int j = 0; j < D; ++j) {
             const int r = r0 + j;
-            if (r < m) {
-                double acc = x[j];
-#pragma unroll
-                for (int d = 1; d <= P; ++d) acc = fma(-l[j][d], ring[d - 1], acc);
-                const double v = acc / l[j][0];
-                z[t[j]] = v;
-#pragma unroll
-                for (int d = P - 1; d > 0; --d) ring[d] = ring[d - 1];
-                ring[0] = v;
-                t[j] = tn[j];
-                if (r + D < m) {
-                    x[j] = s[t[j]];
-                    load_row(r + D, l[j]);
-                }
-                if (r + 2 * D < m) tn[j] = (int)cb[(long long)(r + 2 * D) * 32];
-            }
+            forward(ring, x[j], l[j], t[j]);
+            t[j] = tn[j];
+            x[j] = s[t[j]];
+            load_row(up(r + D), l[j]);
+            tn[j] = (int)cb[(long long)up(r + 2 * D) * 32];
         }
     }
+#pragma unroll
+    for (int j = 0; j < D; ++j)
+        if (r0 + j < m) forward(ring, x[j], l[j], t[j]);
 
-    // Backward: slot j holds row m - 1 - k for k = k0 + j.
+    // Backward: slot j holds row last - k for step k = k0 + j.
 #pragma unroll
     for (int j = 0; j < D; ++j) {
-        t[j] = j < m ? (int)cb[(long long)(m - 1 - j) * 32] : 0;
-        tn[j] = D + j < m ? (int)cb[(long long)(m - 1 - D - j) * 32] : 0;
+        t[j] = (int)cb[(long long)down(j) * 32];
+        tn[j] = (int)cb[(long long)down(D + j) * 32];
     }
 #pragma unroll
     for (int j = 0; j < D; ++j) {
-        x[j] = j < m ? z[t[j]] : 0.0;
-        if (j < m) load_row(m - 1 - j, l[j]);
+        x[j] = z[t[j]];
+        load_row(down(j), l[j]);
     }
 #pragma unroll
     for (int d = 0; d < P; ++d) ring[d] = 0.0;
-    for (int k0 = 0; k0 < m; k0 += D) {
+    int k0 = 0;
+    for (; k0 + D <= m; k0 += D) {
 #pragma unroll
         for (int j = 0; j < D; ++j) {
             const int k = k0 + j;
-            if (k < m) {
-                const double v = (x[j] - ring[0]) / l[j][0];
-                z[t[j]] = v;
-#pragma unroll
-                for (int d = 1; d <= P; ++d) ring[d - 1] = fma(l[j][d], v, d < P ? ring[d] : 0.0);
-                t[j] = tn[j];
-                if (k + D < m) {
-                    x[j] = z[t[j]];
-                    load_row(m - 1 - k - D, l[j]);
-                }
-                if (k + 2 * D < m) tn[j] = (int)cb[(long long)(m - 1 - k - 2 * D) * 32];
-            }
+            backward(ring, x[j], l[j], t[j]);
+            t[j] = tn[j];
+            x[j] = z[t[j]];
+            load_row(down(k + D), l[j]);
+            tn[j] = (int)cb[(long long)down(k + 2 * D) * 32];
         }
     }
+#pragma unroll
+    for (int j = 0; j < D; ++j)
+        if (k0 + j < m) backward(ring, x[j], l[j], t[j]);
 }
 
 // Long blocks, one warp each. One thread walks a block row by row and every row waits on two
