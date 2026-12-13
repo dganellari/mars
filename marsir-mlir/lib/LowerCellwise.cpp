@@ -1055,6 +1055,11 @@ struct LowerCellwisePass : public PassWrapper<LowerCellwisePass, OperationPass<M
   Option<int64_t> dssWarps{*this, "dss-warps",
                            llvm::cl::desc("mir.dss with a warp per element: elements per block"),
                            llvm::cl::init(1)};
+  // A module can hold DSS kernels of several degrees (the p-multigrid stages), and the best
+  // shape differs by degree: limit dss-warps to one of them.
+  Option<int64_t> dssWarpsDegree{*this, "dss-warps-degree",
+                                 llvm::cl::desc("apply dss-warps only to mir.dss of this degree (0: every degree)"),
+                                 llvm::cl::init(0)};
   Option<bool> dssHoist{*this, "dss-hoist-entities",
                         llvm::cl::desc("mir.dss: load each face/edge/corner descriptor once per "
                                        "element into scratch instead of once per node"),
@@ -1084,8 +1089,12 @@ struct LowerCellwisePass : public PassWrapper<LowerCellwisePass, OperationPass<M
       if (isa<mir::DssOp, mir::CellwiseOp, mir::InterpolateOp, mir::BlockSumOp, mir::BlockSkeletonOp>(op))
         ops.push_back(op);
     });
+    auto warpsFor = [&](mir::DssOp dss) -> int64_t {
+      return dssWarpsDegree == 0 || (int64_t)dss.getDegree() == dssWarpsDegree ? (int64_t)dssWarps : 1;
+    };
     for (Operation *op : ops)
-      if (failed(isa<mir::DssOp>(op)           ? lowerOne(cast<mir::DssOp>(op), dssWarps, dssHoist, dssDirectFaces, dssInterior)
+      if (failed(isa<mir::DssOp>(op)           ? lowerOne(cast<mir::DssOp>(op), warpsFor(cast<mir::DssOp>(op)), dssHoist,
+                                                          dssDirectFaces, dssInterior)
                  : isa<mir::CellwiseOp>(op)    ? lowerOne(cast<mir::CellwiseOp>(op))
                  : isa<mir::BlockSumOp>(op)    ? lowerOne(cast<mir::BlockSumOp>(op))
                  : isa<mir::BlockSkeletonOp>(op) ? lowerOne(cast<mir::BlockSkeletonOp>(op))

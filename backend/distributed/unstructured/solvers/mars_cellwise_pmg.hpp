@@ -159,6 +159,14 @@ struct PmgKernels {
                           cudaStream_t s) = 0;
 };
 
+// The V-cycle's launches by implementation, counted on the host at the branch that picks the
+// kernel. Timing comparisons print them, so a log shows which code ran, not which flags were set.
+struct VcycleLaunches {
+    long long smoother_generated = 0, smoother_hand = 0, smoother_lines = 0;
+    long long transfer_generated = 0, transfer_hand = 0;
+    long long residual_generated = 0, residual_hand = 0;
+};
+
 // apply7(u, y, stream): y = A u at p = 7 (the MARSIR kernel). G3, G1: the p = 3 and p = 1
 // metrics (mars_cellwise_operator.hpp layout); halos[0..2]: the exchanges at p = 7, 3, 1
 // (all null on one rank).
@@ -250,6 +258,10 @@ public:
     // The generated V-cycle kernels (null: the hand ones).
     void set_kernels(PmgKernels* kernels) { gen_ = kernels; }
 
+    // Setup also runs smoother steps (power iteration): reset before the solve to report.
+    const VcycleLaunches& launches() const { return launches_; }
+    void reset_launches() const { launches_ = {}; }
+
     // step(b, y, d, x, c1, c2, first, assign): one Chebyshev step at level P with another
     // smoother in place of Jacobi (NodeLines::step, mars_cellwise_lines.hpp). lmax of the level
     // is measured again for the new preconditioned operator, with power_steps steps (0: the
@@ -301,11 +313,14 @@ public:
                 apply<P>(x, P == 7 ? y7_ : y3_);
                 pmg_detail::axpby_kernel<<<pmg_detail::blocks(E_ * n3), kThreads, 0, stream_>>>(
                     r, b, P == 7 ? y7_ : y3_, -1.0, E_ * n3);
+                ++launches_.residual_hand;
             } else if (gen_) {
                 gen_->masked_copy(P, b, r, stream_);
+                ++launches_.residual_generated;
             } else {
                 pmg_detail::axpby_kernel<<<pmg_detail::blocks(E_ * n3), kThreads, 0, stream_>>>(r, b, nullptr, 0.0,
                                                                                                E_ * n3);
+                ++launches_.residual_hand;
             }
             MARS_CELLWISE_CK(cudaGetLastError());
             if (!gen_ || pre_ > 0) zero_dirichlet<P>(r, T_, stream_);
@@ -343,6 +358,7 @@ private:
         if (E_ == 0) return;
         if (gen_) {
             gen_->transfer(P, PC, prolong, pre_ > 0, from, to, stream_);
+            ++launches_.transfer_generated;
             return;
         }
         auto go = [&](const Interpolation<P, PC>& T) {
@@ -356,6 +372,7 @@ private:
                 pmg_detail::prolong_kernel<P, PC, false>
                     <<<pmg_detail::blocks(E_ * nf * nf * nf), kThreads, 0, stream_>>>(from, to, E_, T);
             MARS_CELLWISE_CK(cudaGetLastError());
+            ++launches_.transfer_hand;
         };
         if constexpr (P == 7) go(I73_);
         else go(I31_);
@@ -368,18 +385,21 @@ private:
     {
         if (const SmootherStep& other = line_[P == 7 ? 0 : (P == 3 ? 1 : 2)]) {
             other(b, y, d, x, c1, c2, FIRST, FIRST && !y);
+            ++launches_.smoother_lines;
             return;
         }
         UnstructuredHalo* halo = halos_[P == 7 ? 0 : (P == 3 ? 1 : 2)];
         run_unstructured_pass(halo, E_, b, y, stream_, [&](const ElementList& set, const double* ghost, int) {
             if (gen_) {
                 gen_->chebyshev(P, FIRST ? (y ? 1 : 0) : 2, b, y, ghost, diag<P>(), d, x, c1, c2, set, stream_);
+                ++launches_.smoother_generated;
                 return 0;
             }
             static const int grid = resident_grid(unstructured_chebyshev_kernel<P, FIRST>);
             unstructured_chebyshev_kernel<P, FIRST><<<grid, kThreads, 0, stream_>>>(b, y, ghost, diag<P>(), d, x, c1,
                                                                                    c2, T_, set);
             MARS_CELLWISE_CK(cudaGetLastError());
+            ++launches_.smoother_hand;
             return grid;
         });
     }
@@ -470,6 +490,7 @@ private:
     std::array<double, 3> lmax_{};
     std::function<void(const double*, double*)> coarse_solve_;
     PmgKernels* gen_ = nullptr;
+    mutable VcycleLaunches launches_;
     int top_ = 7;
     LevelApply lower_;           // the level-by-level operator (null: CVFEM below p = 7)
     double* own7_ = nullptr;     // the summed p = 7 diagonal, when this class forms it
