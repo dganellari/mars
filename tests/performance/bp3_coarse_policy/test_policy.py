@@ -41,12 +41,13 @@ class Policy(unittest.TestCase):
         # Reversing the bounded edits must recover the production adapter exactly.
         before, after = new.split('#ifdef BP3_CONSOLIDATE_CUDA\n        if (rank==0) {\n            size_t free_bytes', 1)
         after = after.split('#endif\n', 1)[1]
-        self.assertEqual((before + after).replace('500000', '50000'), old)
+        restored = (before + after).replace('root_row_limit = 500000', 'root_row_limit = 493039')
+        self.assertEqual(restored.replace('500000', '300000'), old)
         broken = self.root / 'broken'
         adapter = broken / 'backend/distributed/unstructured/solvers/mars_cellwise_amg_consolidate.cu'
         adapter.parent.mkdir(parents=True)
-        adapter.write_text(old.replace('requested<=50000', 'requested<=60000'))
-        with self.assertRaisesRegex(ValueError, 'cutoff guards'):
+        adapter.write_text(old.replace('requested<=300000', 'requested<=60000'))
+        with self.assertRaisesRegex(ValueError, 'requested<=300000'):
             candidate.generate(broken, self.root / 'reject')
 
     def test_real_private_cli(self):
@@ -67,7 +68,7 @@ class Policy(unittest.TestCase):
         subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(binary)], check=True)
         env = dict(os.environ, MPICH_GPU_SUPPORT_ENABLED='1', MARS_HYPRE_GPU_AWARE='1',
                    MARS_HYPRE_SPMV_VENDOR='0', MARS_HYPRE_SPGEMM_VENDOR='0')
-        for cutoff, expected in ((500000, 0), (500001, 1), (-2, 1), (0, 0), (None, 0)):
+        for cutoff, expected in ((500000, 0), (500001, 1), (-3, 1), (0, 0), (None, 0)):
             args = [str(binary), '--ptx-dir', '/generated', '--mg', '--amg']
             if cutoff is not None:
                 args += ['--amg-consolidate', str(cutoff)]

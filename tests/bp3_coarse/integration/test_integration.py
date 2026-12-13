@@ -52,8 +52,8 @@ class Integration(unittest.TestCase):
             subprocess.run(args, check=True)
             cases = [(p, ne, c, enabled or c == 0) for _, p, _, ne in run.timing_cases() for c in (0, -1)]
             cases += [(p, 8, c, enabled or c == 0) for p in (1, 3, 7) for c in (0, -1)]
-            cases += [(3, 8, c, False) for c in (-3, 1, 9, 50001, '1x', '', '99999999999999999999999')]
-            cases += [(3, 8, c, enabled) for c in (-2, "root", 10, 50000)]
+            cases += [(3, 8, c, False) for c in (-3, 1, 9, 300001, '1x', '', '99999999999999999999999')]
+            cases += [(3, 8, c, enabled) for c in (-2, "root", 10, 50000, 50001, 300000)]
             for p, ne, cutoff, expected in cases:
                 args = [str(binary)] + common.solver_args(Path('/generated'), p, ne, cutoff)
                 result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -146,6 +146,15 @@ class Integration(unittest.TestCase):
             out.mkdir()
             for source in [old / 'solver.log'] + list(old.glob('rank*.json')):
                 shutil.copy2(str(source), str(out / source.name))
+            # These archived jobs predate v3. Check that live runs reject v1,
+            # then exercise the unchanged lifecycle fields with a v3 fixture.
+            with self.assertRaisesRegex(ValueError, 'Coarse lifecycle or cutoff'):
+                common.parse(out, ranks, cutoff)
+            for path in out.glob('rank*.json'):
+                audit = json.loads(path.read_text())
+                self.assertEqual(audit['version'], 1)
+                audit['version'] = 3
+                path.write_text(json.dumps(audit))
             result = common.parse(out, ranks, cutoff)
             original = json.loads((old / 'summary.json').read_text())
             for key in ('iterations', 'true_residual', 'wall_ms'):

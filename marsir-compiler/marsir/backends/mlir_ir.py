@@ -1222,8 +1222,169 @@ def _lines_solve(p):
          "  return", "}", ""])
 
 
+def _lines_solve_ahead(p, D):
+    """lines_solve with each row's loads issued D rows early (NodeLines' solve_ahead_kernel):
+    the same arithmetic in the same order, so the same bits. In lines_solve every row's copy
+    index, s or z value and L row are loaded only after the previous row's store, so each row
+    waits for two dependent memory round trips; one lane per block keeps few loads in flight
+    and the longest block sets the rank's solve time. Here slot j of D holds the copy index,
+    value and L row of the row it solves next, and after solving it loads those of the row D
+    on; copy indices go 2 D ahead, since the value load needs them.
+    The refills are unconditional, clamped to the block's last row (forward) or first row
+    (backward): rows past the end are loaded but never solved. A guarded refill made nvcc load
+    into a scratch register and copy it at once under a predicate, waiting on the load there
+    (ncu, job 5618076). Full groups of D rows run in the loop, the remaining m % D rows in
+    guarded single steps. Zero-length padding blocks skip the solve: their clamped rows would
+    be -1."""
+    n = p + 1
+    lines, count = [], [0]
+
+    def fresh(prefix):
+        count[0] += 1
+        return f"%{prefix}{count[0]}"
+
+    def emit(s):
+        lines.append("      " + s)
+
+    def index(op, a, b):
+        v = fresh("i")
+        emit(f"{v} = arith.{op} {a}, {b} : index")
+        return v
+
+    def up(r):
+        return index("minui", r, "%last")
+
+    def down(k):
+        return index("subi", "%last", index("minui", k, "%last"))
+
+    def copy_at(row):
+        a = index("addi", "%cb0", index("muli", row, "%c32"))
+        ti, t = fresh("ti"), fresh("t")
+        emit(f"{ti} = memref.load %copy[{a}] : memref<?xi64>")
+        emit(f"{t} = arith.index_cast {ti} : i64 to index")
+        return t
+
+    def L_row(row):
+        l0 = index("addi", "%lb0", index("muli", row, "%crow"))
+        out = []
+        for d in range(n):
+            a = l0 if d == 0 else index("addi", l0, f"%c32x{d}")
+            v = fresh("l")
+            emit(f"{v} = memref.load %L[{a}] : memref<?xf64>")
+            out.append(v)
+        return out
+
+    def value(buf, t):
+        v = fresh("x")
+        emit(f"{v} = memref.load %{buf}[{t}] : memref<?xf64>")
+        return v
+
+    def forward(ring, x, l, t):
+        acc = x
+        for d in range(1, p + 1):
+            nl, a = fresh("nl"), fresh("acc")
+            emit(f"{nl} = arith.negf {l[d]} : f64")
+            emit(f"{a} = math.fma {nl}, {ring[d - 1]}, {acc} : f64")
+            acc = a
+        v = fresh("v")
+        emit(f"{v} = arith.divf {acc}, {l[0]} : f64")
+        emit(f"memref.store {v}, %z[{t}] : memref<?xf64>")
+        return [v] + ring[:-1]
+
+    def backward(ring, x, l, t):
+        num, v = fresh("num"), fresh("v")
+        emit(f"{num} = arith.subf {x}, {ring[0]} : f64")
+        emit(f"{v} = arith.divf {num}, {l[0]} : f64")
+        emit(f"memref.store {v}, %z[{t}] : memref<?xf64>")
+        out = []
+        for d in range(1, p + 1):
+            s = fresh("n")
+            emit(f"{s} = math.fma {l[d]}, {v}, {ring[d] if d < p else '%zero'} : f64")
+            out.append(s)
+        return out
+
+    def sweep(row_of, buf, solve):
+        t = [copy_at(row_of(f"%cj{j}")) for j in range(D)]
+        tn = [copy_at(row_of(f"%cj{D + j}")) for j in range(D)]
+        x = [value(buf, t[j]) for j in range(D)]
+        l = [L_row(row_of(f"%cj{j}")) for j in range(D)]
+        ring = ["%zero"] * p
+        init = ring + t + tn + x + [v for row in l for v in row]
+        types = ["f64"] * p + ["index"] * (2 * D) + ["f64"] * (D + D * n)
+        args = [fresh("a") for _ in init]
+        iv, res = fresh("r"), fresh("res")
+        emit(f"{res}:{len(init)} = scf.for {iv} = %c0 to %mfull step %cj{D} iter_args(" +
+             ", ".join(f"{a} = {b}" for a, b in zip(args, init)) + f") -> ({', '.join(types)}) {{")
+        k = 0
+        ring, k = args[k:k + p], k + p
+        t, k = args[k:k + D], k + D
+        tn, k = args[k:k + D], k + D
+        x, k = args[k:k + D], k + D
+        l = [args[k + j * n:k + (j + 1) * n] for j in range(D)]
+        for j in range(D):
+            r = iv if j == 0 else index("addi", iv, f"%cj{j}")
+            ring = solve(ring, x[j], l[j], t[j])
+            t[j] = tn[j]
+            x[j] = value(buf, t[j])
+            l[j] = L_row(row_of(index("addi", r, f"%cj{D}")))
+            tn[j] = copy_at(row_of(index("addi", r, f"%cj{2 * D}")))
+        out = ring + t + tn + x + [v for row in l for v in row]
+        emit(f"  scf.yield {', '.join(out)} : {', '.join(types)}")
+        emit("}")
+        got = [f"{res}#{i}" for i in range(len(init))]
+        k = 0
+        ring, k = got[k:k + p], k + p
+        t, k = got[k:k + D], k + 2 * D
+        x, k = got[k:k + D], k + D
+        l = [got[k + j * n:k + (j + 1) * n] for j in range(D)]
+        f64s = ", ".join(["f64"] * p)
+        for j in range(D - 1):   # rest = m % D < D
+            more, tail = fresh("more"), fresh("tail")
+            emit(f"{more} = arith.cmpi ult, %cj{j}, %rest : index")
+            emit(f"{tail}:{p} = scf.if {more} -> ({f64s}) {{")
+            new = solve(ring, x[j], l[j], t[j])
+            emit(f"  scf.yield {', '.join(new)} : {f64s}")
+            emit("} else {")
+            emit(f"  scf.yield {', '.join(ring)} : {f64s}")
+            emit("}")
+            ring = [f"{tail}#{i}" for i in range(p)]
+
+    sweep(up, "s", forward)
+    sweep(down, "z", backward)
+    return "\n".join(
+        [f"func.func @lines_solve_ahead{D}_p{p}(%L: memref<?xf64>, %copy: memref<?xi64>, %len: memref<?xi32>, "
+         "%warp_off: memref<?xi64>, %s: memref<?xf64>, %z: memref<?xf64>) attributes {mir.kernel, mir.noalias} {",
+         "  %c0 = arith.constant 0 : index", "  %c1 = arith.constant 1 : index",
+         "  %c32 = arith.constant 32 : index", f"  %crow = arith.constant {n * 32} : index",
+         "  %zero = arith.constant 0.0 : f64"] +
+        [f"  %cj{j} = arith.constant {j} : index" for j in range(2, 2 * D + 1)] +
+        [f"  %c32x{d} = arith.constant {32 * d} : index" for d in range(1, p + 1)] +
+        ["  %cj0 = arith.constant 0 : index", "  %cj1 = arith.constant 1 : index",
+         "  %nb = memref.dim %len, %c0 : memref<?xi32>",
+         "  scf.parallel (%q) = (%c0) to (%nb) step (%c1) {",
+         "    %mi = memref.load %len[%q] : memref<?xi32>", "    %m = arith.index_cast %mi : i32 to index",
+         "    %some = arith.cmpi ne, %m, %c0 : index",
+         "    scf.if %some {",
+         "      %last = arith.subi %m, %c1 : index",
+         f"      %rest = arith.remui %m, %cj{D} : index", "      %mfull = arith.subi %m, %rest : index",
+         "      %wq = arith.divui %q, %c32 : index", "      %lane = arith.remui %q, %c32 : index",
+         "      %bi = memref.load %warp_off[%wq] : memref<?xi64>",
+         "      %base = arith.index_cast %bi : i64 to index",
+         "      %b32 = arith.muli %base, %c32 : index", "      %cb0 = arith.addi %b32, %lane : index",
+         "      %brow = arith.muli %base, %crow : index", "      %lb0 = arith.addi %brow, %lane : index"] +
+        lines +
+        ["    }", "    scf.reduce",
+         "  } {mir.elements, mir.lanes_per_element = 1 : i64, mir.warps_per_block = 4 : i64}",
+         "  return", "}", ""])
+
+
+LINES_AHEAD = (2, 4, 8)
+
+
 def emit_lines(p=3):
     """The per-iteration kernels of the node-line smoother at degree p (NodeLines::step):
-    lines_residual0 / lines_residual, lines_update_first0 / first / next, lines_solve."""
+    lines_residual0 / lines_residual, lines_update_first0 / first / next, lines_solve and
+    lines_solve_ahead{2,4,8}."""
     return "".join([_lines_residual(p, False), _lines_residual(p, True)] +
-                   [_lines_update(p, k) for k in ("first0", "first", "next")] + [_lines_solve(p)])
+                   [_lines_update(p, k) for k in ("first0", "first", "next")] + [_lines_solve(p)] +
+                   [_lines_solve_ahead(p, D) for D in LINES_AHEAD])
