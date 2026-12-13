@@ -21,7 +21,8 @@ from .expr import Var, Num, Binary, simplify, _is_zero
 #   g0,g1,g2 : metric components (tang2 r-axis, tang1 s-axis, normal)
 FLUX_INPUTS = {"deriv", "dt1", "dt2", "g0", "g1", "g2"}
 
-SUPPORTED_ELEMENTS = {"hex"}
+SUPPORTED_ELEMENTS = {"hex", "tet"}
+TET_METRIC = tuple(f"g{a}{b}" for a in range(3) for b in range(3))
 SUPPORTED_FORMS = {"diffusion", "galerkin"}
 
 # form = galerkin: a standard Galerkin operator, the libCEED QFunction split. At each
@@ -140,6 +141,20 @@ def synthesize(op: Operator):
     if op.form not in SUPPORTED_FORMS:
         raise ValueError(f"form {op.form!r} not supported "
                          f"(have {sorted(SUPPORTED_FORMS)})")
+    if op.element == "tet":
+        if op.form != "galerkin" or op.geometry != "stored":
+            raise ValueError("tet requires form = galerkin with stored geometry")
+        outputs = [k for k, _ in op.outputs]
+        mass = outputs == ["v"]
+        if not mass and outputs != ["dv0", "dv1", "dv2"]:
+            raise ValueError("tet requires v for mass or dv0, dv1, dv2 for diffusion")
+        fv = set().union(*(expr.free_vars() for _, expr in op.outputs))
+        allowed = {"u", "g0"} if mass else {*TET_METRIC, "du0", "du1", "du2"}
+        unknown = fv - allowed
+        if unknown:
+            raise ValueError(f"unknown input(s) for tet {outputs}: {sorted(unknown)}")
+        return GalerkinApply(op, needs_u=mass, needs_grad=not mass,
+                             geometry=1 if mass else len(TET_METRIC), free_vars=fv)
     if op.form == "galerkin":
         fv = set()
         for _, expr in op.outputs:

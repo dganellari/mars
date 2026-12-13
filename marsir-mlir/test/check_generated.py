@@ -70,6 +70,7 @@ for p in (1, 3, 7):
 MANIFEST["tet_laplacian_sm90.ptx"] = ["tet_gpu_pipeline.py"]
 MANIFEST["tet_cellwise_p3_sm90.ptx"] = ["tet_gpu_pipeline.py", "--cellwise"]
 MANIFEST["tet_helmholtz_p3_sm90.ptx"] = ["tet_gpu_pipeline.py", "--helmholtz"]
+MANIFEST["tet_mass_p3_sm90.ptx"] = ["tet_gpu_pipeline.py", "--mass"]
 
 # file -> (the commit that produced it, SHA-256 of the committed bytes)
 FROZEN = {

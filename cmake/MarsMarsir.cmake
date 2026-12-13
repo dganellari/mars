@@ -169,5 +169,7 @@ foreach(stage p3_two_step pmg_residual)
     marsir_test(emu.${stage} marsir-emu "PASS generated ${stage}" 300 test/bp_solver_pipeline.py ${stage} --emulate)
     marsir_test(emu.${stage}.tsan marsir-emu "PASS generated ${stage}" 300 test/bp_solver_pipeline.py ${stage} --emu-tsan)
 endforeach()
+marsir_test(emu.tet_mass_p3      marsir-emu "tet BP1 warp emulation.*: PASS" 900  test/tet_gpu_pipeline.py --mass --emulate --emu-e=9)
+marsir_test(emu.tet_mass_p3.tsan marsir-emu "tet BP1 warp emulation.*: PASS" 1800 test/tet_gpu_pipeline.py --mass --emulate --emu-tsan --emu-e=9)
 
 marsir_test(regen marsir-regen "GENERATED CHECK: PASS" 3600 test/check_generated.py)

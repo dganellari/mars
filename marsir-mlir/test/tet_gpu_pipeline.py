@@ -2,7 +2,7 @@
 """P4: the collapsed-tet operator from high-level mir to a GPU kernel, by passes
 only -- no Python low-level emit.
 
-    test/tet_laplacian.mlir                 high-level mir (hand-authored)
+    specs/tet_laplacian.op                  collapsed basis sweeps and authored flux -> mir
       --convert-mir-to-linalg               ragged scf nests + linalg
       one-shot-bufferize                    tensors -> memrefs
       --buffer-results-to-out-params        destination-passing (a kernel cannot
@@ -17,7 +17,7 @@ only -- no Python low-level emit.
       --gpu-lower-to-nvvm-pipeline          PTX
 
 Numerics for the operator are gated separately by exec_gate.py gate 8 (against
-tet_galerkin.py) and the four ragged stages by gate 7.
+a dense modal matrix) and the four ragged stages by gate 7.
 
 --cellwise: the schedule the hexahedral operators use for small elements instead of one
 thread per element:
@@ -35,7 +35,9 @@ thread per element:
   symmetric metric components and the mass weight. --emulate checks it against
   applyHoHelmholtzTetElement.
 
-Run from marsir-mlir/:  python3 test/tet_gpu_pipeline.py [--cellwise | --helmholtz] [--emulate [--emu-tsan]]
+--mass selects the degree-three BP1 spec and its cell-wise schedule.
+
+Run from marsir-mlir/:  python3 test/tet_gpu_pipeline.py [--cellwise | --helmholtz | --mass] [--emulate [--emu-tsan]]
 """
 import os
 import re
@@ -50,7 +52,7 @@ from marsir_paths import MIROPT, MLIROPT, generated  # noqa: E402
 # C/Cd (1..8) are the PKD reference tables -- identical for every element, so
 # batching them would be wrong. They share a type with the metrics, which is why
 # --mir-batch-elements takes an explicit marker instead of guessing from shapes.
-# In a real front-end these markers come from the operator spec.
+# This driver uses the fixed stored-metric ABI.
 PER_ELEMENT = {0} | set(range(9, 18))     # u, then g00..g22; the out-param is appended
 
 
@@ -132,10 +134,10 @@ def emit_tet_helmholtz(D, na, nb, nc):
     return f"func.func @tet_helmholtz({args}) -> {T3} {{\n{body}\n  return %y : {T3}\n}}\n"
 
 
-def cellwise(src, helmholtz=False):
+def cellwise(src, kernel):
     import hl_gpu_pipeline as hl
-    kernel = "tet_helmholtz" if helmholtz else "tet_laplacian"
-    per_element = PER_ELEMENT_HELMHOLTZ if helmholtz else PER_ELEMENT
+    per_element = {"tet_helmholtz": PER_ELEMENT_HELMHOLTZ,
+                   "tet_laplacian": PER_ELEMENT, "tet_mass": {0, 5}}[kernel]
     ir = run([MIROPT, "-", "--convert-mir-to-linalg=simplex-box=true",
               "--one-shot-bufferize=bufferize-function-boundaries=true "
               "function-boundary-type-conversion=identity-layout-map"], src)
@@ -149,16 +151,24 @@ def cellwise(src, helmholtz=False):
               "--mir-warp-per-element=pad-scratch=1 fit-shared=true", "--canonicalize", "--cse",
               "--loop-invariant-code-motion"], ir)
     if "--emulate" in sys.argv:
-        return hl.emulate(ir, 3, harness="emu_tet.cpp", defines=["-DTET_HELMHOLTZ"] if helmholtz else [])
-    return hl.finish(ir, 3, "", no_chain=True, prefix="tet_helmholtz" if helmholtz else "tet_cellwise")
+        harness = "emu_tet_mass.cpp" if kernel == "tet_mass" else "emu_tet.cpp"
+        return hl.emulate(ir, 3, harness=harness, defines=["-DTET_HELMHOLTZ"] if kernel == "tet_helmholtz" else [])
+    prefix = "tet_cellwise" if kernel == "tet_laplacian" else kernel
+    return hl.finish(ir, 3, "", no_chain=True, prefix=prefix)
 
 
 def main():
-    src = open(os.path.join(HERE, "tet_laplacian.mlir")).read()
     if "--helmholtz" in sys.argv:
-        return cellwise(emit_tet_helmholtz(3, 5, 4, 4), helmholtz=True)
-    if "--cellwise" in sys.argv:
-        return cellwise(src)
+        if "--mass" in sys.argv:
+            sys.exit("Choose either --helmholtz or --mass")
+        return cellwise(emit_tet_helmholtz(3, 5, 4, 4), "tet_helmholtz")
+    name = "tet_mass" if "--mass" in sys.argv else "tet_laplacian"
+    compiler = os.path.join(os.path.dirname(ROOT), "marsir-compiler")
+    src = run([sys.executable, os.path.join(compiler, "marsir-emit.py"),
+               os.path.join(compiler, "specs", name + ".op"),
+               "--backend", "mlir", "--degree", "3"], None)
+    if "--cellwise" in sys.argv or name == "tet_mass":
+        return cellwise(src, name)
     ir = run([MIROPT, "-", "--convert-mir-to-linalg"], src)
     ir = run([MLIROPT, "-",
               "--one-shot-bufferize=bufferize-function-boundaries "
