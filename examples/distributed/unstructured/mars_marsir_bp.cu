@@ -1939,7 +1939,7 @@ int main(int argc, char** argv)
             o.consolidate_explicit = true;
             char* end = nullptr;
             const long rows = std::strtol(argv[i + 1], &end, 10);
-            if (end == argv[i + 1] || *end || rows < -2 || rows > 50000)
+            if (end == argv[i + 1] || *end || rows < -2 || rows > 300000)
                 error = "invalid --amg-consolidate row limit";
             else o.consolidate_rows = (int)rows;
         }
@@ -2000,8 +2000,8 @@ int main(int argc, char** argv)
 #ifdef MARS_BP3_HCOARSE_CHECK
     if (!error && o.h_check && !o.h_levels) error = "--h-check needs --h-levels 1..3";
 #endif
-    if (!error && (o.consolidate_rows < -2 || o.consolidate_rows > 50000 || (o.consolidate_rows > 0 && o.consolidate_rows <= 9)))
-        error = "--amg-consolidate expects root (whole bottom, at most 300000 rows), -1 (adaptive), 0 (off), or 10..50000";
+    if (!error && (o.consolidate_rows < -2 || o.consolidate_rows > 300000 || (o.consolidate_rows > 0 && o.consolidate_rows <= 9)))
+        error = "--amg-consolidate expects root (whole bottom, at most 300000 rows), -1 (adaptive), 0 (off), or 10..300000 (one AMG level and those below on one GPU; at most 30M entries)";
     if (!error && o.consolidate_rows != 0 && !o.amg) error = "--amg-consolidate needs --amg";
 #ifndef MARS_BP3_COARSE_CONSOLIDATION
     if (!error && o.consolidate_rows != 0)

@@ -124,8 +124,8 @@ Destroy original_destroy() { return &HYPRE_BoomerAMGDestroy; }
 // Collapse when the distributed rows become too few per rank; cap root memory.
 int selected_threshold(int requested, int ranks)
 {
-    check(ranks>0 && (requested==-2 || requested==-1 || requested==0 || (requested>9 && requested<=50000)),
-          "consolidation must be off, adaptive, whole-root, or between 10 and 50000 rows");
+    check(ranks>0 && (requested==-2 || requested==-1 || requested==0 || (requested>9 && requested<=root_row_limit)),
+          "consolidation must be off, adaptive, whole-root, or between 10 and 300000 rows");
     if (ranks==1 || requested==0) return 0;
     if (requested==-2) return root_row_limit;
     if (requested>0) return requested;
@@ -139,7 +139,7 @@ int threshold()
     if (!value) return 0;
     char* end=nullptr;
     const long result=std::strtol(value,&end,10);
-    check(end!=value && *end=='\0' && (result==-2 || (result>=0 && result<=50000)),"invalid fixture cutoff");
+    check(end!=value && *end=='\0' && (result==-2 || (result>=0 && result<=root_row_limit)),"invalid fixture cutoff");
     return int(result);
 }
 #endif
@@ -190,7 +190,7 @@ struct State {
         check(hypre_ParCSRMatrixMemoryLocation(a)==location,"unexpected matrix memory location");
         check(hypre_ParCSRMatrixGlobalNumRows(a)==hypre_ParCSRMatrixGlobalNumCols(a),"matrix is not square");
         check(hypre_ParCSRMatrixFirstRowIndex(a)==hypre_ParCSRMatrixFirstColDiag(a),"row/column ownership differs");
-        check(hypre_ParCSRMatrixGlobalNumRows(a)>0 && hypre_ParCSRMatrixGlobalNumRows(a)<=limit && limit<=(whole ? root_row_limit : 50000),
+        check(hypre_ParCSRMatrixGlobalNumRows(a)>0 && hypre_ParCSRMatrixGlobalNumRows(a)<=limit && limit<=root_row_limit,
               "selected matrix exceeds the configured coarse limit");
         mpi(MPI_Comm_dup(hypre_ParCSRMatrixComm(a),&comm));
         mpi(MPI_Comm_rank(comm,&rank)); mpi(MPI_Comm_size(comm,&size));
@@ -219,7 +219,7 @@ struct State {
                 row+=counts[peer]; total_nnz+=nnz_counts[peer];
             }
             check(row==rows,"coarse rows do not cover the matrix");
-            check(!whole || total_nnz <= root_entry_limit, "root matrix exceeds the entry limit");
+            check(total_nnz <= root_entry_limit, "root matrix exceeds the entry limit");
             HYPRE_BigInt starts[2]={0,rows};
             matrix=hypre_ParCSRMatrixCreate(MPI_COMM_SELF,rows,rows,starts,starts,0,total_nnz,0);
             hypre(hypre_ParCSRMatrixInitialize_v2(matrix,location));
@@ -392,7 +392,7 @@ void begin(HYPRE_Solver solver, int limit)
 {
     end(solver);
     auto* data=reinterpret_cast<hypre_ParAMGData*>(solver);
-    check(limit==0 || (limit>9 && limit<=50000) || limit==root_row_limit,"invalid selected coarse limit");
+    check(limit==0 || (limit>9 && limit<=root_row_limit),"invalid selected coarse limit");
     audit.threshold_rows=limit;
     limits[data]=limit;
     hypre(HYPRE_BoomerAMGSetSeqThreshold(solver,limit));
