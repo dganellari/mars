@@ -157,4 +157,17 @@ marsir_test(emu.tet_p3.tsan marsir-emu "TET WARP EMULATION.*: PASS" 1800 test/te
 marsir_test(emu.tet_helmholtz_p3      marsir-emu "TET WARP EMULATION.*: PASS" 900  test/tet_gpu_pipeline.py --helmholtz --emulate --emu-e=9)
 marsir_test(emu.tet_helmholtz_p3.tsan marsir-emu "TET WARP EMULATION.*: PASS" 1800 test/tet_gpu_pipeline.py --helmholtz --emulate --emu-tsan --emu-e=9)
 
+foreach(p 3 7)
+    marsir_test(emu.fcg_p${p} marsir-emu "PASS generated FCG" 300 test/bp_solver_pipeline.py fcg ${p} --emulate)
+    marsir_test(emu.fcg_p${p}.tsan marsir-emu "PASS generated FCG" 300 test/bp_solver_pipeline.py fcg ${p} --emu-tsan)
+endforeach()
+marsir_test(emu.h_levels marsir-emu "PASS generated Q1" 300 test/bp_solver_pipeline.py h_levels --emulate)
+marsir_test(emu.h_levels.tsan marsir-emu "PASS generated Q1" 300 test/bp_solver_pipeline.py h_levels --emu-tsan)
+marsir_test(emu.pmg_p3 marsir-emu "PASS" 300 test/bp_solver_pipeline.py pmg_p3 --emulate)
+marsir_test(emu.pmg_p3.tsan marsir-emu "PASS" 300 test/bp_solver_pipeline.py pmg_p3 --emu-tsan)
+foreach(stage p3_two_step pmg_residual)
+    marsir_test(emu.${stage} marsir-emu "PASS generated ${stage}" 300 test/bp_solver_pipeline.py ${stage} --emulate)
+    marsir_test(emu.${stage}.tsan marsir-emu "PASS generated ${stage}" 300 test/bp_solver_pipeline.py ${stage} --emu-tsan)
+endforeach()
+
 marsir_test(regen marsir-regen "GENERATED CHECK: PASS" 3600 test/check_generated.py)

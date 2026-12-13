@@ -21,20 +21,27 @@ mlir::OpFoldResult mir::UnbindOp::fold(FoldAdaptor) {
   return {};
 }
 
+static bool entityWords(mlir::Value value) {
+  auto type = llvm::dyn_cast<mlir::MemRefType>(value.getType());
+  return type && type.getRank() == 1 && type.getElementType().isInteger(32);
+}
+
 mlir::LogicalResult mir::DssOp::verify() {
   const bool epilogue = !getEpilogue().empty();
   const int64_t r = getReductions();
   if (r < 0)
     return emitOpError("reductions must be >= 0");
-  if (!getFlags().empty() && getFlags().size() != 3)
-    return emitOpError("flags are (counting, edge_dirichlet, vert_dirichlet)");
+  if (!getFlags().empty() && getFlags().size() != 2 && getFlags().size() != 3)
+    return emitOpError("expected counting and packed Dirichlet bits, or counting and edge/vertex flags");
+  if (getFlags().size() == 2 && (!entityWords(getFlags()[0]) || !entityWords(getFlags()[1])))
+    return emitOpError("packed flags need two rank-one i32 memrefs");
   if (!epilogue) {
     if (getOuts().size() != 1 || r != 0 || !getCopies().empty() || getPartials())
       return emitOpError("without an epilogue: one outs array, no copies, reductions or partials");
     return mlir::success();
   }
-  if (getFlags().size() != 3)
-    return emitOpError("an epilogue needs flags(counting, edge_dirichlet, vert_dirichlet)");
+  if (getFlags().empty())
+    return emitOpError("an epilogue needs counting and Dirichlet flags");
   if ((r > 0) != (getPartials() != nullptr))
     return emitOpError("partials are needed exactly when reductions > 0");
   mlir::Block &body = getEpilogue().front();
@@ -96,7 +103,9 @@ mlir::LogicalResult mir::CellwiseOp::verify() {
     return emitOpError("reductions must be >= 0");
   if ((r > 0) != (getPartials() != nullptr))
     return emitOpError("partials are needed exactly when reductions > 0");
-  if (!getDirichlet().empty() && getDirichlet().size() != 5)
+  if (getDirichlet().size() == 1 && !entityWords(getDirichlet()[0]))
+    return emitOpError("packed Dirichlet flags need a rank-one i32 memref");
+  if (!getDirichlet().empty() && getDirichlet().size() != 1 && getDirichlet().size() != 5)
     return emitOpError("dirichlet takes (face_code, edge_of, vert_of, edge_dirichlet, vert_dirichlet)");
   const unsigned flags = getDirichlet().empty() ? 1 : 2;
   mlir::Block &body = getBody().front();

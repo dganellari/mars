@@ -137,7 +137,7 @@ sys.stdout.write(mlir_ir.{emitter}({repr(real) if pmg else p}))
     return 0 if ok else 1
 
 
-def emulate(ir, p, precond, bicg, pmg=False, lines=False):
+def emulate(ir, p, precond, bicg, pmg=False, lines=False, harness=None):
     ir = run([MIROPT, "-", "--mir-emulate-warp"], ir)
     work = os.path.join(WORK, "emu_dss")
     os.makedirs(work, exist_ok=True)
@@ -166,12 +166,15 @@ def emulate(ir, p, precond, bicg, pmg=False, lines=False):
     f32 = pmg and "--f32" in sys.argv
     exe = os.path.join(work, f"emu_{'pmg' if pmg else 'lines' if lines else 'bicg' if bicg else 'precond' if precond else 'dss'}_p{p}"
                        + ("_f32" if f32 else ""))
+    source = (f"emu_{harness}.cpp" if harness else "emu_pmg.cpp" if pmg else "emu_lines.cpp" if lines else
+              "emu_bicg.cpp" if bicg else "emu_dss.cpp")
+    if harness:
+        exe = os.path.join(work, f"emu_{harness}_p{p}")
     run(["/usr/bin/clang++", "-std=c++20", "-ffp-contract=off", *san, f"-DMIR_DSS_P={p}"]
         + (["-DMIR_DSS_PRECOND"] if precond else [])
         + (["-DMIR_EMU_F32"] if f32 else [])
         + (["-DMIR_EMU_TSAN"] if tsan else []) +
-        ["-I", MARS, os.path.join(ROOT, "tools", "emu_pmg.cpp" if pmg else "emu_lines.cpp" if lines else
-                                  "emu_bicg.cpp" if bicg else "emu_dss.cpp"),
+        ["-I", MARS, os.path.join(ROOT, "tools", source),
          os.path.join(work, "kernel.o"), "-o", exe], "")
     env = dict(os.environ, TSAN_OPTIONS="halt_on_error=1 exitcode=66")
     r = subprocess.run([exe], capture_output=True, text=True, env=env)

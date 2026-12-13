@@ -138,10 +138,11 @@ struct Emit {
 // The operands of one mir.dss, plus the tables and sizes its lowering derives.
 struct Dss {
   bool specializeInterior = false;
+  bool splitStars = false;
   int P, n, n3, F, Ed;
   Value values, ghost, minus, faceNbr, faceCode, edgeOf, edgeOff, edgeEnt, vertOf, vertOff, vertEnt;
   SmallVector<Value> outs, copies;
-  Value counting, edgeDir, vertDir, partials;   // with an epilogue
+  Value counting, edgeDir, vertDir, packedDir, partials;   // with an epilogue
   Value faceL, faceMap, edgeL, cornerL, bit;   // constant globals
   Value localValues;                      // size(values): copies past it are ghosts
   Type real;                              // the copies' element type (f32 or f64)
@@ -176,6 +177,34 @@ struct Dss {
   Value starSum(OpBuilder &b, Location loc, Value ent, Value begin, Value end,
                 function_ref<Value(Emit &, Value)> copyOf) const {
     Emit x{b, loc};
+    if (splitStars) {
+      // Keep the CSR positions in their native i32 range. Only complete groups
+      // issue four independent loads; the tail visits exactly the remaining entries.
+      Value tail = x.band(x.sub(end, begin), x.i32(3));
+      Value fullEnd = x.sub(end, tail);
+      auto full = b.create<scf::ForOp>(
+          loc, begin, fullEnd, x.i32(4), ValueRange{x.zero(real)},
+          [&](OpBuilder &lb, Location l, Value m, ValueRange acc) {
+            Emit y{lb, l};
+            Value copy[4], values[4];
+            for (int j = 0; j < 4; ++j) {
+              Value entry = y.load(ent, y.toIndex(y.add(m, y.i32(j))));
+              copy[j] = copyOf(y, entry);
+            }
+            for (int j = 0; j < 4; ++j) values[j] = value(lb, l, copy[j]);
+            Value sum = acc[0];
+            for (Value v : values) sum = y.addf(sum, v);
+            lb.create<scf::YieldOp>(l, sum);
+          });
+      auto last = b.create<scf::ForOp>(
+          loc, fullEnd, end, x.i32(1), full.getResults(),
+          [&](OpBuilder &lb, Location l, Value m, ValueRange acc) {
+            Emit y{lb, l};
+            Value i = copyOf(y, y.load(ent, y.toIndex(m)));
+            lb.create<scf::YieldOp>(l, y.addf(acc[0], value(lb, l, i)));
+          });
+      return last.getResult(0);
+    }
     auto loop = b.create<scf::ForOp>(
         loc, x.toIndex(begin), x.toIndex(end), x.idx(4), ValueRange{x.zero(real)},
         [&](OpBuilder &lb, Location l, Value m, ValueRange acc) {
@@ -360,7 +389,8 @@ Value dirichletMask(OpBuilder &eb, Location l, Value e, const DirichletTables &d
       })[0];
 }
 
-LogicalResult lowerOne(mir::DssOp op, int64_t warps, bool hoist, bool directFaces, bool specializeInterior) {
+LogicalResult lowerOne(mir::DssOp op, int64_t warps, bool hoist, bool directFaces, bool specializeInterior,
+                     int64_t splitStarsDegree) {
   const int P = (int)op.getDegree();
   if (P < 1 || P > kMaxDegree)
     return op.emitOpError("degree must be in [1, ") << kMaxDegree << "]";
@@ -372,6 +402,7 @@ LogicalResult lowerOne(mir::DssOp op, int64_t warps, bool hoist, bool directFace
   Emit x{b, loc};
 
   Dss d;
+  d.splitStars = P == splitStarsDegree;
   d.P = P;
   d.n = P + 1;
   d.n3 = d.n * d.n * d.n;
@@ -399,8 +430,12 @@ LogicalResult lowerOne(mir::DssOp op, int64_t warps, bool hoist, bool directFace
   const int64_t reductions = op.getReductions();
   if (epilogue) {
     d.counting = op.getFlags()[0];
-    d.edgeDir = op.getFlags()[1];
-    d.vertDir = op.getFlags()[2];
+    if (op.getFlags().size() == 2) {
+      d.packedDir = op.getFlags()[1];
+    } else {
+      d.edgeDir = op.getFlags()[1];
+      d.vertDir = op.getFlags()[2];
+    }
     d.partials = op.getPartials();
   }
   const std::string tag = "__mir_dss_p" + std::to_string(P);
@@ -430,7 +465,8 @@ LogicalResult lowerOne(mir::DssOp op, int64_t warps, bool hoist, bool directFace
         // The element's Dirichlet mask: bit b set when entity b is a Dirichlet entity.
         Value dmask;
         if (epilogue)
-          dmask = dirichletMask(eb, l, e, {d.faceCode, d.edgeOf, d.vertOf, d.edgeDir, d.vertDir});
+          dmask = d.packedDir ? y.load(d.packedDir, e)
+                              : dirichletMask(eb, l, e, {d.faceCode, d.edgeOf, d.vertOf, d.edgeDir, d.vertDir});
 
         // Stars overwrite their slots. Direct face sums also need no staged own
         // value, so only volume-interior nodes need this initial copy.
@@ -672,10 +708,12 @@ LogicalResult lowerOne(mir::CellwiseOp op) {
         const Value e = y.toIndex(y.load(elements, w[0]));
         const Value base = y.mul(e, y.idx(n3));
         const Value bits = counting ? y.load(counting, e) : Value();
-        const Value dmask =
-            dirichlet ? dirichletMask(eb, l, e, {op.getDirichlet()[0], op.getDirichlet()[1], op.getDirichlet()[2],
-                                                 op.getDirichlet()[3], op.getDirichlet()[4]})
-                      : Value();
+        Value dmask;
+        if (op.getDirichlet().size() == 1)
+          dmask = y.load(op.getDirichlet()[0], e);
+        else if (dirichlet)
+          dmask = dirichletMask(eb, l, e, {op.getDirichlet()[0], op.getDirichlet()[1], op.getDirichlet()[2],
+                                           op.getDirichlet()[3], op.getDirichlet()[4]});
         auto copy = [&](OpBuilder &pb, Location pl, Value node) {
           Emit z{pb, pl};
           const Value t = z.add(base, node);
@@ -702,7 +740,7 @@ LogicalResult lowerOne(mir::CellwiseOp op) {
 
 // mir.interpolate: out (+)= M (x) M (x) M in per element, by sum factorization:
 // three phases, one axis each (the last first), through two scratch buffers.
-LogicalResult lowerOne(mir::InterpolateOp op) {
+LogicalResult lowerOne(mir::InterpolateOp op, mir::CellwiseOp producer = {}) {
   const int64_t R = op.getRows(), C = op.getCols();
   OpBuilder b(op);
   Location loc = op.getLoc();
@@ -717,6 +755,12 @@ LogicalResult lowerOne(mir::InterpolateOp op) {
     const HexTables tables = tablesFor(P, std::make_integer_sequence<int, kMaxDegree>{});
     bitTable = constantTable(b, op->getParentOfType<ModuleOp>(), loc, "__mir_dss_p" + std::to_string(P) + "_bit",
                              b.getI8Type(), widen(tables.bit));
+  }
+  Value inputBits;
+  if (producer) {
+    auto tables = tablesFor(C - 1, std::make_integer_sequence<int, kMaxDegree>{});
+    inputBits = constantTable(b, op->getParentOfType<ModuleOp>(), loc, "__mir_dss_p" + std::to_string(C - 1) + "_bit",
+                              b.getI8Type(), widen(tables.bit));
   }
   const bool accumulate = op.getAccumulate();
   const Type real = cast<MemRefType>(in.getType()).getElementType();   // f32 or f64
@@ -745,10 +789,27 @@ LogicalResult lowerOne(mir::InterpolateOp op) {
           return a.getResult();
         };
         const Value s1 = scratch(C * C * R), s2 = scratch(C * R * R);
+        Value prepared;
+        if (producer) {
+          prepared = scratch(C * C * C);
+          Value dir = y.load(producer.getDirichlet()[0], e);
+          lanes(eb, l, C * C * C, [&](OpBuilder &pb, Location pl, Value node) {
+            Emit z{pb, pl};
+            Value t = z.add(baseIn, node);
+            SmallVector<Value> args{pb.create<arith::ConstantIntOp>(pl, 1, 1),
+                                    maskBit(z, dir, z.entry(inputBits, z.toI32(node)))};
+            for (Value v : producer.getInputs()) args.push_back(z.load(v, t));
+            Value r = inlineBody(z, producer.getBody().front(), args, {}, t).front();
+            z.store(r, prepared, node);
+          });
+        }
         lanes(eb, l, C * C * R, [&](OpBuilder &pb, Location pl, Value q) {   // s1[j][k][c]
           Emit z{pb, pl};
           const Value jk = z.div(q, z.idx(R)), c = z.rem(q, z.idx(R));
-          z.store(contract(z, c, [&](Emit &u, Value m) { return u.load(in, u.add(baseIn, u.add(u.mul(jk, u.idx(C)), m))); }),
+          z.store(contract(z, c, [&](Emit &u, Value m) {
+                    Value node = u.add(u.mul(jk, u.idx(C)), m);
+                    return prepared ? u.load(prepared, node) : u.load(in, u.add(baseIn, node));
+                  }),
                   s1, q);
         });
         lanes(eb, l, C * R * R, [&](OpBuilder &pb, Location pl, Value q) {   // s2[j][b][c]
@@ -770,6 +831,16 @@ LogicalResult lowerOne(mir::InterpolateOp op) {
         });
       });
   elementLoop->setAttr("mir.elements", b.getUnitAttr());
+  if (producer) {
+    elementLoop->setAttr("mir.warps_per_block", b.getI64IntegerAttr(4));
+    auto release = cast<memref::DeallocOp>(op->getNextNode());
+    auto allocation = in.getDefiningOp<memref::AllocOp>();
+    producer.erase();
+    release.erase();
+    op.erase();
+    allocation.erase();
+    return success();
+  }
   op.erase();
   return success();
 }
@@ -872,6 +943,71 @@ void flatItems(OpBuilder &b, Location loc, Value total, function_ref<void(Emit &
       });
   loop->setAttr("mir.elements", b.getUnitAttr());
   loop->setAttr("mir.warps_per_block", b.getI64IntegerAttr(8));
+}
+
+// Preserve the hand sum order. Each output copy belongs to a single thread.
+Value serialSum(Emit &x, int count, function_ref<Value(Emit &, Value, Value)> term) {
+  auto loop = x.b.create<scf::ForOp>(
+      x.loc, x.idx(0), x.idx(count), x.idx(1), ValueRange{x.zero(x.b.getF64Type())},
+      [&](OpBuilder &b, Location loc, Value j, ValueRange acc) {
+        Emit y{b, loc};
+        b.create<scf::YieldOp>(loc, term(y, j, acc[0]));
+      });
+  return loop.getResult(0);
+}
+
+LogicalResult lowerOne(mir::ElementMatrixOp op) {
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  Value count = b.create<memref::DimOp>(loc, op.getDest(), 0);
+  flatItems(b, loc, count, [&](Emit &x, Value t) {
+    Value base = x.sub(t, x.rem(t, x.idx(8)));
+    Value sum = serialSum(x, 8, [&](Emit &y, Value j, Value acc) {
+      Value a = y.load(op.getMatrix(), y.add(y.mul(j, count), t));
+      Value v = y.load(op.getSource(), y.add(base, j));
+      return y.addf(acc, y.b.create<arith::MulFOp>(y.loc, a, v));
+    });
+    x.store(sum, op.getDest(), t);
+  });
+  op.erase();
+  return success();
+}
+
+LogicalResult lowerOne(mir::HTransferOp op) {
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  Emit top{b, loc};
+  bool trans = op.getTranspose();
+  Value parents = b.create<memref::DimOp>(loc, op.getChildren(), 0);
+  Value total = trans ? parents : top.mul(parents, top.idx(8));
+  flatItems(b, loc, total, [&](Emit &x, Value t) {
+    Value parent = x.div(t, x.idx(trans ? 8 : 64));
+    Value row = x.rem(t, x.idx(trans ? 8 : 64));
+    auto childCopy = [&](Emit &y, Value local) {
+      Value slot = y.add(y.mul(parent, y.idx(8)), y.div(local, y.idx(8)));
+      Value child = y.toIndex(y.load(op.getChildren(), slot));
+      return y.add(y.mul(child, y.idx(8)), y.rem(local, y.idx(8)));
+    };
+    Value dst = trans ? t : childCopy(x, row);
+    Value sum = serialSum(x, trans ? 64 : 8, [&](Emit &y, Value j, Value acc) {
+      Value fine = trans ? j : row, coarse = trans ? row : j;
+      Value weight = y.load(op.getWeights(), y.add(y.mul(fine, y.idx(8)), coarse));
+      Value nonzero = y.b.create<arith::CmpFOp>(y.loc, arith::CmpFPredicate::ONE,
+                                                 weight, y.zero(y.b.getF64Type()));
+      auto add = y.b.create<scf::IfOp>(y.loc, nonzero,
+          [&](OpBuilder &tb, Location tl) {
+            Emit z{tb, tl};
+            Value src = trans ? childCopy(z, fine) : z.add(z.mul(parent, z.idx(8)), coarse);
+            Value prod = tb.create<arith::MulFOp>(tl, weight, z.load(op.getSource(), src));
+            tb.create<scf::YieldOp>(tl, z.addf(acc, prod));
+          }, [&](OpBuilder &eb, Location el) { eb.create<scf::YieldOp>(el, acc); });
+      return add.getResult(0);
+    });
+    if (op.getAccumulate()) sum = x.addf(x.load(op.getDest(), dst), sum);
+    x.store(sum, op.getDest(), dst);
+  });
+  op.erase();
+  return success();
 }
 
 LogicalResult lowerOne(mir::BlockSumOp op) {
@@ -1045,6 +1181,36 @@ LogicalResult lowerOne(mir::BlockSkeletonOp op) {
   return success();
 }
 
+// Fuse an element-local scalar map followed by a transfer only when the temporary
+// belongs to this pair and the kernel ABI guarantees disjoint inputs and output.
+mir::CellwiseOp privateTransferInput(mir::InterpolateOp transfer) {
+  auto map = dyn_cast_or_null<mir::CellwiseOp>(transfer->getPrevNode());
+  auto release = dyn_cast_or_null<memref::DeallocOp>(transfer->getNextNode());
+  Value tmp = transfer.getInput();
+  auto alloc = tmp.getDefiningOp<memref::AllocOp>();
+  auto func = transfer->getParentOfType<func::FuncOp>();
+  if (!map || !alloc || !release || release.getMemref() != tmp || std::distance(tmp.use_begin(), tmp.use_end()) != 3 ||
+      !func || !func->hasAttr("mir.noalias") || map.getElements() != transfer.getElements() ||
+      map.getOuts().size() != 1 || map.getOuts()[0] != tmp || map.getReductions() || map.getCounting() ||
+      map.getDirichlet().size() != 1 || map.getDegree() < 1 || map.getDegree() > kMaxDegree ||
+      map.getDegree() + 1 != transfer.getCols())
+    return {};
+  Value dest = transfer.getOutput();
+  auto separateArgument = [&](Value v) {
+    auto arg = dyn_cast<BlockArgument>(v);
+    return arg && arg.getOwner() == &func.getBody().front() && v != dest;
+  };
+  auto out = dyn_cast<BlockArgument>(dest);
+  if (!out || out.getOwner() != &func.getBody().front() || !separateArgument(map.getElements()) ||
+      !separateArgument(transfer.getMatrix()) || !separateArgument(map.getDirichlet()[0]) ||
+      !llvm::all_of(map.getInputs(), separateArgument) || transfer.getCounting() || transfer.getAccumulate())
+    return {};
+  for (Operation &term : map.getBody().front().without_terminator())
+    if (term.getName().getDialectNamespace() != "arith" || term.getNumRegions())
+      return {};
+  return map;
+}
+
 struct LowerCellwisePass : public PassWrapper<LowerCellwisePass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerCellwisePass)
 
@@ -1060,6 +1226,9 @@ struct LowerCellwisePass : public PassWrapper<LowerCellwisePass, OperationPass<M
   Option<int64_t> dssWarpsDegree{*this, "dss-warps-degree",
                                  llvm::cl::desc("apply dss-warps only to mir.dss of this degree (0: every degree)"),
                                  llvm::cl::init(0)};
+  Option<int64_t> dssSplitStarsDegree{*this, "dss-split-stars-degree",
+                                      llvm::cl::desc("split star gathers into full groups and a tail at this degree"),
+                                      llvm::cl::init(0)};
   Option<bool> dssHoist{*this, "dss-hoist-entities",
                         llvm::cl::desc("mir.dss: load each face/edge/corner descriptor once per "
                                        "element into scratch instead of once per node"),
@@ -1067,6 +1236,9 @@ struct LowerCellwisePass : public PassWrapper<LowerCellwisePass, OperationPass<M
   Option<bool> dssInterior{*this, "dss-interior",
                            llvm::cl::desc("specialize DSS gathers for a null ghost buffer"),
                            llvm::cl::init(false)};
+  Option<int64_t> dssDirectFacesDegree{*this, "dss-direct-faces-degree",
+                                       llvm::cl::desc("limit direct face reads to this degree (0: all)"),
+                                       llvm::cl::init(0)};
   Option<bool> dssDirectFaces{*this, "dss-direct-faces",
                               llvm::cl::desc("mir.dss: load own face values in the face phase and "
                                              "omit overwritten edge/corner staging"),
@@ -1084,9 +1256,14 @@ struct LowerCellwisePass : public PassWrapper<LowerCellwisePass, OperationPass<M
   }
 
   void runOnOperation() override {
+    SmallVector<mir::InterpolateOp> transfers;
+    getOperation()->walk([&](mir::InterpolateOp t) { transfers.push_back(t); });
+    for (auto t : transfers)
+      if (auto producer = privateTransferInput(t))
+        if (failed(lowerOne(t, producer))) return signalPassFailure();
     SmallVector<Operation *> ops;
     getOperation()->walk([&](Operation *op) {
-      if (isa<mir::DssOp, mir::CellwiseOp, mir::InterpolateOp, mir::BlockSumOp, mir::BlockSkeletonOp>(op))
+      if (isa<mir::DssOp, mir::CellwiseOp, mir::InterpolateOp, mir::BlockSumOp, mir::BlockSkeletonOp, mir::ElementMatrixOp, mir::HTransferOp>(op))
         ops.push_back(op);
     });
     auto warpsFor = [&](mir::DssOp dss) -> int64_t {
@@ -1094,8 +1271,12 @@ struct LowerCellwisePass : public PassWrapper<LowerCellwisePass, OperationPass<M
     };
     for (Operation *op : ops)
       if (failed(isa<mir::DssOp>(op)           ? lowerOne(cast<mir::DssOp>(op), warpsFor(cast<mir::DssOp>(op)), dssHoist,
-                                                          dssDirectFaces, dssInterior)
+                                                          dssDirectFaces && (dssDirectFacesDegree == 0 ||
+                                                              (int64_t)cast<mir::DssOp>(op).getDegree() == dssDirectFacesDegree),
+                                                          dssInterior, dssSplitStarsDegree)
                  : isa<mir::CellwiseOp>(op)    ? lowerOne(cast<mir::CellwiseOp>(op))
+                 : isa<mir::ElementMatrixOp>(op) ? lowerOne(cast<mir::ElementMatrixOp>(op))
+                 : isa<mir::HTransferOp>(op) ? lowerOne(cast<mir::HTransferOp>(op))
                  : isa<mir::BlockSumOp>(op)    ? lowerOne(cast<mir::BlockSumOp>(op))
                  : isa<mir::BlockSkeletonOp>(op) ? lowerOne(cast<mir::BlockSkeletonOp>(op))
                                                : lowerOne(cast<mir::InterpolateOp>(op))))

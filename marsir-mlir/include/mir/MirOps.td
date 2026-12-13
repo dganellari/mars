@@ -285,7 +285,8 @@ def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
     need flags(counting, edge_dirichlet, vert_dirichlet): counting[e] has bit b
     set when element e holds the counting copy of its entity with bit b (faces
     0-5, edges 8-19, corners 20-27, interior 31), so a sum over counted copies
-    takes every node once.
+    takes every node once. With flags(counting, packed_dirichlet), both arrays
+    contain one i32 entity mask per element, using the same bit numbering.
 
     Example (the Jacobi preconditioner with <a, z> and <z, z>):
       mir.dss ins(%q, %ghost) elements(%ids) faces(%fn, %fc)
@@ -348,7 +349,8 @@ def Mir_CellwiseOp : Mir_Op<"cellwise", [AttrSizedOperandSegments]> {
     node once; without `counting` it is true. With
     dirichlet(face_code, edge_of, vert_of, edge_dirichlet, vert_dirichlet) (the
     tables of mir.dss) the region takes a second flag, (counted, dirichlet, ...):
-    whether the copy's node is a Dirichlet node.
+    whether the copy's node is a Dirichlet node. dirichlet(packed_dirichlet)
+    reads the equivalent i32 mask for the element.
 
     An array may be both an input and an output (x = x + ...): each copy is
     read and written by the same iteration. Values from above the op (e.g.
@@ -423,6 +425,26 @@ def Mir_InterpolateOp : Mir_Op<"interpolate"> {
     `outs` `(` $output `)` attr-dict `:` type(operands)
   }];
   let hasVerifier = 1;
+}
+
+// Local Q1 h levels use a bijection from (parent, octant) to a fine
+// element. Adjacent cells keep separate copies of their common corner.
+def Mir_HTransferOp : Mir_Op<"h_transfer"> {
+  let summary = "Q1 interpolation to eight children, or its additive transpose";
+  let arguments = (ins Arg<MemRefRankOf<[I64],[1]>, "", [MemRead]>:$children,
+      Arg<MemRefRankOf<[F64],[1]>, "weights[octant][fine corner][parent corner]", [MemRead]>:$weights,
+      Arg<MemRefRankOf<[F64],[1]>, "", [MemRead]>:$source,
+      Arg<MemRefRankOf<[F64],[1]>, "", [MemRead, MemWrite]>:$dest,
+      UnitAttr:$transpose, UnitAttr:$accumulate);
+  let assemblyFormat = "$children `,` $weights `,` $source `,` $dest attr-dict `:` type(operands)";
+}
+
+def Mir_ElementMatrixOp : Mir_Op<"element_matrix"> {
+  let summary = "apply stored Q1 element matrices in column, element, row order";
+  let arguments = (ins Arg<MemRefRankOf<[F64],[1]>, "", [MemRead]>:$matrix,
+      Arg<MemRefRankOf<[F64],[1]>, "", [MemRead]>:$source,
+      Arg<MemRefRankOf<[F64],[1]>, "", [MemWrite]>:$dest);
+  let assemblyFormat = "$matrix `,` $source `,` $dest attr-dict `:` type(operands)";
 }
 
 #endif // MIR_OPS

@@ -52,6 +52,20 @@ foreach(np 1 ${MARS_MARSIR_GPU_TEST_RANKS})
             marsir_gpu_test(bp3_p${p}.vcycle_generated.np${np} ${np} "${_mg_generated}"
                             --p ${p} ${_mg_common} ${_mg_vcycle} --pmg-ptx
                             --dss-ptx ${_mg_dir}/dss_p${p}_sm90.ptx --amg-dss-ptx ${_mg_dir}/dss_p1_sm90.ptx)
+            # Exercise both polynomial schedules with generated FCG and geometric transfers.
+            if(p EQUAL 3)
+                set(_mg_extra --pmg-two-step --pmg-fused-restrict)
+                set(_mg_calls "p3 two-step launches [1-9][0-9]*.*fused restrictions [1-9]")
+            else()
+                set(_mg_extra --pmg-masked-residual)
+                set(_mg_calls "residual generated [1-9][0-9]* hand 0")
+            endif()
+            set(_mg_full "${_mg_generated}" "${_mg_calls}" "generated FCG stages: [1-9]"
+                "generated h stages: .*restrict [1-9][0-9]* prolong [1-9]")
+            marsir_gpu_test(bp3_p${p}.generated_solver.np${np} ${np} "${_mg_full}"
+                            --p ${p} ${_mg_common} ${_mg_vcycle} --h-levels 1 --pmg-ptx ${_mg_extra}
+                            --fcg-ptx --h-ptx --dss-ptx ${_mg_dir}/dss_p${p}_sm90.ptx
+                            --amg-dss-ptx ${_mg_dir}/dss_p1_sm90.ptx)
         endforeach()
         # One geometric level, as in the cube runs (at ne = 8 the automatic choice is none).
         marsir_gpu_test(bp3_p3.vcycle_generated_h1.np${np} ${np} "${_mg_generated};BP3 geometric levels: 1,"

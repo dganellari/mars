@@ -87,7 +87,21 @@ present.
 | `test/hl_gpu_pipeline.py p --cellwise` | the operator from the same spec with the small-element schedule -> `hl_cellwise_p{p}_sm90.ptx` (the p-multigrid's p = 3 and 1 operators); `--emulate` checks it against the Knaus oracle |
 | `make_ptx_full.sh [p]` | the fused full-operator kernel (whole Knaus apply, one kernel instead of 111 launches) -> `full_apply_p{p}_sm90.ptx` |
 | `test/dss_gpu_pipeline.py [p]` | the cell-wise DSS -> `dss_p{p}_sm90.ptx` (`--precond`: the four Jacobi variants -> `precond_p{p}_sm90.ptx`; `--bicgstab`: vector updates, partial folding and Krylov steps -> `bicgstab_p{p}_sm90.ptx`, gate `tools/emu_bicg.cpp`; `--pmg`: Chebyshev steps, masked copies, transfers, dots of the V-cycle -> `pmg_sm90.ptx`, gate `tools/emu_pmg.cpp`); `--emulate [--emu-tsan]` runs it on the CPU (`tools/emu_dss.cpp`), bit-exact against the hand kernel's formula on random tables |
+| `test/bp_solver_pipeline.py` | generate or emulate FCG, the geometric stages, and the degree-specific polynomial stages described below |
 | `make_ptx_warp.sh` | the warp->tensor-core bridge gate -> `warp_mma_sm90.ptx` |
+
+For an SM90 BP3 run, pass `--pmg-ptx --fcg-ptx` to select generated
+polynomial stages and FCG updates. With two pre- and post-smoothing steps,
+the degree-three run uses `--pmg-two-step --pmg-fused-restrict`. This loads
+`pmg_p3_sm90.ptx` and `p3_two_step_sm90.ptx`. The degree-seven run uses
+`--pmg-masked-residual` with `pmg_sm90.ptx` and `pmg_residual_sm90.ptx`.
+For a geometric hierarchy, set a positive `--h-levels` count and add
+`--h-ptx`. The driver prints the launches from the last solve. MPI, hypre
+and hierarchy construction stay outside the generated kernels.
+
+The wing line smoother selects lookahead explicitly. Use `--smoother lines
+--lines-ahead 8` for the hand-written path and add `--lines-ptx` for the
+generated path. Leave out `--lines-ahead` or set it to zero to turn it off.
 
 The degree-three node-line residual has an optional schedule for launches over
 interior elements. It uses four warps per block and reads face values directly.

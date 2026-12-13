@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -87,15 +88,78 @@ T* raw(thrust::device_vector<T>& v)
     return thrust::raw_pointer_cast(v.data());
 }
 
+static __global__ void prepare_dirichlet_bits(cellwise::TopologyView t, unsigned* bits)
+{
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= t.local) return;
+    unsigned mask = 0;
+    for (int f = 0; f < 6; ++f) mask |= unsigned((t.face_code[6 * e + f] >> 6) != 0) << f;
+    for (int k = 0; k < 12; ++k) {
+        const int edge = t.edge_of[12 * e + k] & 0x7fffffff;
+        mask |= unsigned(t.edge_dirichlet[edge] != 0) << (cellwise::kEdgeBit + k);
+    }
+    for (int k = 0; k < 8; ++k)
+        mask |= unsigned(t.vert_dirichlet[t.vert_of[8 * e + k]] != 0) << (cellwise::kVertexBit + k);
+    bits[e] = mask;
+}
+
 }  // namespace pmg_detail
+
+class PreparedP3Ptx : public CellwisePtx {
+public:
+    PreparedP3Ptx(const std::string& dir, const cellwise::UnstructuredTopology& t, cudaStream_t s)
+        : CellwisePtx(dir + "/p3_two_step_sm90.ptx", 3), topo_(t), bits_(t.local)
+    {
+        const char* names[] = {"open_zero", "open_add", "close_zero", "close_add"};
+        for (int i = 0; i < 4; ++i) stages_[i] = function(std::string("cheb_") + names[i] + "_p3");
+        restrict_ = function("restrict_residual_p3");
+        if (t.local) {
+            pmg_detail::prepare_dirichlet_bits<<<(t.local + 127) / 128, 128, 0, s>>>(
+                cellwise::view(t), pmg_detail::raw(bits_));
+            MARS_CELLWISE_CK(cudaGetLastError());
+        }
+    }
+
+    void step(int kind, const double* b, const double* y, const double* ghost, const double* diag,
+              double* d, double* x, double c1, double c2, const cellwise::ElementList& set, cudaStream_t s)
+    {
+        const long long n = topo_.local * 64;
+        auto a = topology_args(b, ghost, topo_, set, 64);
+        a.insert(a.begin() + 2, Arg{y ? y : b, n});
+        a.push_back(vec(topo_.counting));
+        a.push_back(vec(bits_));
+        a.push_back({diag, n});
+        a.push_back({d, n});
+        a.push_back({x, n});
+        launch(stages_[kind - cellwise::open_zero], a, set.count, s, {}, {c1, c2});
+    }
+
+    void restrict_residual(const double* b, const double* y, double* out,
+                           const thrust::device_vector<double>& matrix, cudaStream_t s)
+    {
+        const long long n = topo_.local;
+        if (!n) return;
+        std::vector<Arg> a{element_list({nullptr, n}, n), vec(bits_), vec(matrix),
+                           {b, 64 * n}, {y, 64 * n}, {out, 8 * n}};
+        launch(restrict_, a, n, s);
+    }
+
+private:
+    const cellwise::UnstructuredTopology& topo_;
+    thrust::device_vector<unsigned> bits_;
+    CUfunction stages_[4], restrict_;
+};
 
 // These sweeps depend on the nodal grids and shared-node tables. Each discretization
 // supplies its own level operator and geometry.
 class PmgStagesPtx : public CellwisePtx, public cellwise::PmgKernels {
 public:
-    PmgStagesPtx(const std::string& dir, const cellwise::UnstructuredTopology& T)
-        : CellwisePtx(dir + "/pmg_sm90.ptx", 7), T_(T)
+    // The two-step schedule uses the degree-three DSS layout. Keep the standard module for degree seven.
+    PmgStagesPtx(const std::string& dir, const cellwise::UnstructuredTopology& T,
+                 bool two_step = false, bool fuse = false, cudaStream_t stream = 0)
+        : CellwisePtx(dir + (two_step ? "/pmg_p3_sm90.ptx" : "/pmg_sm90.ptx"), 7), T_(T), two_step_(two_step), fuse_(fuse)
     {
+        if (two_step || fuse) prepared_ = std::make_unique<PreparedP3Ptx>(dir, T, stream);
         const char* kinds[3] = {"first0", "first", "next"};
         const int degrees[3] = {7, 3, 1};
         for (int i = 0; i < 3; ++i)
@@ -121,6 +185,10 @@ public:
                    double* x, double c1, double c2, const cellwise::ElementList& set, cudaStream_t s) override
     {
         if (set.count == 0) return;
+        if (kind >= cellwise::open_zero) {
+            prepared_->step(kind, b, y, ghost, diag, d, x, c1, c2, set, s);
+            return;
+        }
         const long long m = values(p), L = T_.local * m;
         std::vector<Arg> a = topology_args(b, ghost, T_, set, m);
         a.insert(a.begin() + 2, Arg{y ? y : b, L});   // (b, ghost, y, elements, tables...)
@@ -131,6 +199,15 @@ public:
         a.push_back({d, L});
         a.push_back({x, L});
         launch(cheb_[degree_index(p)][kind], a, set.count, s, {}, {c1, c2});
+    }
+
+    bool two_step_p3() const override { return two_step_; }
+
+    bool restrict_residual(int p, const double* b, const double* y, double* out, cudaStream_t s) override
+    {
+        if (!fuse_ || p != 3) return false;
+        prepared_->restrict_residual(b, y, out, i31t_, s);
+        return true;
     }
 
     void masked_copy(int p, const double* b, double* r, cudaStream_t s) override
@@ -173,6 +250,8 @@ private:
     static int degree_index(int p) { return p == 7 ? 0 : (p == 3 ? 1 : 2); }
 
     const cellwise::UnstructuredTopology& T_;
+    bool two_step_, fuse_;
+    std::unique_ptr<PreparedP3Ptx> prepared_;
     thrust::device_vector<double> i73_, i73t_, i31_, i31t_;
     CUfunction cheb_[3][3], masked_[2], restrict73_, restrict31_, prolong37_[2], prolong13_[2], dots_[3];
 };
@@ -204,17 +283,51 @@ private:
     pmg_detail::OperatorMatrices<double> op3m_, op1m_;
 };
 
+class MaskedResidualPtx : public CellwisePtx {
+public:
+    MaskedResidualPtx(const std::string& dir, const cellwise::UnstructuredTopology& topo)
+        : CellwisePtx(dir + "/pmg_residual_sm90.ptx", 7), topo_(topo),
+          p7_(function("masked_residual_p7")), p3_(function("masked_residual_p3")) {}
+
+    void run(int p, const double* b, const double* y, double* r, cudaStream_t stream)
+    {
+        const long long elements = topo_.local;
+        if (!elements) return;
+        const long long n = elements * (p + 1) * (p + 1) * (p + 1);
+        std::vector<Arg> args{element_list({nullptr, elements}, elements), vec(topo_.face_code), vec(topo_.edge_of),
+                              vec(topo_.vert_of), vec(topo_.edge_dirichlet), vec(topo_.vert_dirichlet),
+                              {b, n}, {y, n}, {r, n}};
+        launch(p == 7 ? p7_ : p3_, args, elements, stream);
+    }
+
+private:
+    const cellwise::UnstructuredTopology& topo_;
+    CUfunction p7_, p3_;
+};
+
 class GalerkinPmgPtx : public PmgStagesPtx {
 public:
     using ApplyLevel = std::function<void(int, const double*, double*, cudaStream_t)>;
 
-    GalerkinPmgPtx(const std::string& dir, const cellwise::UnstructuredTopology& T, const ApplyLevel& apply)
-        : PmgStagesPtx(dir, T), apply_(apply) {}
+    GalerkinPmgPtx(const std::string& dir, const cellwise::UnstructuredTopology& T, const ApplyLevel& apply,
+                   bool two_step = false, bool fuse = false, cudaStream_t stream = 0, bool masked = false)
+        : PmgStagesPtx(dir, T, two_step, fuse, stream), apply_(apply)
+    {
+        if (masked) residual_ = std::make_unique<MaskedResidualPtx>(dir, T);
+    }
+
+    bool masked_residual(int p, const double* b, const double* y, double* r, cudaStream_t stream) override
+    {
+        if (!residual_) return false;
+        residual_->run(p, b, y, r, stream);
+        return true;
+    }
 
     void apply(int p, const double* u, double* y, cudaStream_t stream) override { apply_(p, u, y, stream); }
 
 private:
     ApplyLevel apply_;
+    std::unique_ptr<MaskedResidualPtx> residual_;
 };
 
 // The V-cycle of PMultigrid with pre = 0 in single precision: the same recursion and

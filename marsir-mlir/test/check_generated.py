@@ -56,6 +56,10 @@ for p in (1, 3, 7):
     MANIFEST[f"dss_p{p}_sm90.ptx"] = ["dss_gpu_pipeline.py", str(p)]
 MANIFEST["precond_p7_sm90.ptx"] = ["dss_gpu_pipeline.py", "7", "--precond"]
 MANIFEST["bicgstab_p7_sm90.ptx"] = ["dss_gpu_pipeline.py", "7", "--bicgstab"]
+for p in (3, 7):
+    MANIFEST[f"fcg_p{p}_sm90.ptx"] = ["bp_solver_pipeline.py", "fcg", str(p)]
+for stage in ("h_levels", "pmg_residual", "p3_two_step", "pmg_p3"):
+    MANIFEST[stage + "_sm90.ptx"] = ["bp_solver_pipeline.py", stage]
 MANIFEST["pmg_sm90.ptx"] = ["dss_gpu_pipeline.py", "--pmg"]
 MANIFEST["pmg_f32_sm90.ptx"] = ["dss_gpu_pipeline.py", "--pmg", "--f32"]
 for p in (3, 7):
