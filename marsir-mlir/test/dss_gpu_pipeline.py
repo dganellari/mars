@@ -48,7 +48,7 @@ mars_cellwise_lines.hpp; mlir_ir.emit_lines): residual DSS (of b or b - y), the 
 update as mir.dss with an epilogue (first0 / first / next), and the banded block solves as
 structured loops, one lane per block; lines_p{p}_sm90.ptx, CPU gate tools/emu_lines.cpp.
 
-Run from marsir-mlir/:  python3 test/dss_gpu_pipeline.py [p] [--precond | --bicgstab | --pmg | --lines] [--emulate [--emu-tsan]]
+Run from marsir-mlir/:  python3 test/dss_gpu_pipeline.py [p] [--precond | --bicgstab | --pmg | --lines | --tet] [--emulate [--emu-tsan]]
                         [--dss-warps=N [--dss-warps-degree=P]] [--dss-hoist=0|1] [--dss-direct-faces]
                         (override the DSS lowering; --dss-warps-degree limits --dss-warps to degree P)
 """
@@ -77,15 +77,18 @@ def main():
     bicg = "--bicgstab" in sys.argv
     pmg = "--pmg" in sys.argv
     lines = "--lines" in sys.argv
+    tet = "--tet" in sys.argv
+    if tet and (precond or bicg or pmg or lines or "--f32" in sys.argv):
+        raise ValueError("--tet generates the standalone FP64 nodal DSS")
     real = "f32" if "--f32" in sys.argv else "f64"   # --pmg --f32: the single-precision V-cycle kernels
     emitter = "emit_pmg" if pmg else "emit_lines" if lines else "emit_bicgstab" if bicg else (
-        "emit_dss_precond_all" if precond else "emit_dss")
+        "emit_dss_precond_all" if precond else "emit_tet_dss" if tet else "emit_dss")
     src = run([sys.executable, "-c", f"""
 import sys; sys.path.insert(0, {os.path.join(MARS, 'marsir-compiler')!r})
 from marsir.backends import mlir_ir
 sys.stdout.write(mlir_ir.{emitter}({repr(real) if pmg else p}))
 """], "")
-    early_cleanup = [] if bicg or pmg or lines else ["--canonicalize", "--cse"]
+    early_cleanup = [] if bicg or pmg or lines or tet else ["--canonicalize", "--cse"]
     # The standalone DSS kernel's shape by degree, from GH200 BP1 timings against the hand
     # kernel: two elements per block at p = 3, descriptors once per element at p = 7.
     # --dss-warps=N / --dss-hoist=0|1 override it; the other kernels keep the plain shape.
@@ -107,23 +110,24 @@ sys.stdout.write(mlir_ir.{emitter}({repr(real) if pmg else p}))
               "--mir-warp-per-element", "--canonicalize", "--cse",
               "--loop-invariant-code-motion"], src)
     if "--emulate" in sys.argv:
-        return emulate(ir, p, precond, bicg, pmg, lines)
+        return emulate(ir, p, precond, bicg, pmg, lines, tet)
 
     ir = run([MIROPT, "-", "--mir-lower-to-nvvm=noalias=true"], ir)
 
     name = ("pmg_f32" if real == "f32" else "pmg") if pmg else f"lines_p{p}" if lines else f"bicgstab_p{p}" if bicg else (
-        f"precond_p{p}" if precond else f"dss_p{p}")
+        f"precond_p{p}" if precond else f"tet_dss_p{p}" if tet else f"dss_p{p}")
     out = generated(f"{name}_sm90.ptx")
     print(run([sys.executable, os.path.join(HERE, "extract_ptx.py"), out, "0"], ir).strip())
     ptx = open(out).read()
     checks = [
         ("kernel entries", ptx.count(".visible .entry") == ((23 if real == "f32" else 20) if pmg else 9 if lines
-                                                             else 18 if bicg else 4 if precond else 1)),
+                                                             else 18 if bicg else 4 if precond else 2 if tet else 1)),
         ("element index (ctaid.x)", "ctaid.x" in ptx),
         ("lane index (tid.x)", "tid.x" in ptx),
         ("no local memory", ptx.count(".local") == 0),
         ("values on the read-only path", "ld.global.nc.f64" in ptx),
-        ("phase barriers", bicg or pmg or lines or ptx.count("bar.sync") + ptx.count("barrier.sync") >= (4 if p > 1 else 3)),
+        (("independent tet rows", all(op not in ptx for op in (".shared", "bar.sync", "barrier.sync", "atom.")))
+         if tet else ("phase barriers", bicg or pmg or lines or ptx.count("bar.sync") + ptx.count("barrier.sync") >= (4 if p > 1 else 3))),
         ("warp collectives convergent", subprocess.run(
             [sys.executable, os.path.join(HERE, "ptx_convergence.py"), out],
             capture_output=True).returncode == 0),
@@ -137,7 +141,7 @@ sys.stdout.write(mlir_ir.{emitter}({repr(real) if pmg else p}))
     return 0 if ok else 1
 
 
-def emulate(ir, p, precond, bicg, pmg=False, lines=False, harness=None):
+def emulate(ir, p, precond, bicg, pmg=False, lines=False, tet=False, harness=None):
     ir = run([MIROPT, "-", "--mir-emulate-warp"], ir)
     work = os.path.join(WORK, "emu_dss")
     os.makedirs(work, exist_ok=True)
@@ -164,10 +168,10 @@ def emulate(ir, p, precond, bicg, pmg=False, lines=False, harness=None):
     run([cc, *san, "-c", os.path.join(work, "kernel.ll"),
          "-o", os.path.join(work, "kernel.o")], "")
     f32 = pmg and "--f32" in sys.argv
-    exe = os.path.join(work, f"emu_{'pmg' if pmg else 'lines' if lines else 'bicg' if bicg else 'precond' if precond else 'dss'}_p{p}"
+    exe = os.path.join(work, f"emu_{'pmg' if pmg else 'lines' if lines else 'bicg' if bicg else 'precond' if precond else 'tet_dss' if tet else 'dss'}_p{p}"
                        + ("_f32" if f32 else ""))
     source = (f"emu_{harness}.cpp" if harness else "emu_pmg.cpp" if pmg else "emu_lines.cpp" if lines else
-              "emu_bicg.cpp" if bicg else "emu_dss.cpp")
+              "emu_bicg.cpp" if bicg else "emu_tet_dss.cpp" if tet else "emu_dss.cpp")
     if harness:
         exe = os.path.join(work, f"emu_{harness}_p{p}")
     run(["/usr/bin/clang++", "-std=c++20", "-ffp-contract=off", *san, f"-DMIR_DSS_P={p}"]

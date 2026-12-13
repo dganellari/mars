@@ -28,6 +28,24 @@ static bool entityWords(mlir::Value value) {
 
 mlir::LogicalResult mir::DssOp::verify() {
   const bool epilogue = !getEpilogue().empty();
+  unsigned hexTables = 0;
+  for (mlir::Value v : {getFaceNbr(), getFaceCode(), getEdgeOf(), getEdgeOff(),
+                        getEdgeEnt(), getVertOf(), getVertOff(), getVertEnt()})
+    hexTables += static_cast<bool>(v);
+  if (getTetStars().empty()) {
+    if (hexTables != 8)
+      return emitOpError("requires complete hex topology or tet_stars(row, offsets, entries)");
+  } else {
+    if (hexTables || getTetStars().size() != 3)
+      return emitOpError("tet_stars needs three tables and excludes hex topology");
+    if (epilogue || !getFlags().empty())
+      return emitOpError("tet_stars supports nodal sums without an epilogue or flags");
+    auto real = getValues().getType().getElementType();
+    if (getGhost().getType().getElementType() != real ||
+        (getMinus() && getMinus().getType().getElementType() != real) ||
+        (getOuts().size() == 1 && mlir::cast<mlir::MemRefType>(getOuts()[0].getType()).getElementType() != real))
+      return emitOpError("local, ghost, minus and output scalar types must match");
+  }
   const int64_t r = getReductions();
   if (r < 0)
     return emitOpError("reductions must be >= 0");

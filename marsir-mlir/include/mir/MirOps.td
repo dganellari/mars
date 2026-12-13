@@ -248,14 +248,14 @@ def Mir_YieldOp : Mir_Op<"yield", [Pure, Terminator, ParentOneOf<["FluxOp", "Dss
 //===----------------------------------------------------------------------===//
 
 def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
-  let summary = "direct stiffness summation on element-local hex vectors";
+  let summary = "direct stiffness summation on element-local nodal vectors";
   let description = [{
     Every element-local copy of a node gets the sum over all copies of that
     node: the assembly G G^T of a cell-wise solver, without forming the global
     vector. Edge and vertex copies are summed in the order of their star (the
     canonical order of the tables), and a face adds its two copies, so every
     copy of a node gets the same bits. Only the copies of the elements listed
-    in `elements` are written; nodes are numbered (a, b, c) -> (a n + b) n + c
+    in `elements` are written. On hexes nodes are numbered (a, b, c) -> (a n + b) n + c
     with n = degree + 1.
 
     Copy i reads values[i] when i < size(values), else ghost[i - size(values)]:
@@ -272,6 +272,13 @@ def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
                           reversed
       vert_of[e*8+c], vert_off, vert_ent
                           corner stars; entries element*8 + corner
+
+    A nodal tetrahedron uses tet_stars(row, offsets, entries) instead of faces,
+    edges and vertices. row[t] labels the barycentric node of nodal copy t.
+    entries[offsets[row[t]]:offsets[row[t]+1]] are the local and ghost copies
+    of that node in global element order. A tet has (p+1)(p+2)(p+3)/6 nodal
+    copies, distinct from the padded modal coordinates of the tet operator.
+    This topology supports plain DSS and local residual subtraction.
 
     Without an epilogue, outs is one array that receives the sums.
 
@@ -304,14 +311,15 @@ def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
       Arg<MemRefRankOf<[F32, F64], [1]>, "ghost copies", [MemRead]>:$ghost,
       Arg<Optional<MemRefRankOf<[F32, F64], [1]>>, "subtracted from the local copies", [MemRead]>:$minus,
       Arg<MemRefRankOf<[I32], [1]>, "elements to write", [MemRead]>:$elements,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$face_nbr,
-      Arg<MemRefRankOf<[I8], [1]>, "", [MemRead]>:$face_code,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$edge_of,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$edge_off,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$edge_ent,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$vert_of,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$vert_off,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$vert_ent,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$face_nbr,
+      Arg<Optional<MemRefRankOf<[I8], [1]>>, "", [MemRead]>:$face_code,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$edge_of,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$edge_off,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$edge_ent,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$vert_of,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$vert_off,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$vert_ent,
+      Arg<Variadic<MemRefRankOf<[I32], [1]>>, "tet node star rows, offsets and entries", [MemRead]>:$tet_stars,
       Arg<Variadic<AnyMemRef>, "counting, edge_dirichlet, vert_dirichlet", [MemRead]>:$flags,
       Arg<Variadic<MemRefRankOf<[F32, F64], [1]>>, "per-copy epilogue inputs", [MemRead]>:$copies,
       Arg<Variadic<MemRefRankOf<[F32, F64], [1]>>, "per-copy results", [MemWrite]>:$outs,
@@ -322,9 +330,10 @@ def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
 
   let assemblyFormat = [{
     `ins` `(` $values `,` $ghost `)` (`minus` `(` $minus^ `)`)? `elements` `(` $elements `)`
-    `faces` `(` $face_nbr `,` $face_code `)`
-    `edges` `(` $edge_of `,` $edge_off `,` $edge_ent `)`
-    `vertices` `(` $vert_of `,` $vert_off `,` $vert_ent `)`
+    (`faces` `(` $face_nbr^ `,` $face_code `)`
+     `edges` `(` $edge_of `,` $edge_off `,` $edge_ent `)`
+     `vertices` `(` $vert_of `,` $vert_off `,` $vert_ent `)`)?
+    (`tet_stars` `(` $tet_stars^ `)`)?
     (`flags` `(` $flags^ `)`)? (`copies` `(` $copies^ `)`)?
     `outs` `(` $outs `)` (`partials` `(` $partials^ `)`)?
     attr-dict `:` type(operands) (`epilogue` $epilogue^)?

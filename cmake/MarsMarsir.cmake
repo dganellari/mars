@@ -149,6 +149,13 @@ foreach(p 3 7)
     marsir_test(emu.lines_p${p}.tsan marsir-emu "${_emu}" 900 test/dss_gpu_pipeline.py ${p} --lines --emulate --emu-tsan)
 endforeach()
 
+# At degree four a triangular face has three interior nodes, so permuting an
+# interior face node is observable independently of the shared edges.
+foreach(p 1 3 4)
+    marsir_test(emu.tet_dss_p${p} marsir-emu "TET DSS p=${p}.*: PASS" 600 test/dss_gpu_pipeline.py ${p} --tet --emulate)
+endforeach()
+marsir_test(emu.tet_dss_p4.tsan marsir-emu "TET DSS p=4.*: PASS" 900 test/dss_gpu_pipeline.py 4 --tet --emulate --emu-tsan)
+
 # The scheduled tet operator (masked simplex sweeps) against MARS's hand-written host apply,
 # 9 elements so the last 8-element block is partial.
 marsir_test(emu.tet_p3      marsir-emu "TET WARP EMULATION.*: PASS" 900  test/tet_gpu_pipeline.py --cellwise --emulate --emu-e=9)

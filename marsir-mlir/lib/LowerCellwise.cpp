@@ -389,11 +389,51 @@ Value dirichletMask(OpBuilder &eb, Location l, Value e, const DirichletTables &d
       })[0];
 }
 
+LogicalResult lowerTetDss(mir::DssOp op, int64_t p) {
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  Emit x{b, loc};
+  Dss d{};
+  d.values = op.getValues();
+  d.ghost = op.getGhost();
+  d.minus = op.getMinus();
+  d.localValues = b.create<memref::DimOp>(loc, d.values, 0);
+  const int64_t nodes = (p + 1) * (p + 2) * (p + 3) / 6;
+  auto tables = op.getTetStars();
+  Value count = b.create<memref::DimOp>(loc, op.getElements(), 0);
+  auto loop = b.create<scf::ParallelOp>(
+      loc, ValueRange{x.idx(0)}, ValueRange{count}, ValueRange{x.idx(1)},
+      [&](OpBuilder &eb, Location l, ValueRange work) {
+        Emit y{eb, l};
+        Value base = y.mul(y.toIndex(y.load(op.getElements(), work[0])), y.idx(nodes));
+        lanes(eb, l, nodes, [&](OpBuilder &pb, Location pl, Value node) {
+          Emit z{pb, pl};
+          Value copy = z.add(base, node);
+          Value row = z.toIndex(z.load(tables[0], copy));
+          Value begin = z.toIndex(z.load(tables[1], row));
+          Value end = z.toIndex(z.load(tables[1], z.add(row, z.idx(1))));
+          Value zero = z.zero(op.getValues().getType().getElementType());
+          auto sum = pb.create<scf::ForOp>(pl, begin, end, z.idx(1), ValueRange{zero},
+              [&](OpBuilder &sb, Location sl, Value pos, ValueRange acc) {
+                Emit v{sb, sl};
+                Value src = v.toIndex(v.load(tables[2], pos));
+                sb.create<scf::YieldOp>(sl, v.addf(acc[0], d.value(sb, sl, src)));
+              });
+          z.store(sum.getResult(0), op.getOuts()[0], copy);
+        });
+      });
+  markElements(b, loop, nodes);
+  op.erase();
+  return success();
+}
+
 LogicalResult lowerOne(mir::DssOp op, int64_t warps, bool hoist, bool directFaces, bool specializeInterior,
                      int64_t splitStarsDegree) {
   const int P = (int)op.getDegree();
   if (P < 1 || P > kMaxDegree)
     return op.emitOpError("degree must be in [1, ") << kMaxDegree << "]";
+  if (!op.getTetStars().empty())
+    return lowerTetDss(op, P);
   const HexTables tables = tablesFor(P, std::make_integer_sequence<int, kMaxDegree>{});
 
   OpBuilder b(op);

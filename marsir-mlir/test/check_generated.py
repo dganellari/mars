@@ -68,6 +68,8 @@ for p in (1, 3, 7):
     for b in (8, 32):
         MANIFEST[f"block_dss_p{p}_b{b}_sm90.ptx"] = ["block_dss_gpu_pipeline.py", str(p), str(b)]
 MANIFEST["tet_laplacian_sm90.ptx"] = ["tet_gpu_pipeline.py"]
+for p in (1, 3, 4):
+    MANIFEST[f"tet_dss_p{p}_sm90.ptx"] = ["dss_gpu_pipeline.py", str(p), "--tet"]
 MANIFEST["tet_cellwise_p3_sm90.ptx"] = ["tet_gpu_pipeline.py", "--cellwise"]
 MANIFEST["tet_helmholtz_p3_sm90.ptx"] = ["tet_gpu_pipeline.py", "--helmholtz"]
 MANIFEST["tet_mass_p3_sm90.ptx"] = ["tet_gpu_pipeline.py", "--mass"]

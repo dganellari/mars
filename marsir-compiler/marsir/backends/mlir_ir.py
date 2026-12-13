@@ -722,6 +722,27 @@ def emit_dss(p=7, real="f64"):
         ""])
 
 
+def emit_tet_dss(p, real="f64"):
+    """Nodal sum and residual sum on a barycentric tet mesh."""
+    kernels = []
+    for residual in (False, True):
+        name = "tet_residual_dss" if residual else "tet_dss"
+        fields = ["values", "ghost"] + (["minus"] if residual else [])
+        args = ([(field, real) for field in fields] +
+                [(table, "i32") for table in ("elements", "row", "offsets", "entries")] +
+                [("out", real)])
+        types = [f"memref<?x{ty}>" for _, ty in args]
+        sig = ", ".join(f"%{arg}: {ty}" for (arg, _), ty in zip(args, types))
+        minus = " minus(%minus)" if residual else ""
+        kernels.append(f"""func.func @{name}_p{p}({sig}) attributes {{mir.kernel, mir.noalias}} {{
+  mir.dss ins(%values, %ghost){minus} elements(%elements) tet_stars(%row, %offsets, %entries)
+          outs(%out) {{degree = {p} : i64}} : {", ".join(types)}
+  return
+}}
+""")
+    return "\n".join(kernels)
+
+
 def emit_block_dss(p, block):
     """The block-structured DSS (MARS's mars_cellwise_block_dss.hpp, the block-node form)
     as two kernels, run in this order on one stream:

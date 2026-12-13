@@ -85,6 +85,33 @@ if(TARGET mars_marsir_tet_apply)
                          --ptx ${MARS_MARSIR_KERNEL_DIR}/${kernel}_sm90.ptx --elements 4096 --reps 10)
         set_tests_properties(marsir.gpu.${kernel}.apply PROPERTIES LABELS marsir-gpu TIMEOUT 300)
     endforeach()
+
+    add_executable(marsir_check_tet_dss ${PROJECT_SOURCE_DIR}/marsir-mlir/tools/check_tet_dss.cu)
+    target_link_libraries(marsir_check_tet_dss PRIVATE mars ${MARS_MARSIR_DRIVER_LIB})
+    foreach(np 1 ${MARS_MARSIR_GPU_TEST_RANKS})
+        foreach(p 3 4)
+            add_test(NAME marsir.gpu.tet_dss_p${p}.np${np}
+                     COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/marsir-mlir/test/ctest_gate.py
+                             "PASS native tet DSS p=${p} ranks=${np}" --
+                             ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${np} ${MPIEXEC_PREFLAGS}
+                             $<TARGET_FILE:marsir_check_tet_dss> ${MPIEXEC_POSTFLAGS}
+                             ${p} ${MARS_MARSIR_KERNEL_DIR}/tet_dss_p${p}_sm90.ptx)
+            set_tests_properties(marsir.gpu.tet_dss_p${p}.np${np} PROPERTIES LABELS marsir-gpu TIMEOUT 300)
+        endforeach()
+    endforeach()
+endif()
+
+if(TARGET mars_marsir_tet_solve)
+    foreach(np 1 ${MARS_MARSIR_GPU_TEST_RANKS})
+        math(EXPR _tet_cells "2 * ${np} + 2")
+        add_test(NAME marsir.gpu.tet_pmg.np${np}
+                 COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/marsir-mlir/test/ctest_gate.py "TET PMG SOLVE: PASS" --
+                         ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${np} ${MPIEXEC_PREFLAGS}
+                         $<TARGET_FILE:mars_marsir_tet_solve> ${MPIEXEC_POSTFLAGS}
+                         ${_tet_cells} ${MARS_MARSIR_KERNEL_DIR})
+        set_tests_properties(marsir.gpu.tet_pmg.np${np} PROPERTIES LABELS marsir-gpu TIMEOUT 600
+                             ENVIRONMENT "MPICH_GPU_SUPPORT_ENABLED=1")
+    endforeach()
 endif()
 
 # The generated tet Helmholtz (p = 3, Nektar++'s collapsed quadrature) against the host apply.
