@@ -19,9 +19,9 @@ pieces per coarse/fine face.
 ## Reference experiment
 
 `docs/design/cvfem_hanging_ref.py` (NumPy only). The mesh is the unit cube with `n^3` hexes;
-the hexes of the middle half are split into 8. Coarse vertices are moved by a smooth map
-(`--distort`), and every other node sits where its coarse cell's trilinear map puts it,
-as red refinement does. The element fluxes are MARS's: 12 sub-control surfaces per hex, with
+the hexes whose centroid lies in the middle half are split into 8. Coarse vertices are moved
+by a smooth map that keeps the cube's faces planar (`--distort`), and every other node sits
+where its coarse cell's trilinear map puts it, as red refinement does. The element fluxes are MARS's: 12 sub-control surfaces per hex, with
 exact area vectors and the trilinear gradient at the shifted points (edge midpoints). The
 problem is `-lap u = f` with Dirichlet data. Four treatments:
 
@@ -36,19 +36,19 @@ Distorted mesh, shifted points, interface gradient from the coarse element:
 
 | Variant | Patch residual (linear u) | Max nodal error n = 4 / 8 / 12 | Rates |
 |---|---|---|---|
-| free | 1.45e-1 | 6.18e-1 / 2.59e-1 / 1.67e-1 | 1.25, 1.09 |
-| free+if | 3.6e-15 | 1.30e-1 / 3.72e-2 / 1.75e-2 | 1.81, 1.86 |
-| tied | 6.5e-5 | 7.67e-2 / 2.18e-2 / 1.07e-2 | 1.82, 1.76 |
-| tied+if | 3.4e-15 | 8.22e-2 / 2.25e-2 / 1.04e-2 | 1.87, 1.89 |
+| free | 1.35e-1 | 5.92e-1 / 2.65e-1 / 1.69e-1 | 1.16, 1.11 |
+| free+if | 3.6e-15 | 1.67e-1 / 4.90e-2 / 2.31e-2 | 1.77, 1.85 |
+| tied | 7.9e-4 | 9.13e-2 / 3.21e-2 / 1.48e-2 | 1.51, 1.91 |
+| tied+if | 3.7e-15 | 8.93e-2 / 3.08e-2 / 1.41e-2 | 1.53, 1.92 |
 
 - The current treatment fails the patch test and converges at first order.
 - On an axis-aligned mesh `tied` also passes the patch test exactly: in each quarter the
   missing fluxes cancel when `P^T` folds the hanging rows into the corners. Distortion breaks
-  that cancellation (6.5e-5).
+  that cancellation (7.9e-4).
 - With interface fluxes both variants pass the patch test to rounding on the distorted mesh.
   `tied+if` is insensitive to the side the interface gradient comes from (coarse, fine or
-  average give 1.04e-2, 1.01e-2, 1.03e-2 at n = 12). `free+if` depends on it (1.75e-2,
-  2.34e-2, 1.15e-2).
+  average give 1.41e-2, 1.44e-2, 1.43e-2 at n = 12). `free+if` depends on it (2.31e-2,
+  2.46e-2, 1.18e-2).
 - Every variant conserves globally: the residuals of any field sum to zero.
 - The same ordering holds with SCS-centre points (`--centres`).
 
@@ -60,22 +60,83 @@ Distorted mesh, shifted points, interface gradient from the coarse element:
 - The flux of a piece is added to row `a` and subtracted from the rows of the hanging node's
   parents with its weights, so the kernel writes straight into the restricted system. The
   restricted sparsity is that of `tied`: the parents are corners of the coarse face.
-- CVFEM matrices are not symmetric on distorted hexes, so the solve uses BiCGStab or GMRES.
+- CVFEM matrices are not symmetric on distorted hexes (nor with the pieces), so the solve
+  uses GMRES with BoomerAMG.
 
 The nonconforming faces come from the split-face records the refiner already emits: a hanging
 face centre names the four corner keys of its coarse face.
 
+## Scalar CVFEM on the GPU
+
+`fem/mars_cvfem_hanging_element.hpp` (element matrix with the pieces), `fem/mars_cvfem_hanging.hpp`
+(split faces of the own elements from the refiner's records), driver `mars_amr_cvfem_hanging`,
+meshes `tests/amr/data/cvfem_hanging` (written by the reference). Daint job 5640478, H100, against
+`.review/cvfem-hanging-20261215/check.py`:
+
+| Mesh | Elements | DOFs | Hanging | Split faces | tied linear | tied+if linear | tied sine | tied+if sine |
+|---|---|---|---|---|---|---|---|---|
+| cube4 | 120 | 151 | 72 | 24 | 6.421064e-4 | 4.5e-12 | 9.131257e-2 | 8.928133e-2 |
+| cube8 | 897 | 966 | 328 | 110 | 4.120897e-4 | 6.7e-12 | 3.785329e-2 | 3.686112e-2 |
+
+All values equal the reference; the linear `tied+if` errors are the GMRES tolerance. cube8 gives
+the same sine error on 1, 4 and 8 ranks, two refinement levels keep the patch test exact on 1 and
+4 ranks, the 12 SCS fluxes equal the production kernel's to 3.7e-16, and `mars_amr_galerkin`
+still passes.
+
+## Navier–Stokes
+
+The pressure equation is the scalar operator; the momentum equation and the mass fluxes need
+the same pieces. `docs/design/cvfem_hanging_ns_ref.py` runs the scheme of `fem/mars_navier_stokes.hpp`
+(Chorin projection, pressure solve with K, Rhie–Chow face flux
+`F = A.(u_L + u_R)/2 - h [(grad p . A) + A.(g_L + g_R)/2]`, `g = M^-1 D^T p`, skew-symmetric
+advection, BDF1) on the same meshes, with each piece treated as one more face from the coarse
+corner to the hanging node. Test: steady forced flow on the unit cube, `u = curl(psi, 0, psi)/4`
+with `psi = sin^2(pi x) sin^2(pi y) sin^2(pi z)` (divergence free, zero on the whole boundary)
+and `p = cos(pi x) cos(pi y) cos(pi z)/2`, `nu = 0.1`, `dt = 0.01`, stepped until the change
+is below 1e-10. At the steady state `phi = 0`, so the error is the spatial one.
+
+Without the Rhie–Chow terms (plain edge averages) the pressure checkerboard is free: the
+steady state does not exist on distorted meshes and the pressure drifts, on uniform meshes too.
+That is a property of the plain scheme, not of the hanging nodes.
+
+Max nodal error over all nodes, velocity / pressure, distorted meshes:
+
+| Variant | n = 4 | n = 8 | n = 12 | Imbalance of a hanging node's own CV (n = 12) |
+|---|---|---|---|---|
+| free | 0.553 / 3.35 | 0.675 / 3.14 | 0.438 / 3.53 | 4e-19 |
+| free+if | 0.534 / 3.30 | 0.215 / 1.56 | 0.291 / 2.68 (2866 steps) | 8e-19 |
+| tied | 0.581 / 3.96 | 0.235 / 1.56 | 0.112 / 0.739 | 1.7e-3 |
+| tied+if | 0.585 / 3.76 | 0.232 / 1.56 | 0.112 / 0.741 | 1.1e-4 |
+| uniform mesh, same n | 0.505 / 4.15 | 0.226 / 1.48 | 0.114 / 0.733 | – |
+
+- Tied hanging nodes give the errors of the uniform mesh with the same coarse spacing. Free
+  hanging nodes (today's AMR drivers) do not converge.
+- The mass balance `P^T D_F F` is zero to rounding (1e-17) in every variant: on the merged
+  control volumes of the tied unknowns, on every control volume of the free ones. This answers
+  the open question: merged volumes are enough, because every field lives on the same tied
+  unknowns. A uniform scalar advected by `F` stays uniform exactly when `P^T D_F F = 0`.
+- The pieces barely change the tied errors here, but they cut the imbalance of each hanging
+  node's own control volume 15x and make the viscous and pressure operators pass the patch test.
+- The pressure errors are large on these coarse meshes for the uniform mesh as well: the
+  nodal-gradient term at wall nodes (`D^T p` has no boundary faces) is the production scheme's.
+
+Implementation: `NavierStokes` takes the `HangingNodes` (last constructor argument). Its
+`DofSpace` ties the hanging nodes; separate kernels, launched only on hanging meshes, add the
+pieces to every face operator (stabilized flux, flux correction, `D_F`, advection, `D^T`, the
+assembled K); the conforming path is untouched. On a hanging mesh the removed rows and columns
+leave in `DofSpace::restrictMatrix`, the lift of prescribed velocities is the matrix-free
+`-nu P^T K P t`, the mass on the viscous diagonal is the lumped `P^T V`, and both systems use
+GMRES. `setBodyForce` adds `P^T (V f)` to the predictor. Driver `mars_amr_ns_hanging` runs the
+test above; `cvfem_hanging_ns_ref.py` gives its expected values (errors at the DOF nodes):
+
+| Mesh | tied u / p | tied+if u / p |
+|---|---|---|
+| cube4 | 5.056288e-1 / 3.956120 | 5.108149e-1 / 3.755537 |
+| cube8 | 2.259008e-1 / 1.556403 | 2.232854e-1 / 1.563330 |
+
 ## Plan
 
-1. **Scalar CVFEM on Hex8 (GPU).** Assemble the CVFEM element matrices on slots, add the
-   interface-flux kernel, restrict with `DofSpace`, solve with BiCGStab + BoomerAMG.
-   Gates against this reference on the same meshes (cube with a refined box, distorted):
-   patch test to rounding, error and rate, residual sum zero; identical results on 1, 4 and
-   8 ranks.
-2. **Navier–Stokes.** The pressure equation is the scalar operator. Momentum and the mass
-   fluxes (Rhie–Chow) need the same pieces. Open question: `tied` merges each hanging node's
-   control volume into its parents, so mass is conserved on these merged volumes, not on each
-   fine control volume. Check in this reference (steady Stokes and an advection test) before
-   choosing between `tied+if` and `free+if` for the flow.
+1. **Scalar CVFEM on Hex8 (GPU).** Done (job 5640478).
+2. **Navier–Stokes.** Implemented; GPU validation against the values above pending.
 3. **Tet4.** Red-refined tetrahedra have hanging edge midpoints only; the pieces lie on
    triangular faces. Same reference first.

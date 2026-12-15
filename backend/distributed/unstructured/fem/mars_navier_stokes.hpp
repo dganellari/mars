@@ -37,12 +37,24 @@
 // reduced to P^T A_local P by sending every copy's row to the owner of its DOF
 // (DofSpace::restrictMatrix), with no sparse product. Both systems are solved with PCG
 // and BoomerAMG.
+//
+// Red-refined meshes (hanging nodes). The DofSpace ties each hanging node to the
+// corners of the coarse edge or face it lies on (P) and sums its rows into them
+// (P^T). A coarse face that meets four finer hexes adds 12 faces of its own
+// (mars_cvfem_hanging_element.hpp): the pieces where a coarse control volume
+// touches a fine one. Each piece carries a stabilized flux like the sub-control
+// faces, from a coarse corner to a hanging node, with the coarse element's
+// gradient; its hanging end lands on the coarse corners with the hanging weights,
+// so the pieces stay inside the coarse element. Continuity then holds on every
+// control volume of the tied unknowns. The matrices are not symmetric there, so
+// both systems use GMRES. docs/design/cvfem_hanging_ns_ref.py is the reference.
 
 #include "backend/distributed/unstructured/domain.hpp"
 #include "backend/distributed/unstructured/fem/mars_cvfem_hex_kernel.hpp"
 #include "backend/distributed/unstructured/fem/mars_cvfem_utils.hpp"
 #include "backend/distributed/unstructured/fem/mars_hex_geometry.hpp"
 #include "backend/distributed/unstructured/fem/mars_dof_space.hpp"
+#include "backend/distributed/unstructured/fem/mars_cvfem_hanging.hpp"
 #include "backend/distributed/unstructured/solvers/mars_hypre_amg_pcg_solver.hpp"
 
 #include <thrust/binary_search.h>
@@ -659,6 +671,213 @@ __global__ void nsDivergenceTransposeKernel(HexElements<KeyType> hex, Components
             if (d < comps) atomicAdd(&g.c[d][n[c]], sum[c][d]);
 }
 
+// ---------------------------------------------------------------------------
+// Split faces. The local elements with a split face are listed once; piece j of
+// list entry i (in the order of the mask bits, then q) is entry start[i] + j of
+// the piece arrays. A piece is a face from coarse corner a to a fine node that
+// hangs on corners of the same element: its far end reads and adds with the
+// hanging weights, as P and P^T would. These kernels run only on hanging meshes.
+// ---------------------------------------------------------------------------
+
+struct NsPieces
+{
+    const int* elem;      // local index k of each listed element
+    const uint8_t* mask;  // its split faces
+    const int* start;     // its first piece
+    size_t count;         // listed elements
+};
+
+template<class F>
+__device__ inline void nsForPieces(unsigned mask, int first, F&& f)
+{
+    int j = first;
+    for (int b = 0; b < 6; ++b)
+        if (mask >> b & 1u)
+            for (int q = 0; q < 12; ++q, ++j)
+                f(j, cvfem_hex::pieceNodes(b >> 1, b & 1, q), b, q);
+}
+
+template<typename KeyType>
+__device__ inline void nsNodes(const HexElements<KeyType>& hex, size_t e, KeyType n[8])
+{
+    for (int c = 0; c < 8; ++c)
+        n[c] = hex.node[c][e];
+}
+
+// Value at the fine end of a piece: sum of w q over its parents.
+template<typename KeyType, typename RealType>
+__device__ inline double nsFineValue(const cvfem_hex::PieceNodes& P, const KeyType n[8], const RealType* q)
+{
+    double v = 0;
+    for (int k = 0; k < P.n; ++k)
+        v += P.w * q[n[P.parent[k]]];
+    return v;
+}
+
+// Area vector (out of the element, a to the fine node) and the weights (grad N_m . A) of every piece.
+template<typename KeyType, typename RealType>
+__global__ void nsPieceGeometryKernel(HexElements<KeyType> hex, const RealType* x, const RealType* y,
+                                      const RealType* z, NsPieces pieces, Components<RealType*> area, RealType* weight)
+{
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= pieces.count) return;
+    KeyType n[8];
+    double corner[8][3];
+    nsCorners(hex, hex.first + pieces.elem[i], x, y, z, n, corner);
+    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes&, int b, int q) {
+        double A[3], s[3], g[8][3];
+        cvfem_hex::pieceGeometry(corner, b >> 1, b & 1, q, A, s);
+        cvfem_hex::gradients(corner, s, g);
+        for (int d = 0; d < 3; ++d)
+            area.c[d][j] = RealType(A[d]);
+        for (int m = 0; m < 8; ++m)
+            weight[size_t(j) * 8 + m] = RealType(g[m][0] * A[0] + g[m][1] * A[1] + g[m][2] * A[2]);
+    });
+}
+
+// The stabilized flux of every piece, as nsFaceFluxKernel.
+template<typename KeyType, typename RealType>
+__global__ void nsPieceFluxKernel(HexElements<KeyType> hex, NsPieces pieces, Components<const RealType*> area,
+                                  const RealType* weight, int comps, Components<const RealType*> u, const RealType* p,
+                                  Components<const RealType*> g, RealType h, RealType* flux)
+{
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= pieces.count) return;
+    KeyType n[8];
+    nsNodes(hex, hex.first + pieces.elem[i], n);
+    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+        double average = 0, nodal = 0, compact = 0;
+        for (int d = 0; d < comps; ++d)
+        {
+            average += 0.5 * (u.c[d][n[P.a]] + nsFineValue(P, n, u.c[d])) * area.c[d][j];
+            nodal += 0.5 * (g.c[d][n[P.a]] + nsFineValue(P, n, g.c[d])) * area.c[d][j];
+        }
+        for (int m = 0; m < 8; ++m)
+            compact += weight[size_t(j) * 8 + m] * p[n[m]];
+        flux[j] = RealType(average - h * (compact + nodal));
+    });
+}
+
+// flux_j += c (grad phi . A)_j
+template<typename KeyType, typename RealType>
+__global__ void nsPieceGradientKernel(HexElements<KeyType> hex, NsPieces pieces, const RealType* weight,
+                                      const RealType* phi, RealType c, RealType* flux)
+{
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= pieces.count) return;
+    KeyType n[8];
+    nsNodes(hex, hex.first + pieces.elem[i], n);
+    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes&, int, int) {
+        double gradient = 0;
+        for (int m = 0; m < 8; ++m)
+            gradient += weight[size_t(j) * 8 + m] * phi[n[m]];
+        flux[j] += RealType(c * gradient);
+    });
+}
+
+// D_F of the piece fluxes: out of a, into the fine node's parents.
+template<typename KeyType, typename RealType>
+__global__ void nsPieceDivergenceKernel(HexElements<KeyType> hex, NsPieces pieces, const RealType* flux,
+                                        RealType* div)
+{
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= pieces.count) return;
+    KeyType n[8];
+    nsNodes(hex, hex.first + pieces.elem[i], n);
+    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+        RealType F = flux[j];
+        atomicAdd(&div[n[P.a]], F);
+        for (int k = 0; k < P.n; ++k)
+            atomicAdd(&div[n[P.parent[k]]], RealType(-P.w) * F);
+    });
+}
+
+// Skew-symmetric advection by the piece fluxes, as nsAdvectionKernel.
+template<typename KeyType, typename RealType>
+__global__ void nsPieceAdvectionKernel(HexElements<KeyType> hex, NsPieces pieces, const RealType* flux, int comps,
+                                       Components<const RealType*> u, Components<RealType*> adv)
+{
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= pieces.count) return;
+    KeyType n[8];
+    nsNodes(hex, hex.first + pieces.elem[i], n);
+    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+        RealType F = flux[j];
+        for (int d = 0; d < comps; ++d)
+        {
+            atomicAdd(&adv.c[d][n[P.a]], RealType(-0.5 * F * nsFineValue(P, n, u.c[d])));
+            RealType toFine = RealType(0.5) * F * u.c[d][n[P.a]];
+            for (int k = 0; k < P.n; ++k)
+                atomicAdd(&adv.c[d][n[P.parent[k]]], RealType(P.w) * toFine);
+        }
+    });
+}
+
+// D^T p of the pieces, as nsDivergenceTransposeKernel.
+template<typename KeyType, typename RealType>
+__global__ void nsPieceDivergenceTransposeKernel(HexElements<KeyType> hex, NsPieces pieces,
+                                                 Components<const RealType*> area, int comps, const RealType* p,
+                                                 Components<RealType*> g)
+{
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= pieces.count) return;
+    KeyType n[8];
+    nsNodes(hex, hex.first + pieces.elem[i], n);
+    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+        double dp = 0.5 * (p[n[P.a]] - nsFineValue(P, n, p));
+        for (int d = 0; d < comps; ++d)
+        {
+            RealType term = RealType(dp * area.c[d][j]);
+            atomicAdd(&g.c[d][n[P.a]], term);
+            for (int k = 0; k < P.n; ++k)
+                atomicAdd(&g.c[d][n[P.parent[k]]], RealType(P.w) * term);
+        }
+    });
+}
+
+// scale * K of the pieces added into the local slot CSR (rows a and the fine node's parents).
+template<typename KeyType, typename RealType>
+__global__ void nsPieceLaplacianCsrKernel(HexElements<KeyType> hex, NsPieces pieces, const RealType* weight,
+                                          RealType scale, const int* rowPtr, const int* cols, RealType* values)
+{
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= pieces.count) return;
+    KeyType n[8];
+    nsNodes(hex, hex.first + pieces.elem[i], n);
+    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+        for (int m = 0; m < 8; ++m)
+        {
+            RealType v = scale * weight[size_t(j) * 8 + m];
+            KeyType r  = n[P.a];
+            atomicAdd(&values[nsFindColumn(cols, rowPtr[r], rowPtr[r + 1], int(n[m]))], -v);
+            for (int k = 0; k < P.n; ++k)
+            {
+                r = n[P.parent[k]];
+                atomicAdd(&values[nsFindColumn(cols, rowPtr[r], rowPtr[r + 1], int(n[m]))], RealType(P.w) * v);
+            }
+        }
+    });
+}
+
+// + c M on the diagonal of the DOF slots: the lumped mass P^T V of the tied unknowns.
+template<typename RealType>
+__global__ void nsDofMassDiagonalKernel(size_t n, const uint8_t* isDof, const RealType* massDof, RealType c,
+                                        const int* rowPtr, const int* cols, RealType* values)
+{
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n || !isDof[i]) return;
+    values[nsFindColumn(cols, rowPtr[i], rowPtr[i + 1], int(i))] += c * massDof[i];
+}
+
+// The prescribed value at the fixed DOF slots, 0 elsewhere.
+template<typename RealType>
+__global__ void nsFixedTargetKernel(size_t n, const uint8_t* isDof, const uint8_t* fixed, const RealType* target,
+                                    RealType* t)
+{
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) t[i] = isDof[i] && fixed[i] ? target[i] : RealType(0);
+}
+
 // Flux out through the opening faces of node i: the prescribed velocity where
 // it is fixed (inflow), the computed one elsewhere (outflow).
 template<typename RealType>
@@ -802,6 +1021,31 @@ struct NsScaleBy
 struct NsToInt
 {
     __device__ int operator()(uint8_t b) const { return b; }
+};
+
+struct NsHasSplitFace
+{
+    const uint8_t* split;
+    size_t first;
+    __device__ bool operator()(int k) const { return split[first + k] != 0; }
+};
+
+struct NsSplitMaskOf
+{
+    const uint8_t* split;
+    size_t first;
+    __device__ uint8_t operator()(int k) const { return split[first + k]; }
+};
+
+struct NsPiecesOf
+{
+    __device__ int operator()(uint8_t mask) const { return 12 * PopCount{}(mask); }
+};
+
+template<typename RealType>
+struct NsFlagToReal
+{
+    __device__ RealType operator()(uint8_t b) const { return b ? RealType(1) : RealType(0); }
 };
 
 // A slot the exchanges keep current whose DOF id never arrived.
@@ -978,8 +1222,9 @@ class NavierStokes
 public:
     using Domain = ElementDomain<HexTag, RealType, KeyType, cstone::execution::Gpu>;
     using Vector = cstone::DeviceVector<RealType>;
-    using Space  = DofSpace<KeyType, RealType, Domain>;
-    using Map    = PeriodicMap<KeyType, RealType>;
+    using Space   = DofSpace<KeyType, RealType, Domain>;
+    using Map     = PeriodicMap<KeyType, RealType>;
+    using Hanging = HangingNodes<KeyType, RealType>;
 
     struct Params
     {
@@ -991,6 +1236,7 @@ public:
         RealType tolerance = RealType(1e-10); // relative PCG tolerance of both solves
         int maxIter        = 1000;
         int blockSize      = 256;
+        bool splitFaces    = true; // on a hanging mesh, the flux pieces of the split faces (off: diagnostics)
     };
 
     // Milliseconds per stage, summed over the steps, and the summed AMG-PCG iterations.
@@ -1019,17 +1265,26 @@ public:
     Vector u, v, w, p;
 
     // rule(x, y, z) gives the NodeCondition of every node; openings are the
-    // inlets and outlets; periodic pairs the periodic nodes (nullptr: none).
+    // inlets and outlets; periodic pairs the periodic nodes (nullptr: none);
+    // hanging: the hanging nodes of a red-refined mesh, built on the same domain
+    // (nullptr: a conforming mesh). Not periodic and hanging together, nor planar
+    // and hanging.
     template<class Rule>
     NavierStokes(Domain& domain, const Params& params, Rule rule, const std::vector<Opening<RealType>>& openings,
-                 const Map* periodic = nullptr)
+                 const Map* periodic = nullptr, const Hanging* hanging = nullptr)
         : domain_(domain)
         , prm_(params)
         , n_(domain.getNodeCount())
         , rank_(domain.rank())
         , comps_(params.planar ? 2 : 3)
-        , space_(domain, periodic, params.blockSize)
+        , hanging_(hanging != nullptr)
+        , space_(domain, periodic, hanging, params.blockSize)
     {
+        if (hanging_ && (periodic || prm_.planar))
+        {
+            if (rank_ == 0) std::cerr << "NavierStokes: hanging nodes work on non-periodic 3D meshes only\n";
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
         domain_.cacheNodeCoordinates();
         const auto& conn = domain_.getElementToNodeConnectivity();
         hex_ = {{std::get<0>(conn).data(), std::get<1>(conn).data(), std::get<2>(conn).data(),
@@ -1074,6 +1329,7 @@ public:
                                                                       cview(vel()), p.data(), cview(g_), RealType(0),
                                                                       flux_.data());
         cudaCheckError();
+        pieceFlux(cview(vel()), RealType(0));
         steps_ = 0;
     }
 
@@ -1169,6 +1425,24 @@ public:
             space_.prolong(*out[d]);
         }
     }
+
+    // A body force per unit mass, f per node slot (set on the slots of the own elements). Its integral
+    // P^T (V f) joins the advection in every predictor.
+    void setBodyForce(const Vector& fx, const Vector& fy, const Vector& fz)
+    {
+        const Vector* f[3] = {&fx, &fy, &fz};
+        for (int d = 0; d < comps_; ++d)
+        {
+            allocate(source_[d]);
+            thrust::transform(thrust::device, f[d]->data(), f[d]->data() + n_, massLocal_.data(), source_[d].data(),
+                              thrust::multiplies<RealType>());
+        }
+        space_.restrict(fieldsOf(source_).data(), comps_);
+        hasForce_ = true;
+    }
+
+    // Split faces of the local elements with flux pieces (0 on a conforming mesh).
+    long long splitFaces() const { return numPieces_ / 12; }
 
     const Vector& mass() const { return massDof_; } // lumped mass of each DOF, on every copy
     const Space& space() const { return space_; }
@@ -1336,6 +1610,9 @@ private:
         if (hex_.count > 0)
             nsAdvectionKernel<KeyType, RealType>
                 <<<elemGrid(), bs()>>>(hex_, flux_.data(), comps_, cview(vel()), view(adv_));
+        if (numPieceElems_ > 0)
+            nsPieceAdvectionKernel<KeyType, RealType>
+                <<<pieceGrid(), bs()>>>(hex_, pieces(), pieceFlux_.data(), comps_, cview(vel()), view(adv_));
         cudaCheckError();
         Vector* scattered[6];
         for (int d = 0; d < comps_; ++d)
@@ -1348,6 +1625,10 @@ private:
         nsOpeningAdvectionKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), comps_, cview(openArea_),
                                                              fixed_.data(), cview(target_), cview(vel()),
                                                              view(adv_));
+        if (hasForce_)
+            for (int d = 0; d < comps_; ++d)
+                thrust::transform(thrust::device, adv_[d].data(), adv_[d].data() + n_, source_[d].data(),
+                                  adv_[d].data(), thrust::plus<RealType>());
         nsPredictorKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), fixed_.data(), int(bdf2), prm_.dt,
                                                       RealType(1) / prm_.rho, massDof_.data(), comps_,
                                                       cview(target_), cview(vel()), cview(um1_), cview(adv_),
@@ -1393,6 +1674,7 @@ private:
                                                                       RealType(1) / (prm_.rho * invDt),
                                                                       flux_.data());
         cudaCheckError();
+        pieceFlux(cview(sstar_), RealType(1) / (prm_.rho * invDt));
         fluxDivergence(divStar_, view(sstar_));
         nsPressureRhsKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), dofIndex_.data(), pressureFixed_.data(),
                                                         prm_.rho * invDt, divStar_.data(), rhs_.data());
@@ -1421,6 +1703,9 @@ private:
         if (hex_.count > 0)
             nsFaceGradientKernel<KeyType, RealType>
                 <<<elemGrid(), bs()>>>(hex_, x(), y(), z(), cview(area_), phi_.data(), -h, flux_.data());
+        if (numPieceElems_ > 0)
+            nsPieceGradientKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(hex_, pieces(), pieceWeight_.data(),
+                                                                            phi_.data(), -h, pieceFlux_.data());
         cudaCheckError();
         for (int d = 0; d < comps_; ++d)
             velocity()[d]->swap(um1_[d]);
@@ -1458,6 +1743,19 @@ private:
         if (hex_.count > 0)
             nsDivergenceTransposeKernel<KeyType, RealType>
                 <<<elemGrid(), bs()>>>(hex_, cview(area_), comps_, q.data(), view(g_));
+        if (numPieceElems_ > 0)
+            nsPieceDivergenceTransposeKernel<KeyType, RealType>
+                <<<pieceGrid(), bs()>>>(hex_, pieces(), cview(pieceArea_), comps_, q.data(), view(g_));
+        cudaCheckError();
+    }
+
+    // The stabilized fluxes of the pieces for the velocity field, the current p and g.
+    void pieceFlux(Components<const RealType*> velocityField, RealType h)
+    {
+        if (numPieceElems_ > 0)
+            nsPieceFluxKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(hex_, pieces(), cview(pieceArea_),
+                                                                        pieceWeight_.data(), comps_, velocityField,
+                                                                        p.data(), cview(g_), h, pieceFlux_.data());
         cudaCheckError();
     }
 
@@ -1476,6 +1774,9 @@ private:
         zero(out);
         if (hex_.count > 0)
             nsFaceDivergenceKernel<KeyType, RealType><<<elemGrid(), bs()>>>(hex_, flux_.data(), out.data());
+        if (numPieceElems_ > 0)
+            nsPieceDivergenceKernel<KeyType, RealType>
+                <<<pieceGrid(), bs()>>>(hex_, pieces(), pieceFlux_.data(), out.data());
         cudaCheckError();
         space_.restrict(out);
         nsAddOpeningFluxKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), comps_, cview(openArea_),
@@ -1497,6 +1798,14 @@ private:
             nsFaceGradientKernel<KeyType, RealType>
                 <<<elemGrid(), bs()>>>(hex_, x(), y(), z(), cview(area_), q.data(), RealType(-1), faces.data());
             nsFaceDivergenceKernel<KeyType, RealType><<<elemGrid(), bs()>>>(hex_, faces.data(), out.data());
+        }
+        if (numPieceElems_ > 0)
+        {
+            zero(pieceWork_);
+            nsPieceGradientKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(hex_, pieces(), pieceWeight_.data(),
+                                                                            q.data(), RealType(-1), pieceWork_.data());
+            nsPieceDivergenceKernel<KeyType, RealType>
+                <<<pieceGrid(), bs()>>>(hex_, pieces(), pieceWork_.data(), out.data());
         }
         cudaCheckError();
         space_.restrict(out);
@@ -1538,6 +1847,44 @@ private:
         copy(massLocal_, massDof_);
         space_.restrict(massDof_);
         space_.prolong(massDof_);
+        if (hanging_ && prm_.splitFaces) buildPieces();
+    }
+
+    // The local elements with split faces, their pieces' area vectors and gradient weights.
+    void buildPieces()
+    {
+        thrust::device_vector<uint8_t> split = splitFaceMask(domain_);
+        const uint8_t* sp                     = thrust::raw_pointer_cast(split.data());
+        pieceElem_.resize(std::max<size_t>(hex_.count, 1));
+        numPieceElems_ = hex_.count == 0 ? 0
+                                         : size_t(thrust::copy_if(thrust::device, thrust::counting_iterator<int>(0),
+                                                                  thrust::counting_iterator<int>(int(hex_.count)),
+                                                                  pieceElem_.data(), NsHasSplitFace{sp, hex_.first}) -
+                                                  pieceElem_.data());
+        pieceMask_.resize(std::max<size_t>(numPieceElems_, 1));
+        pieceStart_.resize(numPieceElems_ + 1);
+        thrust::transform(thrust::device, pieceElem_.data(), pieceElem_.data() + numPieceElems_, pieceMask_.data(),
+                          NsSplitMaskOf{sp, hex_.first});
+        thrust::transform(thrust::device, pieceMask_.data(), pieceMask_.data() + numPieceElems_, pieceStart_.data(),
+                          NsPiecesOf{});
+        cudaMemsetAsync(pieceStart_.data() + numPieceElems_, 0, sizeof(int));
+        thrust::exclusive_scan(thrust::device, pieceStart_.data(), pieceStart_.data() + numPieceElems_ + 1,
+                               pieceStart_.data());
+        numPieces_ = numPieceElems_ == 0 ? 0
+                                         : 12 * mars::transformReduce(pieceMask_.data(),
+                                                                      pieceMask_.data() + numPieceElems_, PopCount{},
+                                                                      0LL, thrust::plus<long long>());
+        const size_t np = std::max<long long>(numPieces_, 1);
+        for (int d = 0; d < 3; ++d)
+            pieceArea_[d].resize(np);
+        pieceWeight_.resize(8 * np);
+        pieceFlux_.resize(np);
+        pieceWork_.resize(np);
+        zero(pieceFlux_);
+        if (numPieceElems_ > 0)
+            nsPieceGeometryKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(hex_, x(), y(), z(), pieces(),
+                                                                            view(pieceArea_), pieceWeight_.data());
+        cudaCheckError();
     }
 
     template<class Rule>
@@ -1663,14 +2010,26 @@ private:
             const size_t nnz = csrCols_.size();
             thrust::device_vector<HYPRE_Complex> slotValues(nnz, HYPRE_Complex(0));
             HYPRE_Complex* v = thrust::raw_pointer_cast(slotValues.data());
+            // On a hanging mesh a hanging row or column reaches removed DOFs only through P, so the removed
+            // rows and columns leave in restrictMatrix, the lift comes from hangingLift and the mass is the
+            // lumped P^T V on the DOF diagonal.
+            const uint8_t* removedHere = hanging_ ? nullptr : removed;
             if (hex_.count > 0)
                 nsLaplacianCsrKernel<KeyType, RealType><<<elemGrid(), bs()>>>(
-                    hex_, x(), y(), z(), cview(area_), scale, removed, cview(target_), view(lift_),
-                    withLift ? comps_ : 0, csrRowPtr_.data(), csrCols_.data(), v);
-            nsDiagonalKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), removed,
-                                                         massCoefficient ? massLocal_.data() : nullptr,
-                                                         massCoefficient ? *massCoefficient : RealType(0),
-                                                         csrRowPtr_.data(), csrCols_.data(), v);
+                    hex_, x(), y(), z(), cview(area_), scale, removedHere, cview(target_), view(lift_),
+                    withLift && !hanging_ ? comps_ : 0, csrRowPtr_.data(), csrCols_.data(), v);
+            if (numPieceElems_ > 0)
+                nsPieceLaplacianCsrKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(
+                    hex_, pieces(), pieceWeight_.data(), scale, csrRowPtr_.data(), csrCols_.data(), v);
+            if (!hanging_)
+                nsDiagonalKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), removed,
+                                                             massCoefficient ? massLocal_.data() : nullptr,
+                                                             massCoefficient ? *massCoefficient : RealType(0),
+                                                             csrRowPtr_.data(), csrCols_.data(), v);
+            else if (massCoefficient)
+                nsDofMassDiagonalKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), massDof_.data(),
+                                                                    *massCoefficient, csrRowPtr_.data(),
+                                                                    csrCols_.data(), v);
             cudaCheckError();
             if (asymmetry)
             {
@@ -1681,8 +2040,18 @@ private:
                 MPI_Allreduce(loc, glob, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 *asymmetry = glob[1] > 0 ? glob[0] / glob[1] : glob[0];
             }
-            space_.restrictMatrix(csrRowPtr_.data(), csrCols_.data(), static_cast<const HYPRE_Complex*>(v),
-                                  thrust::raw_pointer_cast(slotGid_.data()), slotDofRow_.data(), rows, cols, values);
+            if (hanging_ && removed)
+            {
+                Vector removedFlag(n_);
+                thrust::transform(thrust::device, removed, removed + n_, removedFlag.data(), NsFlagToReal<RealType>{});
+                space_.restrictMatrix(csrRowPtr_.data(), csrCols_.data(), static_cast<const HYPRE_Complex*>(v),
+                                      thrust::raw_pointer_cast(slotGid_.data()), slotDofRow_.data(), rows, cols,
+                                      values, static_cast<const HYPRE_Complex*>(removedFlag.data()));
+            }
+            else
+                space_.restrictMatrix(csrRowPtr_.data(), csrCols_.data(), static_cast<const HYPRE_Complex*>(v),
+                                      thrust::raw_pointer_cast(slotGid_.data()), slotDofRow_.data(), rows, cols,
+                                      values);
         }
         trace("assembled");
         HypreMatrix reduced = hypreFromEntries(MPI_COMM_WORLD, dofStart_, numOwned_, globalDofs(), rows, cols, values);
@@ -1700,31 +2069,52 @@ private:
         // Three levels: on the channel at 256 and 1024 GPUs they gave the same velocity iterations and 3 to 5% less
         // time per step; the coarser levels cost mostly communication. MARS_VAMG_MAX_LEVELS overrides.
         constexpr int velocityLevels = 3;
-        viscousBdf1_ = std::make_unique<HypreAmgPcgSolver>("MARS_VAMG", velocityLevels);
+        viscousBdf1_ = std::make_unique<HypreAmgPcgSolver>("MARS_VAMG", velocityLevels, hanging_);
         viscousBdf1_->setup(MPI_COMM_WORLD, assembleReduced(prm_.nu, fixed_.data(), &c1, true, nullptr), prm_.tolerance,
                             prm_.maxIter);
         trace("velocity AMG (BDF1)");
-        for (int d = 0; d < comps_; ++d)
-            space_.restrict(lift_[d]);
+        if (hanging_) hangingLift();
+        else
+            for (int d = 0; d < comps_; ++d)
+                space_.restrict(lift_[d]);
         if (!prm_.bdf2) return;
-        viscousBdf2_ = std::make_unique<HypreAmgPcgSolver>("MARS_VAMG", velocityLevels);
+        viscousBdf2_ = std::make_unique<HypreAmgPcgSolver>("MARS_VAMG", velocityLevels, hanging_);
         viscousBdf2_->setup(MPI_COMM_WORLD, assembleReduced(prm_.nu, fixed_.data(), &c2, false, nullptr),
                             prm_.tolerance, prm_.maxIter);
         trace("velocity AMG (BDF2)");
+    }
+
+    // lift = -nu P^T K P t, t the prescribed velocity at the fixed DOFs and 0 elsewhere: what the removed
+    // columns move to the right-hand side.
+    void hangingLift()
+    {
+        Vector& t = work_[0];
+        for (int d = 0; d < comps_; ++d)
+        {
+            nsFixedTargetKernel<RealType>
+                <<<grid(), bs()>>>(n_, space_.isDof(), fixed_.data(), target_[d].data(), t.data());
+            cudaCheckError();
+            space_.prolong(t);
+            applyLaplacian(t, lift_[d]);
+            thrust::transform(thrust::device, lift_[d].data(), lift_[d].data() + n_, lift_[d].data(),
+                              NsScaleBy<RealType>{-prm_.nu});
+        }
     }
 
     // K over the DOFs with identity rows where p = 0; the operator of the flux correction.
     void buildPressureSolver()
     {
         double asymmetry = 0;
-        pressure_        = std::make_unique<HypreAmgPcgSolver>("MARS_PAMG");
+        pressure_        = std::make_unique<HypreAmgPcgSolver>("MARS_PAMG", 25, hanging_);
         pressure_->setup(MPI_COMM_WORLD,
                          assembleReduced(RealType(1), pressureFixed_.data(), nullptr, false, &asymmetry),
                          prm_.tolerance, prm_.maxIter);
         trace("pressure AMG");
         checkPressureOperator();
         // The velocity matrices add only a diagonal mass to nu K, so this covers them too.
-        if (rank_ == 0)
+        if (rank_ == 0 && hanging_)
+            std::cout << "Hanging nodes: " << splitFaces() << " split faces on rank 0, GMRES for both systems\n";
+        else if (rank_ == 0)
         {
             std::cout << "Pressure matrix symmetry: max |a_ij - a_ji| / max |a_ij| = " << std::scientific
                       << asymmetry << std::defaultfloat << "\n";
@@ -1793,6 +2183,8 @@ private:
     int bs() const { return prm_.blockSize; }
     int grid() const { return std::max(1, int((n_ + bs() - 1) / bs())); }
     int elemGrid() const { return std::max(1, int((hex_.count + bs() - 1) / bs())); }
+    int pieceGrid() const { return std::max(1, int((numPieceElems_ + bs() - 1) / bs())); }
+    NsPieces pieces() const { return {pieceElem_.data(), pieceMask_.data(), pieceStart_.data(), numPieceElems_}; }
 
     Domain& domain_;
     Params prm_;
@@ -1800,6 +2192,7 @@ private:
     int rank_;
     const bool pressureGuess_ = std::getenv("MARS_PRESSURE_GUESS") != nullptr;
     int comps_;
+    const bool hanging_;
     Space space_;
     HexElements<KeyType> hex_{};
     Box<RealType> box_{};
@@ -1831,6 +2224,15 @@ private:
     Vector flux_;    // stabilized face fluxes F, 12 per local element
     Vector massLocal_, massDof_;
     Vector lift_[3];
+    Vector source_[3]; // P^T (V f) of the body force
+    bool hasForce_ = false;
+
+    // Split faces (hanging meshes): the listed local elements and their pieces
+    size_t numPieceElems_ = 0;
+    long long numPieces_  = 0;
+    cstone::DeviceVector<int> pieceElem_, pieceStart_;
+    cstone::DeviceVector<uint8_t> pieceMask_;
+    Vector pieceArea_[3], pieceWeight_, pieceFlux_, pieceWork_;
     std::unique_ptr<HypreAmgPcgSolver> viscousBdf1_, viscousBdf2_, pressure_;
 
     // Work vectors

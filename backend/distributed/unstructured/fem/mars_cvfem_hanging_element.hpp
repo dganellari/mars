@@ -115,9 +115,84 @@ MARS_HD inline void orient(const double X[8][3], const double s[3], int d, int d
     if (dot * dir < 0) A[0] = -A[0], A[1] = -A[1], A[2] = -A[2];
 }
 
+// The pieces of a split face. Bit b = 2 d + side of the split mask is the face at s_d = -1/2 (side 0) or +1/2
+// (side 1); it has 12 pieces, q = 3 * quarter + r. The quarter (0..3) picks the coarse corner a, r the fine node j
+// next to it: r = 0 the edge midpoint along the face's second axis, r = 1 along its first axis, r = 2 the face
+// centre. j hangs on n corners of this element (a first) with weight w each.
+struct PieceNodes
+{
+    int a;
+    int n;
+    int parent[4];
+    double w;
+};
+
+MARS_HD inline int faceAxis0(int d) { return d == 0 ? 1 : 0; }
+MARS_HD inline int faceAxis1(int d) { return d == 2 ? 1 : 2; }
+
+MARS_HD inline PieceNodes pieceNodes(int d, int side, int q)
+{
+    const int t0 = faceAxis0(d), t1 = faceAxis1(d);
+    const int quarter = q / 3, r = q % 3;
+    const int qa0 = (quarter & 2) ? 1 : -1, qa1 = (quarter & 1) ? 1 : -1;
+    int sa[3];
+    sa[d]  = side ? 1 : -1;
+    sa[t0] = qa0;
+    sa[t1] = qa1;
+    int sb0[3] = {sa[0], sa[1], sa[2]}, sb1[3] = {sa[0], sa[1], sa[2]}, sc[3] = {sa[0], sa[1], sa[2]};
+    sb0[t0] = -qa0;
+    sb1[t1] = -qa1;
+    sc[t0]  = -qa0;
+    sc[t1]  = -qa1;
+    PieceNodes P;
+    P.a = corner(sa[0], sa[1], sa[2]);
+    P.parent[0] = P.a;
+    P.parent[1] = P.parent[2] = P.parent[3] = P.a;
+    if (r == 2)
+    {
+        P.parent[1] = corner(sb0[0], sb0[1], sb0[2]);
+        P.parent[2] = corner(sb1[0], sb1[1], sb1[2]);
+        P.parent[3] = corner(sc[0], sc[1], sc[2]);
+        P.n         = 4;
+        P.w         = 0.25;
+    }
+    else
+    {
+        P.parent[1] = r == 1 ? corner(sb0[0], sb0[1], sb0[2]) : corner(sb1[0], sb1[1], sb1[2]);
+        P.n         = 2;
+        P.w         = 0.5;
+    }
+    return P;
+}
+
+// Area vector A of piece q, out of this element (from a towards j), and its centre s in reference coordinates.
+MARS_HD inline void pieceGeometry(const double X[8][3], int d, int side, int q, double A[3], double s[3])
+{
+    const int t0 = faceAxis0(d), t1 = faceAxis1(d);
+    const int quarter = q / 3, r = q % 3;
+    const int qa0 = (quarter & 2) ? 1 : -1, qa1 = (quarter & 1) ? 1 : -1;
+    const int w0 = r >= 1 ? 1 : 0, w1 = r != 1 ? 1 : 0;
+    const double sd = side ? 0.5 : -0.5;
+    // From a towards the face centre: the w-th half of the quarter in each axis
+    const double lo0 = 0.5 * qa0 * (1 - 0.5 * w0), hi0 = 0.5 * qa0 * (0.5 - 0.5 * w0);
+    const double lo1 = 0.5 * qa1 * (1 - 0.5 * w1), hi1 = 0.5 * qa1 * (0.5 - 0.5 * w1);
+    double c[4][3];
+    const double u[4] = {lo0, hi0, hi0, lo0}, v[4] = {lo1, lo1, hi1, hi1};
+    for (int i = 0; i < 4; ++i)
+    {
+        c[i][d]  = sd;
+        c[i][t0] = u[i];
+        c[i][t1] = v[i];
+    }
+    area(X, c, A);
+    s[d]  = sd;
+    s[t0] = 0.5 * (lo0 + hi0);
+    s[t1] = 0.5 * (lo1 + hi1);
+    orient(X, s, d, side ? 1 : -1, A);
+}
+
 // K: the element's flux operator (row i: outflow of corner i's control volume per unit gamma), V: the volumes
-// of its sub-control volumes. splitFaces: bit 2 d + (side > 0) for the faces at s_d = -1/2 (side 0) or +1/2
-// (side 1) that meet four finer hexes.
+// of its sub-control volumes. splitFaces: bit 2 d + side for the faces that meet four finer hexes.
 MARS_HD inline void diffusion(const double X[8][3], unsigned splitFaces, double K[8][8], double V[8])
 {
     for (int i = 0; i < 8; ++i)
@@ -147,7 +222,7 @@ MARS_HD inline void diffusion(const double X[8][3], unsigned splitFaces, double 
         {
             if (sign(L, d) > 0) continue;
             const int R = corner(d == 0 ? 1 : sign(L, 0), d == 1 ? 1 : sign(L, 1), d == 2 ? 1 : sign(L, 2));
-            const int t0 = d == 0 ? 1 : 0, t1 = d == 2 ? 1 : 2;
+            const int t0 = faceAxis0(d), t1 = faceAxis1(d);
             const double a0 = 0.5 * sign(L, t0), a1 = 0.5 * sign(L, t1);
             double q[4][3];
             const double u[4] = {0, a0, a0, 0}, v[4] = {0, 0, a1, a1};
@@ -172,69 +247,26 @@ MARS_HD inline void diffusion(const double X[8][3], unsigned splitFaces, double 
             }
         }
 
-    // The pieces of each split face
-    for (int d = 0; d < 3; ++d)
-        for (int side = 0; side < 2; ++side)
+    // The pieces of each split face: flux with the coarse gradient at the piece centre, out of a and into the
+    // fine node, whose row goes to its parents.
+    for (int b = 0; b < 6; ++b)
+    {
+        if (!(splitFaces >> b & 1u)) continue;
+        for (int q = 0; q < 12; ++q)
         {
-            if (!(splitFaces >> (2 * d + side) & 1u)) continue;
-            const int t0 = d == 0 ? 1 : 0, t1 = d == 2 ? 1 : 2;
-            const double sd = side ? 0.5 : -0.5;
-            for (int qa0 = -1; qa0 <= 1; qa0 += 2)
-                for (int qa1 = -1; qa1 <= 1; qa1 += 2)
-                {
-                    int sa[3];
-                    sa[d]           = side ? 1 : -1;
-                    sa[t0]          = qa0;
-                    sa[t1]          = qa1;
-                    const int a     = corner(sa[0], sa[1], sa[2]);
-                    int sb0[3]      = {sa[0], sa[1], sa[2]};
-                    int sb1[3]      = {sa[0], sa[1], sa[2]};
-                    int sc[3]       = {sa[0], sa[1], sa[2]};
-                    sb0[t0]         = -qa0;
-                    sb1[t1]         = -qa1;
-                    sc[t0]          = -qa0;
-                    sc[t1]          = -qa1;
-                    const int b0    = corner(sb0[0], sb0[1], sb0[2]);
-                    const int b1    = corner(sb1[0], sb1[1], sb1[2]);
-                    const int cc    = corner(sc[0], sc[1], sc[2]);
-                    for (int w0 = 0; w0 < 2; ++w0)
-                        for (int w1 = 0; w1 < 2; ++w1)
-                        {
-                            if (!w0 && !w1) continue; // the piece of a's own fine control volume
-                            // The piece: from a towards the face centre, the w-th half of the quarter in each axis
-                            const double lo0 = 0.5 * qa0 * (1 - 0.5 * w0), hi0 = 0.5 * qa0 * (0.5 - 0.5 * w0);
-                            const double lo1 = 0.5 * qa1 * (1 - 0.5 * w1), hi1 = 0.5 * qa1 * (0.5 - 0.5 * w1);
-                            double q[4][3];
-                            const double u[4] = {lo0, hi0, hi0, lo0}, v[4] = {lo1, lo1, hi1, hi1};
-                            for (int i = 0; i < 4; ++i)
-                            {
-                                q[i][d]  = sd;
-                                q[i][t0] = u[i];
-                                q[i][t1] = v[i];
-                            }
-                            double A[3], s[3], g[8][3];
-                            area(X, q, A);
-                            s[d]  = sd;
-                            s[t0] = 0.5 * (lo0 + hi0);
-                            s[t1] = 0.5 * (lo1 + hi1);
-                            orient(X, s, d, side ? 1 : -1, A); // out of this element
-                            gradients(X, s, g);
-                            // The fine node of the piece and the corners it hangs on
-                            int parent[4], n = 0;
-                            double w = 0;
-                            if (w0 && w1) parent[0] = a, parent[1] = b0, parent[2] = b1, parent[3] = cc, n = 4, w = 0.25;
-                            else if (w0) parent[0] = a, parent[1] = b0, n = 2, w = 0.5;
-                            else parent[0] = a, parent[1] = b1, n = 2, w = 0.5;
-                            for (int c = 0; c < 8; ++c)
-                            {
-                                const double coef = -(g[c][0] * A[0] + g[c][1] * A[1] + g[c][2] * A[2]);
-                                K[a][c] += coef;
-                                for (int p = 0; p < n; ++p)
-                                    K[parent[p]][c] -= w * coef;
-                            }
-                        }
-                }
+            const PieceNodes P = pieceNodes(b >> 1, b & 1, q);
+            double A[3], s[3], g[8][3];
+            pieceGeometry(X, b >> 1, b & 1, q, A, s);
+            gradients(X, s, g);
+            for (int c = 0; c < 8; ++c)
+            {
+                const double coef = -(g[c][0] * A[0] + g[c][1] * A[1] + g[c][2] * A[2]);
+                K[P.a][c] += coef;
+                for (int k = 0; k < P.n; ++k)
+                    K[P.parent[k]][c] -= P.w * coef;
+            }
         }
+    }
 }
 
 } // namespace cvfem_hex

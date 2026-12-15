@@ -136,6 +136,7 @@ class Mesh:
         N = len(self.id)
         K = np.zeros((N, N))
         V = np.zeros(N)
+        self.faces = []                              # (L, R, area L->R, element nodes, grad N . area)
         q = 0.5 if self.shifted else 0.25
         for o, s, _ in self.cells:
             ids = self.corner_ids(o, s)
@@ -164,6 +165,7 @@ class Mesh:
                     A = -A                           # oriented from a (xi_d = 0 side) to b
                 g = phys_grad(X, xi)
                 coef = -(g @ A)
+                self.faces.append((ids[a], ids[b], A, ids, -coef))
                 for c in range(8):
                     K[ids[a], ids[c]] += coef[c]
                     K[ids[b], ids[c]] -= coef[c]
@@ -227,6 +229,7 @@ class Mesh:
                                 xf = [2 * xn[k] - (fo[k] - 2 * nb[k]) for k in range(3)]
                                 fids = self.corner_ids(tuple(fo), 1)
                                 rows.append((fids, phys_grad([self.pts[i] for i in fids], xf)))
+                            self.faces.append((a, j, A, rows[0][0], rows[0][1] @ A))
                             for ids, g in rows:
                                 coef = -(g @ A) / len(rows)
                                 for c in range(8):

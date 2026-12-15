@@ -343,6 +343,11 @@ if(MARS_ENABLE_HYPRE)
     add_executable(mars_amr_cvfem_hanging mars_amr_cvfem_hanging.cu)
     target_link_libraries(mars_amr_cvfem_hanging PRIVATE mars)
     install(TARGETS mars_amr_cvfem_hanging RUNTIME DESTINATION bin/examples)
+
+    # Steady Navier-Stokes (fem/mars_navier_stokes.hpp) on the same meshes, against a manufactured flow.
+    add_executable(mars_amr_ns_hanging mars_amr_ns_hanging.cu)
+    target_link_libraries(mars_amr_ns_hanging PRIVATE mars)
+    install(TARGETS mars_amr_ns_hanging RUNTIME DESTINATION bin/examples)
 endif()
 
 # Development drivers, not part of the v0.1 docs, so off by default (-DMARS_ENABLE_DEV_EXAMPLES=ON).
