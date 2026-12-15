@@ -1,11 +1,12 @@
 #pragma once
 
-// Incompressible Navier-Stokes on hex meshes: CVFEM, one GPU per MPI rank. The
-// solver behind the Poiseuille, Taylor-Green and lid-driven cavity examples.
+// Incompressible Navier-Stokes on hex or tet meshes: CVFEM, one GPU per MPI rank.
+// The solver behind the Poiseuille, Taylor-Green and lid-driven cavity examples.
 //
 // Velocity and pressure live at the nodes (equal order, collocated). Each hex
 // contributes 12 sub-control faces f (area vector A_f from node L to node R)
-// and 8 sub-control volumes (lumped mass M). The flow through a face is a
+// and 8 sub-control volumes (lumped mass M); each tet 6 faces, the median dual,
+// and 4 volumes. NsElement describes both. The flow through a face is a
 // stored flux F_f, and continuity is the balance of these fluxes:
 //   D_F   face flux divergence   (D_F F)_L += F_f, (D_F F)_R -= F_f, plus inlets and outlets
 //   G     nodal gradient         G p = -M^-1 D^T p, (D^T p)_L = (D^T p)_R += (p_L - p_R) / 2 A_f
@@ -15,7 +16,7 @@
 //
 // On equal-order nodes the plain average A . (u_L + u_R) / 2 leaves the
 // pressure checkerboard invisible. The stabilized (Rhie-Chow) face flux
-//   F = A . (u_L + u_R) / 2 - h [ (grad p . A)_f - A . (G p_L + G p_R) / 2 ],  h = dtEff / rho,
+//   F = A . (u_L + u_R) / 2 - h [ (grad p . A)_f - A . (Q G p_L + Q G p_R) / 2 ],  h = dtEff / rho,
 // adds the difference between the compact and the averaged nodal pressure
 // gradient: O(h^2) for smooth p, large for a checkerboard.
 //
@@ -41,8 +42,8 @@
 // Red-refined meshes (hanging nodes). The DofSpace ties each hanging node to the
 // corners of the coarse edge or face it lies on (P) and sums its rows into them
 // (P^T). A coarse face that meets four finer hexes adds 12 faces of its own
-// (mars_cvfem_hanging_element.hpp): the pieces where a coarse control volume
-// touches a fine one. Each piece carries a stabilized flux like the sub-control
+// (mars_cvfem_hanging_element.hpp), a coarse tet face against four finer tets 6:
+// the pieces where a coarse control volume touches a fine one. Each piece carries a stabilized flux like the sub-control
 // faces, from a coarse corner to a hanging node, with the coarse element's
 // gradient; its hanging end lands on the coarse corners with the hanging weights,
 // so the pieces stay inside the coarse element. Continuity then holds on every
@@ -155,13 +156,16 @@ auto boundingBox(const Domain& domain)
 }
 
 // Elements [first, first + count); corner c of element e is node[c][e].
-template<typename KeyType>
-struct HexElements
+template<typename KeyType, int N = 8>
+struct Elements
 {
-    const KeyType* node[8];
+    const KeyType* node[N];
     size_t first;
     size_t count;
 };
+
+template<typename KeyType>
+using HexElements = Elements<KeyType, 8>;
 
 // Up to three pointers, one per velocity component.
 template<typename T>
@@ -170,6 +174,116 @@ struct Components
     T c[3];
 };
 
+// The element as the solver sees it: its sub-control faces (from corner L to corner R), the weights
+// (grad N_m . A) of the compact face gradient, and on a hanging mesh the flux pieces of a split side b
+// (piece q, from a coarse corner to a hanging node).
+template<class ElementTag>
+struct NsElement;
+
+template<>
+struct NsElement<HexTag>
+{
+    static constexpr int nodes = 8, faces = 12, sides = 6, piecesPerSide = 12;
+    __host__ __device__ static constexpr int left(int ip) { return hexLeftNode(ip); }
+    __host__ __device__ static constexpr int right(int ip) { return hexRightNode(ip); }
+
+    // The shape derivatives of the library's CVFEM kernels at the face's integration point.
+    struct Shape
+    {
+        const double (*corner)[3];
+        __device__ explicit Shape(const double (*c)[3])
+            : corner(c)
+        {
+        }
+        __device__ void weights(int ip, double a0, double a1, double a2, double w[8]) const
+        {
+            double dndx[8][3];
+            computeShapeDerivatives(ip, corner, dndx);
+            for (int m = 0; m < 8; ++m)
+                w[m] = dndx[m][0] * a0 + dndx[m][1] * a1 + dndx[m][2] * a2;
+        }
+    };
+
+    __device__ static cvfem_hex::PieceNodes pieceNodes(int b, int q) { return cvfem_hex::pieceNodes(b >> 1, b & 1, q); }
+
+    // Area vector of the piece (out of the element) and its weights, with the gradient at the piece's centre.
+    __device__ static void pieceGeometry(const double corner[8][3], int b, int q, double A[3], double w[8])
+    {
+        double s[3], g[8][3];
+        cvfem_hex::pieceGeometry(corner, b >> 1, b & 1, q, A, s);
+        cvfem_hex::gradients(corner, s, g);
+        for (int m = 0; m < 8; ++m)
+            w[m] = g[m][0] * A[0] + g[m][1] * A[1] + g[m][2] * A[2];
+    }
+};
+
+template<>
+struct NsElement<TetTag>
+{
+    static constexpr int nodes = 4, faces = 6, sides = 4, piecesPerSide = 6;
+    // Edge ip in MARS's SCS order, as cvfem_tet::edgeEnd: 01, 12, 02, 03, 13, 23.
+    __host__ __device__ static constexpr int left(int ip) { return ip == 1 || ip == 4 ? 1 : ip == 5 ? 2 : 0; }
+    __host__ __device__ static constexpr int right(int ip) { return ip == 0 ? 1 : ip <= 2 ? 2 : 3; }
+
+    // The gradients are constant on a tet, so they are computed once per element.
+    struct Shape
+    {
+        double g[4][3];
+        __device__ explicit Shape(const double (*X)[3]) { cvfem_tet::gradients(X, g); }
+        __device__ void weights(int, double a0, double a1, double a2, double w[4]) const
+        {
+            for (int m = 0; m < 4; ++m)
+                w[m] = g[m][0] * a0 + g[m][1] * a1 + g[m][2] * a2;
+        }
+    };
+
+    // Side b is the face opposite corner b. Each corner x of a split face sends two pieces, to the midpoints of
+    // its two edges in the face (q = 2 x' + k, x' the corner's rank in the face). The parts of the coarse face
+    // between x's control volume and a midpoint's fine one are flat and add up to 1/8 of the face area, with the
+    // coarse gradient (docs/design/cvfem_hanging_tet_ref.py), so one piece carries both.
+    __device__ static void sideCorners(int b, int c[3])
+    {
+        int k = 0;
+        for (int i = 0; i < 4; ++i)
+            if (i != b) c[k++] = i;
+    }
+
+    __device__ static cvfem_hex::PieceNodes pieceNodes(int b, int q)
+    {
+        int c[3];
+        sideCorners(b, c);
+        const int x = c[q >> 1];
+        const int y = c[(q >> 1) == 0 ? 1 + (q & 1) : (q >> 1) == 1 ? 2 * (q & 1) : (q & 1)];
+        return {x, 2, {x, y, 0, 0}, 0.5};
+    }
+
+    __device__ static void pieceGeometry(const double X[4][3], int b, int, double A[3], double w[4])
+    {
+        int c[3];
+        sideCorners(b, c);
+        double e1[3], e2[3];
+        for (int d = 0; d < 3; ++d)
+        {
+            e1[d] = X[c[1]][d] - X[c[0]][d];
+            e2[d] = X[c[2]][d] - X[c[0]][d];
+        }
+        A[0] = 0.0625 * (e1[1] * e2[2] - e1[2] * e2[1]);
+        A[1] = 0.0625 * (e1[2] * e2[0] - e1[0] * e2[2]);
+        A[2] = 0.0625 * (e1[0] * e2[1] - e1[1] * e2[0]);
+        const double out = A[0] * (X[c[0]][0] - X[b][0]) + A[1] * (X[c[0]][1] - X[b][1]) +
+                           A[2] * (X[c[0]][2] - X[b][2]);
+        if (out < 0) A[0] = -A[0], A[1] = -A[1], A[2] = -A[2];
+        Shape(X).weights(0, A[0], A[1], A[2], w);
+    }
+};
+
+static_assert(NsElement<TetTag>::left(0) == 0 && NsElement<TetTag>::right(0) == 1 &&
+              NsElement<TetTag>::left(1) == 1 && NsElement<TetTag>::right(1) == 2 &&
+              NsElement<TetTag>::left(2) == 0 && NsElement<TetTag>::right(2) == 2 &&
+              NsElement<TetTag>::left(3) == 0 && NsElement<TetTag>::right(3) == 3 &&
+              NsElement<TetTag>::left(4) == 1 && NsElement<TetTag>::right(4) == 3 &&
+              NsElement<TetTag>::left(5) == 2 && NsElement<TetTag>::right(5) == 3);
+
 
 // ---------------------------------------------------------------------------
 // Geometry
@@ -177,32 +291,52 @@ struct Components
 
 // hexJacobianDeterminant, hexSubVolume: mars_hex_geometry.hpp.
 
-template<typename KeyType, typename RealType>
-__global__ void nsMassKernel(HexElements<KeyType> hex, const RealType* x, const RealType* y, const RealType* z,
-                             RealType* mass)
+// Sub-volumes: hexSubVolume (mars_hex_geometry.hpp) on hexes, a quarter of the volume on tets.
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsMassKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, const RealType* x,
+                             const RealType* y, const RealType* z, RealType* mass)
 {
     size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= hex.count) return;
     size_t e = hex.first + k;
-    RealType corner[8][3];
-    for (int c = 0; c < 8; ++c)
+    if constexpr (std::is_same_v<ElementTag, TetTag>)
     {
-        KeyType n    = hex.node[c][e];
-        corner[c][0] = x[n];
-        corner[c][1] = y[n];
-        corner[c][2] = z[n];
+        double X[4][3], g[4][3];
+        for (int c = 0; c < 4; ++c)
+        {
+            KeyType n = hex.node[c][e];
+            X[c][0]   = x[n];
+            X[c][1]   = y[n];
+            X[c][2]   = z[n];
+        }
+        const RealType quarter = RealType(0.25 * cvfem_tet::gradients(X, g));
+        for (int c = 0; c < 4; ++c)
+            atomicAdd(&mass[hex.node[c][e]], quarter);
     }
-    for (int c = 0; c < 8; ++c)
-        atomicAdd(&mass[hex.node[c][e]], hexSubVolume(corner, c));
+    else
+    {
+        RealType corner[8][3];
+        for (int c = 0; c < 8; ++c)
+        {
+            KeyType n    = hex.node[c][e];
+            corner[c][0] = x[n];
+            corner[c][1] = y[n];
+            corner[c][2] = z[n];
+        }
+        for (int c = 0; c < 8; ++c)
+            atomicAdd(&mass[hex.node[c][e]], hexSubVolume(corner, c));
+    }
 }
 
-// Outward area of the faces on an opening, per node: each face node gets its
-// quarter of the face (the sub-quad of node, edge midpoints and face centre).
-// A face counts once, from the element on the opening's side.
-template<typename KeyType, typename RealType>
-__global__ void nsOpeningAreaKernel(HexElements<KeyType> hex, const RealType* x, const RealType* y, const RealType* z,
-                                    Opening<RealType> opening, RealType tolerance, RealType* area)
+// Outward area of the faces on an opening, per node. On a hex face each node
+// gets its quarter (the sub-quad of node, edge midpoints and face centre), on a
+// tet face its third. A face counts once, from the element on the opening's side.
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsOpeningAreaKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, const RealType* x,
+                                    const RealType* y, const RealType* z, Opening<RealType> opening,
+                                    RealType tolerance, RealType* area)
 {
+    constexpr int N = NsElement<ElementTag>::nodes, onFace = N == 8 ? 4 : 3;
     size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= hex.count) return;
     size_t e                 = hex.first + k;
@@ -210,18 +344,27 @@ __global__ void nsOpeningAreaKernel(HexElements<KeyType> hex, const RealType* x,
     const int a = opening.axis, b = (a + 1) % 3, c = (a + 2) % 3;
     KeyType face[4];
     int onPlane = 0;
-    for (int j = 0; j < 8; ++j)
+    for (int j = 0; j < N; ++j)
     {
         KeyType n  = hex.node[j][e];
         RealType d = coord[a][n] - opening.position;
         if (fabs(d) <= tolerance)
         {
-            if (onPlane < 4) face[onPlane] = n;
+            if (onPlane < onFace) face[onPlane] = n;
             ++onPlane;
         }
         else if (d * opening.side <= 0) return;
     }
-    if (onPlane != 4) return;
+    if (onPlane != onFace) return;
+    if constexpr (N == 4)
+    {
+        const RealType third = RealType(0.5 / 3.0) *
+                               fabs((coord[b][face[1]] - coord[b][face[0]]) * (coord[c][face[2]] - coord[c][face[0]]) -
+                                    (coord[c][face[1]] - coord[c][face[0]]) * (coord[b][face[2]] - coord[b][face[0]]));
+        for (int j = 0; j < 3; ++j)
+            atomicAdd(&area[face[j]], -opening.side * third);
+        return;
+    }
     RealType cb = 0, cc = 0;
     for (int j = 0; j < 4; ++j)
     {
@@ -262,13 +405,13 @@ void openingFaceAreas(const Domain& domain, const Opening<RealType>& opening, Re
     area.resize(n);
     cudaMemset(area.data(), 0, n * sizeof(RealType));
     const auto& conn = domain.getElementToNodeConnectivity();
-    HexElements<KeyType> hex{{std::get<0>(conn).data(), std::get<1>(conn).data(), std::get<2>(conn).data(),
-                              std::get<3>(conn).data(), std::get<4>(conn).data(), std::get<5>(conn).data(),
-                              std::get<6>(conn).data(), std::get<7>(conn).data()},
-                             domain.startIndex(),
-                             domain.localElementCount()};
+    constexpr int N  = int(std::tuple_size_v<std::decay_t<decltype(conn)>>);
+    using ElementTag = std::conditional_t<N == 8, HexTag, TetTag>;
+    Elements<KeyType, N> hex{{}, domain.startIndex(), domain.localElementCount()};
+    [&]<std::size_t... I>(std::index_sequence<I...>) { ((hex.node[I] = std::get<I>(conn).data()), ...); }
+    (std::make_index_sequence<N>{});
     if (hex.count > 0)
-        nsOpeningAreaKernel<KeyType, RealType><<<int((hex.count + 255) / 256), 256>>>(
+        nsOpeningAreaKernel<KeyType, RealType, ElementTag><<<int((hex.count + 255) / 256), 256>>>(
             hex, domain.getNodeX().data(), domain.getNodeY().data(), domain.getNodeZ().data(), opening, tolerance,
             area.data());
     cudaCheckError();
@@ -347,11 +490,11 @@ __global__ void nsFlagFromRealKernel(size_t n, const RealType* flag, uint8_t* ou
     if (i < n) out[i] = flag[i] > RealType(0.5) ? 1 : 0;
 }
 
-template<typename KeyType, typename RealType>
-__device__ inline void nsCorners(const HexElements<KeyType>& hex, size_t e, const RealType* x, const RealType* y,
-                                 const RealType* z, KeyType n[8], double corner[8][3])
+template<typename KeyType, typename RealType, int N>
+__device__ inline void nsCorners(const Elements<KeyType, N>& hex, size_t e, const RealType* x, const RealType* y,
+                                 const RealType* z, KeyType n[N], double corner[N][3])
 {
-    for (int c = 0; c < 8; ++c)
+    for (int c = 0; c < N; ++c)
     {
         n[c]         = hex.node[c][e];
         corner[c][0] = x[n[c]];
@@ -360,45 +503,62 @@ __device__ inline void nsCorners(const HexElements<KeyType>& hex, size_t e, cons
     }
 }
 
-// (grad phi . A) at the integration point of face ip is sum_n w[n] phi_n, with
-// the shape derivatives of the library's CVFEM kernels.
-template<typename RealType>
-__device__ inline void nsFaceWeights(int ip, const double corner[8][3], const Components<const RealType*>& area,
-                                     size_t f, double w[8])
+// (grad phi . A) at face ip is sum_m w[m] phi_m (NsElement::Shape).
+template<class Shape, typename RealType>
+__device__ inline void nsFaceWeights(const Shape& shape, int ip, const Components<const RealType*>& area, size_t f,
+                                     double* w)
 {
-    double dndx[8][3];
-    computeShapeDerivatives(ip, corner, dndx);
-    for (int m = 0; m < 8; ++m)
-        w[m] = dndx[m][0] * area.c[0][f] + dndx[m][1] * area.c[1][f] + dndx[m][2] * area.c[2][f];
+    shape.weights(ip, area.c[0][f], area.c[1][f], area.c[2][f], w);
 }
 
-// Face ip of local element k. Face-major on AMD, so the lanes of a wave read one face of consecutive
-// elements in one coalesced access: on MI300A it cut the four face kernels of the channel case from 26.8
-// to 12.0 ms per step. On H100 the two layouts measured the same, so CUDA keeps k * 12 + ip.
+// Face ip of local element k, F faces per element. Face-major on AMD, so the lanes of a wave read one face of
+// consecutive elements in one coalesced access: on MI300A it cut the four face kernels of the hex channel case
+// from 26.8 to 12.0 ms per step. On H100 the two layouts measured the same, so CUDA keeps k * F + ip.
 #if defined(__HIPCC__)
 inline constexpr bool nsFaceMajor = true;
 #else
 inline constexpr bool nsFaceMajor = false;
 #endif
 
+template<int F>
 __host__ __device__ inline size_t nsFace(size_t k, int ip, size_t count)
 {
-    return nsFaceMajor ? size_t(ip) * count + k : k * 12 + ip;
+    return nsFaceMajor ? size_t(ip) * count + k : k * F + ip;
+}
+
+// Area vectors of the 6 SCS of every local tet (cvfem_tet::scsArea), from L towards R.
+template<typename KeyType, typename RealType>
+__global__ void nsTetAreaKernel(Elements<KeyType, 4> tet, const RealType* x, const RealType* y, const RealType* z,
+                                Components<RealType*> area)
+{
+    size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= tet.count) return;
+    KeyType n[4];
+    double X[4][3];
+    nsCorners(tet, tet.first + k, x, y, z, n, X);
+    for (int ip = 0; ip < 6; ++ip)
+    {
+        double A[3];
+        cvfem_tet::scsArea(X, ip, A);
+        const size_t f = nsFace<6>(k, ip, tet.count);
+        for (int d = 0; d < 3; ++d)
+            area.c[d][f] = RealType(A[d]);
+    }
 }
 
 // The pattern of the local slot matrix: (row << 32 | col) for every pair of corners of an element.
-template<typename KeyType>
-__global__ void nsPatternKeysKernel(HexElements<KeyType> hex, unsigned long long* keys)
+template<typename KeyType, int N>
+__global__ void nsPatternKeysKernel(Elements<KeyType, N> hex, unsigned long long* keys)
 {
     size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= hex.count) return;
     size_t e = hex.first + k;
-    unsigned long long n[8];
-    for (int c = 0; c < 8; ++c)
+    unsigned long long n[N];
+    for (int c = 0; c < N; ++c)
         n[c] = (unsigned long long)hex.node[c][e];
-    for (int a = 0; a < 8; ++a)
-        for (int b = 0; b < 8; ++b)
-            keys[k * 64 + a * 8 + b] = (n[a] << 32) | n[b];
+    for (int a = 0; a < N; ++a)
+        for (int b = 0; b < N; ++b)
+            keys[k * N * N + a * N + b] = (n[a] << 32) | n[b];
 }
 
 struct NsPatternCol
@@ -432,35 +592,38 @@ __device__ inline int nsFindColumn(const int* cols, int begin, int end, int c)
 // are left out: the Galerkin product keeps them empty and the removed DOFs get
 // identity rows (nsDiagonalKernel). liftComps > 0 moves the removed columns of a
 // free row to the right-hand side, -scale K_rc target_c, which keeps K symmetric.
-template<typename KeyType, typename RealType>
-__global__ void nsLaplacianCsrKernel(HexElements<KeyType> hex, const RealType* x, const RealType* y,
-                                     const RealType* z, Components<const RealType*> area, RealType scale,
-                                     const uint8_t* removed, Components<const RealType*> target,
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsLaplacianCsrKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, const RealType* x,
+                                     const RealType* y, const RealType* z, Components<const RealType*> area,
+                                     RealType scale, const uint8_t* removed, Components<const RealType*> target,
                                      Components<RealType*> lift, int liftComps, const int* rowPtr, const int* cols,
                                      RealType* values)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes, F = E::faces;
     size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= hex.count) return;
-    KeyType n[8];
-    double corner[8][3];
+    KeyType n[N];
+    double corner[N][3];
     nsCorners(hex, hex.first + k, x, y, z, n, corner);
-    double Ke[8][8] = {};
-    for (int ip = 0; ip < 12; ++ip)
+    const typename E::Shape shape(corner);
+    double Ke[N][N] = {};
+    for (int ip = 0; ip < F; ++ip)
     {
-        double w[8];
-        nsFaceWeights(ip, corner, area, nsFace(k, ip, hex.count), w);
-        int L = hexLeftNode(ip), R = hexRightNode(ip);
-        for (int m = 0; m < 8; ++m)
+        double w[N];
+        nsFaceWeights(shape, ip, area, nsFace<F>(k, ip, hex.count), w);
+        int L = E::left(ip), R = E::right(ip);
+        for (int m = 0; m < N; ++m)
         {
             Ke[L][m] -= w[m];
             Ke[R][m] += w[m];
         }
     }
-    for (int a = 0; a < 8; ++a)
+    for (int a = 0; a < N; ++a)
     {
         KeyType r = n[a];
         if (removed && removed[r]) continue;
-        for (int b = 0; b < 8; ++b)
+        for (int b = 0; b < N; ++b)
         {
             KeyType c = n[b];
             if (removed && removed[c])
@@ -520,140 +683,155 @@ __global__ void nsToDofKernel(size_t n, const uint8_t* isDof, const int* dofInde
 // with g = M^-1 D^T p = -G p the nodal gradient term, see the top of the file. The
 // velocity and g have comps components; the compact gradient is always 3D (in
 // planar flow p does not depend on z, so it adds nothing across z).
-template<typename KeyType, typename RealType>
-__global__ void nsFaceFluxKernel(HexElements<KeyType> hex, const RealType* x, const RealType* y, const RealType* z,
-                                 Components<const RealType*> area, int comps, Components<const RealType*> u,
-                                 const RealType* p, Components<const RealType*> g, RealType h, RealType* flux)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsFaceFluxKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, const RealType* x,
+                                 const RealType* y, const RealType* z, Components<const RealType*> area, int comps,
+                                 Components<const RealType*> u, const RealType* p, Components<const RealType*> g,
+                                 RealType h, RealType* flux)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes, F = E::faces;
     size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= hex.count) return;
-    KeyType n[8];
-    double corner[8][3];
+    KeyType n[N];
+    double corner[N][3];
     nsCorners(hex, hex.first + k, x, y, z, n, corner);
-    for (int ip = 0; ip < 12; ++ip)
+    const typename E::Shape shape(corner);
+    for (int ip = 0; ip < F; ++ip)
     {
-        size_t f = nsFace(k, ip, hex.count);
-        double w[8];
-        nsFaceWeights(ip, corner, area, f, w);
-        KeyType L = n[hexLeftNode(ip)], R = n[hexRightNode(ip)];
+        size_t f = nsFace<F>(k, ip, hex.count);
+        double w[N];
+        nsFaceWeights(shape, ip, area, f, w);
+        KeyType L = n[E::left(ip)], R = n[E::right(ip)];
         double average = 0, nodal = 0, compact = 0;
         for (int d = 0; d < comps; ++d)
         {
             average += 0.5 * (u.c[d][L] + u.c[d][R]) * area.c[d][f];
             nodal += 0.5 * (g.c[d][L] + g.c[d][R]) * area.c[d][f];
         }
-        for (int m = 0; m < 8; ++m)
+        for (int m = 0; m < N; ++m)
             compact += w[m] * p[n[m]];
         flux[f] = RealType(average - h * (compact + nodal));
     }
 }
 
 // flux_f += c (grad phi . A)_f
-template<typename KeyType, typename RealType>
-__global__ void nsFaceGradientKernel(HexElements<KeyType> hex, const RealType* x, const RealType* y,
-                                     const RealType* z, Components<const RealType*> area, const RealType* phi,
-                                     RealType c, RealType* flux)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsFaceGradientKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, const RealType* x,
+                                     const RealType* y, const RealType* z, Components<const RealType*> area,
+                                     const RealType* phi, RealType c, RealType* flux)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes, F = E::faces;
     size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= hex.count) return;
-    KeyType n[8];
-    double corner[8][3];
+    KeyType n[N];
+    double corner[N][3];
     nsCorners(hex, hex.first + k, x, y, z, n, corner);
-    for (int ip = 0; ip < 12; ++ip)
+    const typename E::Shape shape(corner);
+    for (int ip = 0; ip < F; ++ip)
     {
-        size_t f = nsFace(k, ip, hex.count);
-        double w[8], gradient = 0;
-        nsFaceWeights(ip, corner, area, f, w);
-        for (int m = 0; m < 8; ++m)
+        size_t f = nsFace<F>(k, ip, hex.count);
+        double w[N], gradient = 0;
+        nsFaceWeights(shape, ip, area, f, w);
+        for (int m = 0; m < N; ++m)
             gradient += w[m] * phi[n[m]];
         flux[f] += RealType(c * gradient);
     }
 }
 
 // D_F F: the flux through a face leaves node L and enters node R.
-template<typename KeyType, typename RealType>
-__global__ void nsFaceDivergenceKernel(HexElements<KeyType> hex, const RealType* flux, RealType* div)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsFaceDivergenceKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, const RealType* flux,
+                                       RealType* div)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int F = E::faces;
     size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= hex.count) return;
     size_t e = hex.first + k;
 #pragma unroll
-    for (int ip = 0; ip < 12; ++ip)
+    for (int ip = 0; ip < F; ++ip)
     {
-        KeyType L = hex.node[hexLeftNode(ip)][e], R = hex.node[hexRightNode(ip)][e];
-        RealType F = flux[nsFace(k, ip, hex.count)];
-        atomicAdd(&div[L], F);
-        atomicAdd(&div[R], -F);
+        KeyType L = hex.node[E::left(ip)][e], R = hex.node[E::right(ip)][e];
+        RealType Ff = flux[nsFace<F>(k, ip, hex.count)];
+        atomicAdd(&div[L], Ff);
+        atomicAdd(&div[R], -Ff);
     }
 }
 
 
 // Skew-symmetric advection by the face fluxes: node L receives -F q_R / 2 and
 // node R receives +F q_L / 2. Its kinetic energy production, sum_i q_i (N q)_i,
-// cancels face by face. The face terms are summed per corner in registers first, so each element does
+// cancels face by face. The face terms are summed per corner in registers first, so each hex does
 // 8 atomic additions per component instead of 24: on the channel case this cut the kernel from 1.84 to
 // 0.71 ms on MI300A and from 1.45 to 0.45 ms on H100.
-template<typename KeyType, typename RealType>
-__global__ void nsAdvectionKernel(HexElements<KeyType> hex, const RealType* flux, int comps,
-                                  Components<const RealType*> u, Components<RealType*> adv)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsAdvectionKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, const RealType* flux,
+                                  int comps, Components<const RealType*> u, Components<RealType*> adv)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes, F = E::faces;
     size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= hex.count) return;
     size_t e = hex.first + k;
-    KeyType n[8];
-    RealType uc[8][3] = {};
+    KeyType n[N];
+    RealType uc[N][3] = {};
 #pragma unroll
-    for (int c = 0; c < 8; ++c)
+    for (int c = 0; c < N; ++c)
     {
         n[c] = hex.node[c][e];
 #pragma unroll
         for (int d = 0; d < 3; ++d)
             if (d < comps) uc[c][d] = u.c[d][n[c]];
     }
-    RealType sum[8][3] = {};
+    RealType sum[N][3] = {};
 #pragma unroll
-    for (int ip = 0; ip < 12; ++ip)
+    for (int ip = 0; ip < F; ++ip)
     {
-        const int L = hexLeftNode(ip), R = hexRightNode(ip);
-        RealType F  = flux[nsFace(k, ip, hex.count)];
+        const int L = E::left(ip), R = E::right(ip);
+        RealType Ff = flux[nsFace<F>(k, ip, hex.count)];
 #pragma unroll
         for (int d = 0; d < 3; ++d)
             if (d < comps)
             {
-                sum[L][d] += -RealType(0.5) * F * uc[R][d];
-                sum[R][d] += RealType(0.5) * F * uc[L][d];
+                sum[L][d] += -RealType(0.5) * Ff * uc[R][d];
+                sum[R][d] += RealType(0.5) * Ff * uc[L][d];
             }
     }
 #pragma unroll
-    for (int c = 0; c < 8; ++c)
+    for (int c = 0; c < N; ++c)
 #pragma unroll
         for (int d = 0; d < 3; ++d)
             if (d < comps) atomicAdd(&adv.c[d][n[c]], sum[c][d]);
 }
 
 // D^T p, the transpose of the scatter above: (p_L - p_R) / 2 A_f to both ends of the face, summed per
-// corner in registers first: 8 atomic additions per component and element instead of 24.
-template<typename KeyType, typename RealType>
-__global__ void nsDivergenceTransposeKernel(HexElements<KeyType> hex, Components<const RealType*> area, int comps,
-                                            const RealType* p, Components<RealType*> g)
+// corner in registers first: on a hex 8 atomic additions per component instead of 24.
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsDivergenceTransposeKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex,
+                                            Components<const RealType*> area, int comps, const RealType* p,
+                                            Components<RealType*> g)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes, F = E::faces;
     size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= hex.count) return;
     size_t e = hex.first + k;
-    KeyType n[8];
-    RealType pc[8];
-    for (int c = 0; c < 8; ++c)
+    KeyType n[N];
+    RealType pc[N];
+    for (int c = 0; c < N; ++c)
     {
         n[c]  = hex.node[c][e];
         pc[c] = p[n[c]];
     }
     // fixed bounds and constexpr corner indices keep sum in registers
-    RealType sum[8][3] = {};
+    RealType sum[N][3] = {};
 #pragma unroll
-    for (int ip = 0; ip < 12; ++ip)
+    for (int ip = 0; ip < F; ++ip)
     {
-        const int L = hexLeftNode(ip), R = hexRightNode(ip);
-        size_t f    = nsFace(k, ip, hex.count);
+        const int L = E::left(ip), R = E::right(ip);
+        size_t f    = nsFace<F>(k, ip, hex.count);
         RealType dp = RealType(0.5) * (pc[L] - pc[R]);
 #pragma unroll
         for (int d = 0; d < 3; ++d)
@@ -665,7 +843,7 @@ __global__ void nsDivergenceTransposeKernel(HexElements<KeyType> hex, Components
             }
     }
 #pragma unroll
-    for (int c = 0; c < 8; ++c)
+    for (int c = 0; c < N; ++c)
 #pragma unroll
         for (int d = 0; d < 3; ++d)
             if (d < comps) atomicAdd(&g.c[d][n[c]], sum[c][d]);
@@ -687,26 +865,26 @@ struct NsPieces
     size_t count;         // listed elements
 };
 
-template<class F>
-__device__ inline void nsForPieces(unsigned mask, int first, F&& f)
+template<class E, class Fn>
+__device__ inline void nsForPieces(unsigned mask, int first, Fn&& f)
 {
     int j = first;
-    for (int b = 0; b < 6; ++b)
+    for (int b = 0; b < E::sides; ++b)
         if (mask >> b & 1u)
-            for (int q = 0; q < 12; ++q, ++j)
-                f(j, cvfem_hex::pieceNodes(b >> 1, b & 1, q), b, q);
+            for (int q = 0; q < E::piecesPerSide; ++q, ++j)
+                f(j, E::pieceNodes(b, q), b, q);
 }
 
-template<typename KeyType>
-__device__ inline void nsNodes(const HexElements<KeyType>& hex, size_t e, KeyType n[8])
+template<typename KeyType, int N>
+__device__ inline void nsNodes(const Elements<KeyType, N>& hex, size_t e, KeyType n[N])
 {
-    for (int c = 0; c < 8; ++c)
+    for (int c = 0; c < N; ++c)
         n[c] = hex.node[c][e];
 }
 
 // Value at the fine end of a piece: sum of w q over its parents.
 template<typename KeyType, typename RealType>
-__device__ inline double nsFineValue(const cvfem_hex::PieceNodes& P, const KeyType n[8], const RealType* q)
+__device__ inline double nsFineValue(const cvfem_hex::PieceNodes& P, const KeyType* n, const RealType* q)
 {
     double v = 0;
     for (int k = 0; k < P.n; ++k)
@@ -715,76 +893,85 @@ __device__ inline double nsFineValue(const cvfem_hex::PieceNodes& P, const KeyTy
 }
 
 // Area vector (out of the element, a to the fine node) and the weights (grad N_m . A) of every piece.
-template<typename KeyType, typename RealType>
-__global__ void nsPieceGeometryKernel(HexElements<KeyType> hex, const RealType* x, const RealType* y,
-                                      const RealType* z, NsPieces pieces, Components<RealType*> area, RealType* weight)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsPieceGeometryKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, const RealType* x,
+                                      const RealType* y, const RealType* z, NsPieces pieces,
+                                      Components<RealType*> area, RealType* weight)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes;
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pieces.count) return;
-    KeyType n[8];
-    double corner[8][3];
+    KeyType n[N];
+    double corner[N][3];
     nsCorners(hex, hex.first + pieces.elem[i], x, y, z, n, corner);
-    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes&, int b, int q) {
-        double A[3], s[3], g[8][3];
-        cvfem_hex::pieceGeometry(corner, b >> 1, b & 1, q, A, s);
-        cvfem_hex::gradients(corner, s, g);
+    nsForPieces<E>(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes&, int b, int q) {
+        double A[3], w[N];
+        E::pieceGeometry(corner, b, q, A, w);
         for (int d = 0; d < 3; ++d)
             area.c[d][j] = RealType(A[d]);
-        for (int m = 0; m < 8; ++m)
-            weight[size_t(j) * 8 + m] = RealType(g[m][0] * A[0] + g[m][1] * A[1] + g[m][2] * A[2]);
+        for (int m = 0; m < N; ++m)
+            weight[size_t(j) * N + m] = RealType(w[m]);
     });
 }
 
 // The stabilized flux of every piece, as nsFaceFluxKernel.
-template<typename KeyType, typename RealType>
-__global__ void nsPieceFluxKernel(HexElements<KeyType> hex, NsPieces pieces, Components<const RealType*> area,
-                                  const RealType* weight, int comps, Components<const RealType*> u, const RealType* p,
-                                  Components<const RealType*> g, RealType h, RealType* flux)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsPieceFluxKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, NsPieces pieces,
+                                  Components<const RealType*> area, const RealType* weight, int comps,
+                                  Components<const RealType*> u, const RealType* p, Components<const RealType*> g,
+                                  RealType h, RealType* flux)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes;
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pieces.count) return;
-    KeyType n[8];
+    KeyType n[N];
     nsNodes(hex, hex.first + pieces.elem[i], n);
-    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+    nsForPieces<E>(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
         double average = 0, nodal = 0, compact = 0;
         for (int d = 0; d < comps; ++d)
         {
             average += 0.5 * (u.c[d][n[P.a]] + nsFineValue(P, n, u.c[d])) * area.c[d][j];
             nodal += 0.5 * (g.c[d][n[P.a]] + nsFineValue(P, n, g.c[d])) * area.c[d][j];
         }
-        for (int m = 0; m < 8; ++m)
-            compact += weight[size_t(j) * 8 + m] * p[n[m]];
+        for (int m = 0; m < N; ++m)
+            compact += weight[size_t(j) * N + m] * p[n[m]];
         flux[j] = RealType(average - h * (compact + nodal));
     });
 }
 
 // flux_j += c (grad phi . A)_j
-template<typename KeyType, typename RealType>
-__global__ void nsPieceGradientKernel(HexElements<KeyType> hex, NsPieces pieces, const RealType* weight,
-                                      const RealType* phi, RealType c, RealType* flux)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsPieceGradientKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, NsPieces pieces,
+                                      const RealType* weight, const RealType* phi, RealType c, RealType* flux)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes;
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pieces.count) return;
-    KeyType n[8];
+    KeyType n[N];
     nsNodes(hex, hex.first + pieces.elem[i], n);
-    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes&, int, int) {
+    nsForPieces<E>(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes&, int, int) {
         double gradient = 0;
-        for (int m = 0; m < 8; ++m)
-            gradient += weight[size_t(j) * 8 + m] * phi[n[m]];
+        for (int m = 0; m < N; ++m)
+            gradient += weight[size_t(j) * N + m] * phi[n[m]];
         flux[j] += RealType(c * gradient);
     });
 }
 
 // D_F of the piece fluxes: out of a, into the fine node's parents.
-template<typename KeyType, typename RealType>
-__global__ void nsPieceDivergenceKernel(HexElements<KeyType> hex, NsPieces pieces, const RealType* flux,
-                                        RealType* div)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsPieceDivergenceKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, NsPieces pieces,
+                                        const RealType* flux, RealType* div)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes;
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pieces.count) return;
-    KeyType n[8];
+    KeyType n[N];
     nsNodes(hex, hex.first + pieces.elem[i], n);
-    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+    nsForPieces<E>(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
         RealType F = flux[j];
         atomicAdd(&div[n[P.a]], F);
         for (int k = 0; k < P.n; ++k)
@@ -793,15 +980,18 @@ __global__ void nsPieceDivergenceKernel(HexElements<KeyType> hex, NsPieces piece
 }
 
 // Skew-symmetric advection by the piece fluxes, as nsAdvectionKernel.
-template<typename KeyType, typename RealType>
-__global__ void nsPieceAdvectionKernel(HexElements<KeyType> hex, NsPieces pieces, const RealType* flux, int comps,
-                                       Components<const RealType*> u, Components<RealType*> adv)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsPieceAdvectionKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, NsPieces pieces,
+                                       const RealType* flux, int comps, Components<const RealType*> u,
+                                       Components<RealType*> adv)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes;
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pieces.count) return;
-    KeyType n[8];
+    KeyType n[N];
     nsNodes(hex, hex.first + pieces.elem[i], n);
-    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+    nsForPieces<E>(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
         RealType F = flux[j];
         for (int d = 0; d < comps; ++d)
         {
@@ -814,16 +1004,18 @@ __global__ void nsPieceAdvectionKernel(HexElements<KeyType> hex, NsPieces pieces
 }
 
 // D^T p of the pieces, as nsDivergenceTransposeKernel.
-template<typename KeyType, typename RealType>
-__global__ void nsPieceDivergenceTransposeKernel(HexElements<KeyType> hex, NsPieces pieces,
-                                                 Components<const RealType*> area, int comps, const RealType* p,
-                                                 Components<RealType*> g)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsPieceDivergenceTransposeKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex,
+                                                 NsPieces pieces, Components<const RealType*> area, int comps,
+                                                 const RealType* p, Components<RealType*> g)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes;
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pieces.count) return;
-    KeyType n[8];
+    KeyType n[N];
     nsNodes(hex, hex.first + pieces.elem[i], n);
-    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+    nsForPieces<E>(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
         double dp = 0.5 * (p[n[P.a]] - nsFineValue(P, n, p));
         for (int d = 0; d < comps; ++d)
         {
@@ -836,18 +1028,21 @@ __global__ void nsPieceDivergenceTransposeKernel(HexElements<KeyType> hex, NsPie
 }
 
 // scale * K of the pieces added into the local slot CSR (rows a and the fine node's parents).
-template<typename KeyType, typename RealType>
-__global__ void nsPieceLaplacianCsrKernel(HexElements<KeyType> hex, NsPieces pieces, const RealType* weight,
-                                          RealType scale, const int* rowPtr, const int* cols, RealType* values)
+template<typename KeyType, typename RealType, class ElementTag>
+__global__ void nsPieceLaplacianCsrKernel(Elements<KeyType, NsElement<ElementTag>::nodes> hex, NsPieces pieces,
+                                          const RealType* weight, RealType scale, const int* rowPtr, const int* cols,
+                                          RealType* values)
 {
+    using E         = NsElement<ElementTag>;
+    constexpr int N = E::nodes;
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pieces.count) return;
-    KeyType n[8];
+    KeyType n[N];
     nsNodes(hex, hex.first + pieces.elem[i], n);
-    nsForPieces(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
-        for (int m = 0; m < 8; ++m)
+    nsForPieces<E>(pieces.mask[i], pieces.start[i], [&](int j, const cvfem_hex::PieceNodes& P, int, int) {
+        for (int m = 0; m < N; ++m)
         {
-            RealType v = scale * weight[size_t(j) * 8 + m];
+            RealType v = scale * weight[size_t(j) * N + m];
             KeyType r  = n[P.a];
             atomicAdd(&values[nsFindColumn(cols, rowPtr[r], rowPtr[r + 1], int(n[m]))], -v);
             for (int k = 0; k < P.n; ++k)
@@ -1037,9 +1232,10 @@ struct NsSplitMaskOf
     __device__ uint8_t operator()(int k) const { return split[first + k]; }
 };
 
+template<int PiecesPerSide>
 struct NsPiecesOf
 {
-    __device__ int operator()(uint8_t mask) const { return 12 * PopCount{}(mask); }
+    __device__ int operator()(uint8_t mask) const { return PiecesPerSide * PopCount{}(mask); }
 };
 
 template<typename RealType>
@@ -1214,13 +1410,16 @@ struct NsProjectionTerm
     }
 };
 
-template<typename KeyType, typename RealType>
+template<typename KeyType, typename RealType, class ElementTag = HexTag>
 class NavierStokes
 {
     static_assert(std::is_same_v<RealType, HYPRE_Complex>, "Hypre is built for another floating point type");
+    using Element                 = NsElement<ElementTag>;
+    static constexpr int N        = Element::nodes;
+    static constexpr int numFaces = Element::faces;
 
 public:
-    using Domain = ElementDomain<HexTag, RealType, KeyType, cstone::execution::Gpu>;
+    using Domain = ElementDomain<ElementTag, RealType, KeyType, cstone::execution::Gpu>;
     using Vector = cstone::DeviceVector<RealType>;
     using Space   = DofSpace<KeyType, RealType, Domain>;
     using Map     = PeriodicMap<KeyType, RealType>;
@@ -1285,13 +1484,18 @@ public:
             if (rank_ == 0) std::cerr << "NavierStokes: hanging nodes work on non-periodic 3D meshes only\n";
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
+        // Validated on tets: the 3D walled box with and without hanging nodes. Planar flow needs one layer of
+        // hexes, and periodic tets are untested.
+        if (std::is_same_v<ElementTag, TetTag> && (periodic || prm_.planar))
+        {
+            if (rank_ == 0) std::cerr << "NavierStokes: tets work on non-periodic 3D meshes only\n";
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
         domain_.cacheNodeCoordinates();
         const auto& conn = domain_.getElementToNodeConnectivity();
-        hex_ = {{std::get<0>(conn).data(), std::get<1>(conn).data(), std::get<2>(conn).data(),
-                 std::get<3>(conn).data(), std::get<4>(conn).data(), std::get<5>(conn).data(),
-                 std::get<6>(conn).data(), std::get<7>(conn).data()},
-                domain_.startIndex(),
-                domain_.localElementCount()};
+        hex_             = {{}, domain_.startIndex(), domain_.localElementCount()};
+        [&]<std::size_t... I>(std::index_sequence<I...>) { ((hex_.node[I] = std::get<I>(conn).data()), ...); }
+        (std::make_index_sequence<N>{});
         box_ = boundingBox(domain_);
 
         for (Vector* f :
@@ -1301,7 +1505,7 @@ public:
             for (Vector* f : {&um1_[d], &star_[d], &sstar_[d], &adv_[d], &advm1_[d], &g_[d], &target_[d],
                               &openArea_[d], &lift_[d]})
                 allocate(*f);
-        flux_.resize(12 * hex_.count);
+        flux_.resize(numFaces * hex_.count);
 
         if (prm_.planar) checkPlanarMesh();
         trace("dof space");
@@ -1325,7 +1529,7 @@ public:
             space_.prolong(*q);
         space_.prolong(p);
         if (hex_.count > 0)
-            nsFaceFluxKernel<KeyType, RealType><<<elemGrid(), bs()>>>(hex_, x(), y(), z(), cview(area_), comps_,
+            nsFaceFluxKernel<KeyType, RealType, ElementTag><<<elemGrid(), bs()>>>(hex_, x(), y(), z(), cview(area_), comps_,
                                                                       cview(vel()), p.data(), cview(g_), RealType(0),
                                                                       flux_.data());
         cudaCheckError();
@@ -1442,7 +1646,7 @@ public:
     }
 
     // Split faces of the local elements with flux pieces (0 on a conforming mesh).
-    long long splitFaces() const { return numPieces_ / 12; }
+    long long splitFaces() const { return numPieces_ / Element::piecesPerSide; }
 
     const Vector& mass() const { return massDof_; } // lumped mass of each DOF, on every copy
     const Space& space() const { return space_; }
@@ -1608,10 +1812,10 @@ private:
         for (int d = 0; d < comps_; ++d)
             zero(adv_[d]);
         if (hex_.count > 0)
-            nsAdvectionKernel<KeyType, RealType>
+            nsAdvectionKernel<KeyType, RealType, ElementTag>
                 <<<elemGrid(), bs()>>>(hex_, flux_.data(), comps_, cview(vel()), view(adv_));
         if (numPieceElems_ > 0)
-            nsPieceAdvectionKernel<KeyType, RealType>
+            nsPieceAdvectionKernel<KeyType, RealType, ElementTag>
                 <<<pieceGrid(), bs()>>>(hex_, pieces(), pieceFlux_.data(), comps_, cview(vel()), view(adv_));
         cudaCheckError();
         Vector* scattered[6];
@@ -1666,10 +1870,14 @@ private:
     bool project(bool bdf2)
     {
         const RealType invDt = bdf2 ? RealType(3) / (RealType(2) * prm_.dt) : RealType(1) / prm_.dt;
-        gradientOf(p, false);
+        // With Q, as in the predictor: u** is prescribed at the fixed nodes and carries no pressure gradient
+        // there, so there is none to take back. Without it the tet scheme diverges, and on the hexes of
+        // docs/design/cvfem_hanging_ns_ref.py the velocity errors are 1.5 to 1.8 and the pressure errors 2.0
+        // to 2.3 times as large.
+        gradientOf(p, true);
         space_.prolong(fieldsOf(g_).data(), comps_);
         if (hex_.count > 0)
-            nsFaceFluxKernel<KeyType, RealType><<<elemGrid(), bs()>>>(hex_, x(), y(), z(), cview(area_), comps_,
+            nsFaceFluxKernel<KeyType, RealType, ElementTag><<<elemGrid(), bs()>>>(hex_, x(), y(), z(), cview(area_), comps_,
                                                                       cview(sstar_), p.data(), cview(g_),
                                                                       RealType(1) / (prm_.rho * invDt),
                                                                       flux_.data());
@@ -1701,10 +1909,10 @@ private:
     {
         const RealType h = (bdf2 ? RealType(2) * prm_.dt / RealType(3) : prm_.dt) / prm_.rho;
         if (hex_.count > 0)
-            nsFaceGradientKernel<KeyType, RealType>
+            nsFaceGradientKernel<KeyType, RealType, ElementTag>
                 <<<elemGrid(), bs()>>>(hex_, x(), y(), z(), cview(area_), phi_.data(), -h, flux_.data());
         if (numPieceElems_ > 0)
-            nsPieceGradientKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(hex_, pieces(), pieceWeight_.data(),
+            nsPieceGradientKernel<KeyType, RealType, ElementTag><<<pieceGrid(), bs()>>>(hex_, pieces(), pieceWeight_.data(),
                                                                             phi_.data(), -h, pieceFlux_.data());
         cudaCheckError();
         for (int d = 0; d < comps_; ++d)
@@ -1741,10 +1949,10 @@ private:
         for (int d = 0; d < comps_; ++d)
             zero(g_[d]);
         if (hex_.count > 0)
-            nsDivergenceTransposeKernel<KeyType, RealType>
+            nsDivergenceTransposeKernel<KeyType, RealType, ElementTag>
                 <<<elemGrid(), bs()>>>(hex_, cview(area_), comps_, q.data(), view(g_));
         if (numPieceElems_ > 0)
-            nsPieceDivergenceTransposeKernel<KeyType, RealType>
+            nsPieceDivergenceTransposeKernel<KeyType, RealType, ElementTag>
                 <<<pieceGrid(), bs()>>>(hex_, pieces(), cview(pieceArea_), comps_, q.data(), view(g_));
         cudaCheckError();
     }
@@ -1753,7 +1961,7 @@ private:
     void pieceFlux(Components<const RealType*> velocityField, RealType h)
     {
         if (numPieceElems_ > 0)
-            nsPieceFluxKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(hex_, pieces(), cview(pieceArea_),
+            nsPieceFluxKernel<KeyType, RealType, ElementTag><<<pieceGrid(), bs()>>>(hex_, pieces(), cview(pieceArea_),
                                                                         pieceWeight_.data(), comps_, velocityField,
                                                                         p.data(), cview(g_), h, pieceFlux_.data());
         cudaCheckError();
@@ -1773,9 +1981,9 @@ private:
     {
         zero(out);
         if (hex_.count > 0)
-            nsFaceDivergenceKernel<KeyType, RealType><<<elemGrid(), bs()>>>(hex_, flux_.data(), out.data());
+            nsFaceDivergenceKernel<KeyType, RealType, ElementTag><<<elemGrid(), bs()>>>(hex_, flux_.data(), out.data());
         if (numPieceElems_ > 0)
-            nsPieceDivergenceKernel<KeyType, RealType>
+            nsPieceDivergenceKernel<KeyType, RealType, ElementTag>
                 <<<pieceGrid(), bs()>>>(hex_, pieces(), pieceFlux_.data(), out.data());
         cudaCheckError();
         space_.restrict(out);
@@ -1790,21 +1998,21 @@ private:
     void applyLaplacian(const Vector& q, Vector& out)
     {
         Vector& faces = faceWork_;
-        faces.resize(12 * hex_.count);
+        faces.resize(numFaces * hex_.count);
         zero(faces);
         zero(out);
         if (hex_.count > 0)
         {
-            nsFaceGradientKernel<KeyType, RealType>
+            nsFaceGradientKernel<KeyType, RealType, ElementTag>
                 <<<elemGrid(), bs()>>>(hex_, x(), y(), z(), cview(area_), q.data(), RealType(-1), faces.data());
-            nsFaceDivergenceKernel<KeyType, RealType><<<elemGrid(), bs()>>>(hex_, faces.data(), out.data());
+            nsFaceDivergenceKernel<KeyType, RealType, ElementTag><<<elemGrid(), bs()>>>(hex_, faces.data(), out.data());
         }
         if (numPieceElems_ > 0)
         {
             zero(pieceWork_);
-            nsPieceGradientKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(hex_, pieces(), pieceWeight_.data(),
+            nsPieceGradientKernel<KeyType, RealType, ElementTag><<<pieceGrid(), bs()>>>(hex_, pieces(), pieceWeight_.data(),
                                                                             q.data(), RealType(-1), pieceWork_.data());
-            nsPieceDivergenceKernel<KeyType, RealType>
+            nsPieceDivergenceKernel<KeyType, RealType, ElementTag>
                 <<<pieceGrid(), bs()>>>(hex_, pieces(), pieceWork_.data(), out.data());
         }
         cudaCheckError();
@@ -1831,17 +2039,22 @@ private:
     void buildGeometry()
     {
         for (int d = 0; d < 3; ++d)
-            area_[d].resize(12 * hex_.count);
+            area_[d].resize(numFaces * hex_.count);
         if (hex_.count > 0)
         {
-            const KeyType* c[8];
-            for (int i = 0; i < 8; ++i)
-                c[i] = hex_.node[i] + hex_.first;
-            precomputeAreaVectors<KeyType, RealType, nsFaceMajor>(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-                                                                  hex_.count, x(), y(), z(), area_[0].data(),
-                                                                  area_[1].data(), area_[2].data());
+            if constexpr (std::is_same_v<ElementTag, TetTag>)
+                nsTetAreaKernel<KeyType, RealType><<<elemGrid(), bs()>>>(hex_, x(), y(), z(), view(area_));
+            else
+            {
+                const KeyType* c[8];
+                for (int i = 0; i < 8; ++i)
+                    c[i] = hex_.node[i] + hex_.first;
+                precomputeAreaVectors<KeyType, RealType, nsFaceMajor>(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                                                                      hex_.count, x(), y(), z(), area_[0].data(),
+                                                                      area_[1].data(), area_[2].data());
+            }
             cudaCheckError();
-            nsMassKernel<KeyType, RealType><<<elemGrid(), bs()>>>(hex_, x(), y(), z(), massLocal_.data());
+            nsMassKernel<KeyType, RealType, ElementTag><<<elemGrid(), bs()>>>(hex_, x(), y(), z(), massLocal_.data());
         }
         cudaCheckError();
         copy(massLocal_, massDof_);
@@ -1866,23 +2079,23 @@ private:
         thrust::transform(thrust::device, pieceElem_.data(), pieceElem_.data() + numPieceElems_, pieceMask_.data(),
                           NsSplitMaskOf{sp, hex_.first});
         thrust::transform(thrust::device, pieceMask_.data(), pieceMask_.data() + numPieceElems_, pieceStart_.data(),
-                          NsPiecesOf{});
+                          NsPiecesOf<Element::piecesPerSide>{});
         cudaMemsetAsync(pieceStart_.data() + numPieceElems_, 0, sizeof(int));
         thrust::exclusive_scan(thrust::device, pieceStart_.data(), pieceStart_.data() + numPieceElems_ + 1,
                                pieceStart_.data());
         numPieces_ = numPieceElems_ == 0 ? 0
-                                         : 12 * mars::transformReduce(pieceMask_.data(),
+                                         : Element::piecesPerSide * mars::transformReduce(pieceMask_.data(),
                                                                       pieceMask_.data() + numPieceElems_, PopCount{},
                                                                       0LL, thrust::plus<long long>());
         const size_t np = std::max<long long>(numPieces_, 1);
         for (int d = 0; d < 3; ++d)
             pieceArea_[d].resize(np);
-        pieceWeight_.resize(8 * np);
+        pieceWeight_.resize(N * np);
         pieceFlux_.resize(np);
         pieceWork_.resize(np);
         zero(pieceFlux_);
         if (numPieceElems_ > 0)
-            nsPieceGeometryKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(hex_, x(), y(), z(), pieces(),
+            nsPieceGeometryKernel<KeyType, RealType, ElementTag><<<pieceGrid(), bs()>>>(hex_, x(), y(), z(), pieces(),
                                                                             view(pieceArea_), pieceWeight_.data());
         cudaCheckError();
     }
@@ -1954,7 +2167,7 @@ private:
         const RealType tolerance = RealType(1e-6) * box_.extent();
         for (const auto& opening : openings)
             if (hex_.count > 0)
-                nsOpeningAreaKernel<KeyType, RealType><<<elemGrid(), bs()>>>(hex_, x(), y(), z(), opening, tolerance,
+                nsOpeningAreaKernel<KeyType, RealType, ElementTag><<<elemGrid(), bs()>>>(hex_, x(), y(), z(), opening, tolerance,
                                                                              openArea_[opening.axis].data());
         cudaCheckError();
         for (int d = 0; d < 3; ++d)
@@ -1973,10 +2186,10 @@ private:
     void buildPattern()
     {
         trace("pattern");
-        const size_t pairs = 64 * hex_.count;
+        const size_t pairs = N * N * hex_.count;
         thrust::device_vector<unsigned long long> keys(pairs + n_);
         if (hex_.count > 0)
-            nsPatternKeysKernel<KeyType>
+            nsPatternKeysKernel<KeyType, N>
                 <<<elemGrid(), bs()>>>(hex_, thrust::raw_pointer_cast(keys.data()));
         cudaCheckError();
         thrust::transform(thrust::device, thrust::counting_iterator<long long>(0),
@@ -2015,11 +2228,11 @@ private:
             // lumped P^T V on the DOF diagonal.
             const uint8_t* removedHere = hanging_ ? nullptr : removed;
             if (hex_.count > 0)
-                nsLaplacianCsrKernel<KeyType, RealType><<<elemGrid(), bs()>>>(
+                nsLaplacianCsrKernel<KeyType, RealType, ElementTag><<<elemGrid(), bs()>>>(
                     hex_, x(), y(), z(), cview(area_), scale, removedHere, cview(target_), view(lift_),
                     withLift && !hanging_ ? comps_ : 0, csrRowPtr_.data(), csrCols_.data(), v);
             if (numPieceElems_ > 0)
-                nsPieceLaplacianCsrKernel<KeyType, RealType><<<pieceGrid(), bs()>>>(
+                nsPieceLaplacianCsrKernel<KeyType, RealType, ElementTag><<<pieceGrid(), bs()>>>(
                     hex_, pieces(), pieceWeight_.data(), scale, csrRowPtr_.data(), csrCols_.data(), v);
             if (!hanging_)
                 nsDiagonalKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), removed,
@@ -2194,7 +2407,7 @@ private:
     int comps_;
     const bool hanging_;
     Space space_;
-    HexElements<KeyType> hex_{};
+    Elements<KeyType, N> hex_{};
     Box<RealType> box_{};
 
     int steps_            = 0;
@@ -2220,8 +2433,8 @@ private:
     cstone::DeviceVector<int> slotDofRow_;         // local row of each DOF slot, -1 elsewhere
 
     // Geometry and solvers
-    Vector area_[3]; // sub-control face area vectors, 12 per local element
-    Vector flux_;    // stabilized face fluxes F, 12 per local element
+    Vector area_[3]; // sub-control face area vectors, numFaces per local element
+    Vector flux_;    // stabilized face fluxes F, numFaces per local element
     Vector massLocal_, massDof_;
     Vector lift_[3];
     Vector source_[3]; // P^T (V f) of the body force

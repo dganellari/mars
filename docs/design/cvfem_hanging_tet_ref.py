@@ -162,6 +162,7 @@ class Mesh:
         N = len(self.id)
         K = np.zeros((N, N))
         V = np.zeros(N)
+        self.faces = []                              # (L, R, area L->R, element nodes, grad N . area)
         for lat, _, _ in self.elems:
             ids = [self.id[p] for p in lat]
             X = self.pts[ids]
@@ -179,6 +180,7 @@ class Mesh:
                 if A @ (X[R_] - X[L_]) < 0:
                     A = -A
                 coef = -(g @ A)
+                self.faces.append((ids[L_], ids[R_], A, ids, -coef))
                 for c in range(4):
                     K[ids[L_], ids[c]] += coef[c]
                     K[ids[R_], ids[c]] -= coef[c]
@@ -217,6 +219,7 @@ class Mesh:
                             g = gradients(self.pts[rows])
                         coef = -(g @ A)
                         j = self.id[m]
+                        self.faces.append((self.id[x], j, A, rows, -coef))
                         self.pieces.append((self.id[x], j, np.linalg.norm(A), np.linalg.norm(polygon_area([P(p) for p in face]))))
                         for c in range(4):
                             K[self.id[x], rows[c]] += coef[c]

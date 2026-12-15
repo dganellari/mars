@@ -1,6 +1,6 @@
 #pragma once
 
-// Which faces of each own Hex8 are split: one coarse face against four finer hexes.
+// Which faces of each own Hex8 or Tet4 are split: one coarse face against four finer elements.
 //
 // The refiner keeps a record of every split edge and face that is still an edge or face of an own element
 // (ElementDomain::refinement_constraints: node, parent count, sorted parent keys). A record with four parents is a
@@ -17,6 +17,7 @@
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/sort.h>
+#include <thrust/transform.h>
 #include <thrust/unique.h>
 
 #include <cstdio>
@@ -164,6 +165,192 @@ thrust::device_vector<uint8_t> splitFaceMask(const ElementDomain<HexTag, RealTyp
     {
         std::fprintf(stderr, "splitFaceMask: rank %d found %lld split faces on own elements for %lld records\n",
                      domain.rank(), counts[0], counts[1]);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    return mask;
+}
+
+// Tets. The refiner records only split edges (two parents), since a red-refined tet face has no centre node. A
+// face of an own tet is split when its three edges are split and one of the four finer triangles is a face of a
+// local element, own or halo: three split edges alone do not decide it, since refined tets around a face can
+// split its edges while both tets on the face stay coarse. A rank holds the whole star of each node it owns, so
+// it holds the corner triangle of any face corner it owns.
+template<typename KeyType>
+struct SplitEdge
+{
+    KeyType a, b, m; // sorted parents, midpoint
+};
+
+template<typename KeyType>
+struct SplitEdgeLess
+{
+    __host__ __device__ bool operator()(const SplitEdge<KeyType>& x, const SplitEdge<KeyType>& y) const
+    {
+        return x.a != y.a ? x.a < y.a : x.b < y.b;
+    }
+};
+
+template<typename KeyType>
+struct SplitEdgeOf
+{
+    const KeyType* records;
+    __host__ __device__ SplitEdge<KeyType> operator()(size_t r) const
+    {
+        return {records[6 * r + 2], records[6 * r + 3], records[6 * r]};
+    }
+};
+
+template<typename KeyType>
+struct SplitEdgeRecord
+{
+    const KeyType* records;
+    __host__ __device__ bool operator()(size_t r) const { return records[6 * r + 1] == KeyType(2); }
+};
+
+template<typename KeyType>
+struct Triangle
+{
+    KeyType k[3];
+};
+
+template<typename KeyType>
+struct TriangleLess
+{
+    __host__ __device__ bool operator()(const Triangle<KeyType>& x, const Triangle<KeyType>& y) const
+    {
+        for (int i = 0; i < 3; ++i)
+            if (x.k[i] != y.k[i]) return x.k[i] < y.k[i];
+        return false;
+    }
+};
+
+template<typename KeyType>
+__host__ __device__ inline Triangle<KeyType> sortedTriangle(KeyType a, KeyType b, KeyType c)
+{
+    if (a > b) { KeyType t = a; a = b; b = t; }
+    if (b > c) { KeyType t = b; b = c; c = t; }
+    if (a > b) { KeyType t = a; a = b; b = t; }
+    return {{a, b, c}};
+}
+
+template<typename KeyType>
+struct TetCorners
+{
+    const KeyType* c[4];
+};
+
+// The 4 faces of every local element (face b opposite corner b), corner keys sorted.
+template<typename KeyType>
+__global__ void tetFacesKernel(TetCorners<KeyType> conn, size_t numElements, const KeyType* key,
+                               Triangle<KeyType>* faces)
+{
+    const size_t e = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (e >= numElements) return;
+    KeyType k[4];
+    for (int c = 0; c < 4; ++c)
+        k[c] = key[conn.c[c][e]];
+    faces[4 * e + 0] = sortedTriangle(k[1], k[2], k[3]);
+    faces[4 * e + 1] = sortedTriangle(k[0], k[2], k[3]);
+    faces[4 * e + 2] = sortedTriangle(k[0], k[1], k[3]);
+    faces[4 * e + 3] = sortedTriangle(k[0], k[1], k[2]);
+}
+
+template<typename KeyType>
+__device__ inline bool tetMidpoint(const SplitEdge<KeyType>* edges, size_t numEdges, KeyType a, KeyType b, KeyType& m)
+{
+    const SplitEdge<KeyType> q{a < b ? a : b, a < b ? b : a, 0};
+    const SplitEdge<KeyType>* it = thrust::lower_bound(thrust::seq, edges, edges + numEdges, q, SplitEdgeLess<KeyType>{});
+    if (it == edges + numEdges || it->a != q.a || it->b != q.b) return false;
+    m = it->m;
+    return true;
+}
+
+// Bit b of mask[e]: face b of own element e is split. bad counts split faces that another local element also
+// has as a face (then neither side would be refined).
+template<typename KeyType>
+__global__ void tetSplitFaceMaskKernel(TetCorners<KeyType> conn, size_t first, size_t own, const KeyType* key,
+                                       const SplitEdge<KeyType>* edges, size_t numEdges,
+                                       const Triangle<KeyType>* faces, size_t numFaces, uint8_t* mask,
+                                       unsigned long long* bad)
+{
+    const size_t t = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (t >= own) return;
+    const size_t e = first + t;
+    KeyType k[4];
+    for (int c = 0; c < 4; ++c)
+        k[c] = key[conn.c[c][e]];
+    const TriangleLess<KeyType> less;
+    auto contains = [&](const Triangle<KeyType>& f) {
+        return thrust::binary_search(thrust::seq, faces, faces + numFaces, f, less);
+    };
+    unsigned bits = 0;
+    for (int b = 0; b < 4; ++b)
+    {
+        KeyType x[3];
+        for (int c = 0, j = 0; c < 4; ++c)
+            if (c != b) x[j++] = k[c];
+        KeyType m01, m02, m12;
+        if (!tetMidpoint(edges, numEdges, x[0], x[1], m01) || !tetMidpoint(edges, numEdges, x[0], x[2], m02) ||
+            !tetMidpoint(edges, numEdges, x[1], x[2], m12))
+            continue;
+        if (!contains(sortedTriangle(x[0], m01, m02)) && !contains(sortedTriangle(x[1], m01, m12)) &&
+            !contains(sortedTriangle(x[2], m02, m12)) && !contains(sortedTriangle(m01, m12, m02)))
+            continue;
+        bits |= 1u << b;
+        const Triangle<KeyType> coarse = sortedTriangle(x[0], x[1], x[2]);
+        const Triangle<KeyType>* lo    = thrust::lower_bound(thrust::seq, faces, faces + numFaces, coarse, less);
+        const Triangle<KeyType>* hi    = thrust::upper_bound(thrust::seq, faces, faces + numFaces, coarse, less);
+        if (hi - lo != 1) atomicAdd(bad, 1ull);
+    }
+    mask[e] = uint8_t(bits);
+}
+
+// One byte per element slot: the split faces of the own tets, 0 for the halo ones. Aborts collectively if a
+// split face is shared by two local elements.
+template<typename KeyType, typename RealType>
+thrust::device_vector<uint8_t> splitFaceMask(const ElementDomain<TetTag, RealType, KeyType, cstone::execution::Gpu>& domain)
+{
+    const size_t numElements = domain.getElementCount(), first = domain.startIndex(),
+                 own = domain.localElementCount();
+    thrust::device_vector<uint8_t> mask(numElements, 0);
+
+    const auto& records  = domain.refinement_constraints();
+    const size_t numRecs = records.size() / 6;
+    thrust::device_vector<size_t> edgeRecs(numRecs);
+    const size_t numEdgeRecs = thrust::copy_if(thrust::device, thrust::counting_iterator<size_t>(0),
+                                               thrust::counting_iterator<size_t>(numRecs), edgeRecs.begin(),
+                                               SplitEdgeRecord<KeyType>{records.data()}) -
+                               edgeRecs.begin();
+    thrust::device_vector<SplitEdge<KeyType>> edges(numEdgeRecs);
+    thrust::transform(thrust::device, edgeRecs.begin(), edgeRecs.begin() + numEdgeRecs, edges.begin(),
+                      SplitEdgeOf<KeyType>{records.data()});
+    thrust::sort(thrust::device, edges.begin(), edges.end(), SplitEdgeLess<KeyType>{});
+
+    const auto& conn = domain.getElementToNodeConnectivity();
+    TetCorners<KeyType> c;
+    [&]<std::size_t... I>(std::index_sequence<I...>) { ((c.c[I] = std::get<I>(conn).data()), ...); }
+    (std::make_index_sequence<4>{});
+    const KeyType* key = domain.getLocalToGlobalSfcMap().data();
+    thrust::device_vector<Triangle<KeyType>> faces(4 * numElements);
+    if (numElements > 0)
+        tetFacesKernel<KeyType><<<unsigned((numElements + 255) / 256), 256>>>(c, numElements, key,
+                                                                               thrust::raw_pointer_cast(faces.data()));
+    cudaCheckError();
+    thrust::sort(thrust::device, faces.begin(), faces.end(), TriangleLess<KeyType>{});
+
+    thrust::device_vector<unsigned long long> bad(1, 0);
+    if (own > 0)
+        tetSplitFaceMaskKernel<KeyType><<<unsigned((own + 255) / 256), 256>>>(
+            c, first, own, key, thrust::raw_pointer_cast(edges.data()), edges.size(),
+            thrust::raw_pointer_cast(faces.data()), faces.size(), thrust::raw_pointer_cast(mask.data()),
+            thrust::raw_pointer_cast(bad.data()));
+    cudaCheckError();
+    long long shared = (long long)bad[0];
+    MPI_Allreduce(MPI_IN_PLACE, &shared, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if (shared)
+    {
+        if (domain.rank() == 0)
+            std::fprintf(stderr, "splitFaceMask: %lld split tet faces are shared by two local elements\n", shared);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
     return mask;

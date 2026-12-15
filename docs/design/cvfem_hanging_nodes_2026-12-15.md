@@ -99,7 +99,8 @@ Without the Rhie–Chow terms (plain edge averages) the pressure checkerboard is
 steady state does not exist on distorted meshes and the pressure drifts, on uniform meshes too.
 That is a property of the plain scheme, not of the hanging nodes.
 
-Max nodal error over all nodes, velocity / pressure, distorted meshes:
+Max nodal error over all nodes, velocity / pressure, distorted meshes, with the first wall treatment
+(`g` kept at the fixed nodes, see "Wall nodes" below):
 
 | Variant | n = 4 | n = 8 | n = 12 | Imbalance of a hanging node's own CV (n = 12) |
 |---|---|---|---|---|
@@ -120,6 +121,21 @@ Max nodal error over all nodes, velocity / pressure, distorted meshes:
 - The pressure errors are large on these coarse meshes for the uniform mesh as well: the
   nodal-gradient term at wall nodes (`D^T p` has no boundary faces) is the production scheme's.
 
+Wall nodes. The predictor adds `h g` only where the velocity is free (`Q`), but the Rhie–Chow flux
+of the projection took `g` back at every node, wall nodes included, where `u**` is prescribed and
+carries no pressure gradient. Taking it with `Q` there too, as the predictor does, is consistent, and
+it is what tets need: without it the tet scheme diverges, even on a uniform mesh and without
+advection. On hexes it lowers the velocity errors 1.5 to 1.8 times and the pressure errors 2.0 to 2.3
+times (DOF nodes, velocity / pressure):
+
+| Hex mesh | tied, `g` at walls | tied, `Q g` | tied+if, `Q g` | uniform, `Q g` |
+|---|---|---|---|---|
+| n = 4 | 5.056e-1 / 3.956 | 3.346e-1 / 2.005 | 3.413e-1 / 2.080 | 3.271e-1 / 2.111 |
+| n = 8 | 2.259e-1 / 1.556 | 1.265e-1 / 0.669 | 1.251e-1 / 0.702 | 1.341e-1 / 0.715 |
+
+`NavierStokes` uses `Q g` since this change (user decision, 2026-12-15), so the conforming cavity
+and channel results change too; the periodic TGV has no fixed nodes and does not.
+
 Implementation: `NavierStokes` takes the `HangingNodes` (last constructor argument). Its
 `DofSpace` ties the hanging nodes; separate kernels, launched only on hanging meshes, add the
 pieces to every face operator (stabilized flux, flux correction, `D_F`, advection, `D^T`, the
@@ -127,15 +143,17 @@ assembled K); the conforming path is untouched. On a hanging mesh the removed ro
 leave in `DofSpace::restrictMatrix`, the lift of prescribed velocities is the matrix-free
 `-nu P^T K P t`, the mass on the viscous diagonal is the lumped `P^T V`, and both systems use
 GMRES. `setBodyForce` adds `P^T (V f)` to the predictor. Driver `mars_amr_ns_hanging` runs the
-test above; `cvfem_hanging_ns_ref.py` gives its expected values (errors at the DOF nodes):
+test above; `cvfem_hanging_ns_ref.py` gives its expected values (errors at the DOF nodes,
+`Q g`):
 
-| Mesh | tied u / p | tied+if u / p |
-|---|---|---|
-| cube4 | 5.056288e-1 / 3.956120 | 5.108149e-1 / 3.755537 |
-| cube8 | 2.259008e-1 / 1.556403 | 2.232854e-1 / 1.563330 |
+| Mesh | tied u / p | tied+if u / p | uniform u / p |
+|---|---|---|---|
+| cube4 | 3.346484724e-1 / 2.004639088 | 3.413095375e-1 / 2.079768912 | 3.271268469e-1 / 2.111154690 |
+| cube8 | 1.265056718e-1 / 0.6692758783 | 1.251030812e-1 / 0.7022803099 | 1.340736102e-1 / 0.7147025449 |
 
-Daint job 5641672 (H100, `.review/cvfem-hanging-ns-20261215/check.py`): every value above and the
-uniform-mesh controls agree with the reference to all printed digits (10), as do the steps to the
+Daint job 5641672 (H100, `.review/cvfem-hanging-ns-20261215/check.py`), with `g` at the walls: the
+values of the reference with that treatment (5.108149338e-1 / 3.755536654 for cube4 tied+if, and so
+on) and the uniform-mesh controls agree to all printed digits (10), as do the steps to the
 steady state; cube8 gives the same on 1, 4 and 8 ranks, two refinement levels the same on 1 and 4
 ranks; continuity at most 8e-15 per unit volume; the assembled pressure operator equals the
 matrix-free one to 2e-15. The conforming lid-driven cavity gives the same kinetic energy as before
@@ -181,11 +199,34 @@ GPU result, job 5649142: the sine errors equal the all-node column to 7 digits, 
 for tet_cube8. Linear is exact to 8.1e-12, also after a second refinement (2883 tets, 264 hanging,
 1 and 4 ranks). The Galerkin tet run and the hex cases of the templated driver pass unchanged.
 
-Navier–Stokes on tets is not covered: `NavierStokes` is hex-only. With edge-average face values the
-tet pieces do not cancel (the values at `x` and `y` differ), so tet flow would need them.
+### Navier–Stokes on tets
+
+`NavierStokes<KeyType, RealType, TetTag>`: the kernels take the element as a parameter (`NsElement`:
+corners, SCS faces from L to R, the weights `grad N . A`, the pieces), the hex path is the same code.
+The tet element is the scalar one above, with its constant gradient as the compact face gradient and a
+quarter of the volume per node. Unlike the diffusion pieces, the flux pieces do not cancel: their face
+values at `x` and `y` differ. A split tet face therefore carries six pieces, one from each corner `x`
+to each midpoint `m` of its two edges in the face, of area `A_face/8` (the two polygons of each pair
+lie in the flat face and add up to it, checked to 6e-16), with the coarse gradient; `m`'s end lands
+on `x` and `y` with weight 1/2. The refiner records only split edges for tets, so a face of an own tet
+is split when its three edges are split and one of its four finer triangles is a face of a local
+element (`splitFaceMask`). Tets are limited to non-periodic 3D meshes for now.
+
+Reference, `cvfem_hanging_ns_ref.py --element tet` (errors at the DOF nodes, `Q g`; split faces 46 and
+244; continuity at most 1.3e-14):
+
+| Mesh | tied u / p | tied+if u / p | uniform u / p |
+|---|---|---|---|
+| tet_cube4 | 2.991104153e-1 / 1.784172099 | 2.740718454e-1 / 1.950522539 | 3.075080504e-1 / 1.771415906 |
+| tet_cube8 | 6.906794764e-2 / 0.3941505480 | 6.191012081e-2 / 0.4034297673 | 6.741627499e-2 / 0.3874871219 |
+
+The errors fall 4.3 to 4.8 times from n = 4 to 8, refined meshes as accurate as uniform ones. The pieces
+cut the mass imbalance of the hanging nodes' own control volumes 11x (4.2e-3 to 3.9e-4 at n = 8).
 
 ## Plan
 
 1. **Scalar CVFEM on Hex8 (GPU).** Done (job 5640478).
 2. **Navier–Stokes (Hex8).** Done (job 5641672).
 3. **Scalar CVFEM on Tet4 (GPU).** Done (job 5649142); constraint only, no pieces.
+4. **Navier–Stokes on Tet4, and `Q g` at the walls for both elements.** Implemented, reference above;
+   GPU validation pending.

@@ -1,4 +1,5 @@
-// Steady incompressible Navier-Stokes on red-refined Hex8 meshes with hanging nodes (fem/mars_navier_stokes.hpp).
+// Steady incompressible Navier-Stokes on red-refined Hex8 or Tet4 meshes with hanging nodes
+// (fem/mars_navier_stokes.hpp).
 //
 // The unit-cube flow u = curl(psi, 0, psi) / 4 with psi = sin^2(pi x) sin^2(pi y) sin^2(pi z), and
 // p = cos(pi x) cos(pi y) cos(pi z) / 2, held steady by its body force. u is divergence free and zero on the whole
@@ -8,6 +9,7 @@
 // leaves out the flux pieces of the split faces (hanging nodes still tied).
 //
 //   srun -n 4 ./mars_amr_ns_hanging --mesh=cube8_d15.mesh --levels=1
+//   srun -n 4 ./mars_amr_ns_hanging --element=tet --mesh=tet_cube8_d15.mesh --levels=1
 
 #include "backend/distributed/unstructured/domain.hpp"
 #include "backend/distributed/unstructured/amr/mars_amr.hpp"
@@ -118,19 +120,26 @@ struct WallsAndCorner
     }
 };
 
+template<int N>
+struct Corners
+{
+    const KeyType* c[N];
+};
+
 // 1 for elements whose centroid lies in (lo, hi)^3
-__global__ void boxKernel(HexCorners<KeyType> conn, size_t numElements, const double* x, const double* y,
-                          const double* z, double lo, double hi, double* indicator)
+template<int N>
+__global__ void boxKernel(Corners<N> conn, size_t numElements, const double* x, const double* y, const double* z,
+                          double lo, double hi, double* indicator)
 {
     const size_t e = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
     if (e >= numElements) return;
     double m[3] = {0, 0, 0};
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < N; ++i)
     {
         const KeyType s = conn.c[i][e];
-        m[0] += x[s] / 8;
-        m[1] += y[s] / 8;
-        m[2] += z[s] / 8;
+        m[0] += x[s] / N;
+        m[1] += y[s] / N;
+        m[2] += z[s] / N;
     }
     bool in = true;
     for (int d = 0; d < 3; ++d)
@@ -170,6 +179,7 @@ struct NodalError
 struct Options
 {
     std::string mesh;
+    bool tet      = false;
     int levels    = 1;
     double lo     = 0.25, hi = 0.75;
     double nu     = 0.1;
@@ -187,11 +197,13 @@ double globalMax(double local)
     return local;
 }
 
+template<class ElementTag>
 int run(const Options& opt, int rank)
 {
-    using Manager = amr::AmrManager<HexTag, KeyType, RealType>;
-    using Domain  = typename Manager::Domain;
-    using Solver  = NavierStokes<KeyType, RealType>;
+    constexpr int N = ElementTag::NodesPerElement;
+    using Manager   = amr::AmrManager<ElementTag, KeyType, RealType>;
+    using Domain    = typename Manager::Domain;
+    using Solver    = NavierStokes<KeyType, RealType, ElementTag>;
     using Vector  = cstone::DeviceVector<double>;
 
     typename Manager::Config config;
@@ -211,12 +223,12 @@ int run(const Options& opt, int rank)
         domain.cacheNodeCoordinates();
         const size_t numElements = domain.getElementCount();
         const auto& conn         = domain.getElementToNodeConnectivity();
-        HexCorners<KeyType> c;
+        Corners<N> c;
         [&]<std::size_t... I>(std::index_sequence<I...>) { ((c.c[I] = std::get<I>(conn).data()), ...); }
-        (std::make_index_sequence<8>{});
+        (std::make_index_sequence<N>{});
         Vector indicator(numElements > 0 ? numElements : 1, 0.0), field(domain.getNodeCount(), 0.0), next;
         if (numElements > 0)
-            boxKernel<<<unsigned((numElements + 255) / 256), 256>>>(c, numElements, domain.getNodeX().data(),
+            boxKernel<N><<<unsigned((numElements + 255) / 256), 256>>>(c, numElements, domain.getNodeX().data(),
                                                                     domain.getNodeY().data(), domain.getNodeZ().data(),
                                                                     opt.lo, opt.hi, indicator.data());
         cudaCheckError();
@@ -331,6 +343,8 @@ int main(int argc, char** argv)
         const std::string a = argv[i];
         auto value          = [&](const char* key) { return a.substr(std::string(key).size()); };
         if (a.rfind("--mesh=", 0) == 0) opt.mesh = value("--mesh=");
+        else if (a == "--element=hex") opt.tet = false;
+        else if (a == "--element=tet") opt.tet = true;
         else if (a.rfind("--levels=", 0) == 0) opt.levels = std::stoi(value("--levels="));
         else if (a.rfind("--box=", 0) == 0)
         {
@@ -352,16 +366,17 @@ int main(int argc, char** argv)
         !(opt.solverTol > 0) || opt.maxSteps <= 0 || !(opt.lo < opt.hi))
     {
         if (rank == 0)
-            std::fprintf(stderr, "usage: %s --mesh=FILE [--levels=N] [--box=lo,hi] [--nu=V] [--dt=T] [--tol=T] "
+            std::fprintf(stderr, "usage: %s --mesh=FILE [--element=hex|tet] [--levels=N] [--box=lo,hi] [--nu=V] "
+                                 "[--dt=T] [--tol=T] "
                                  "[--solver-tol=T] [--max-steps=N] [--bucket-size=N] [--no-interface]\n",
                          argv[0]);
         MPI_Finalize();
         return 2;
     }
     if (rank == 0)
-        std::printf("[amr-ns] mesh=%s levels=%d box=(%g,%g) nu=%g dt=%g interface=%d\n", opt.mesh.c_str(), opt.levels,
-                    opt.lo, opt.hi, opt.nu, opt.dt, int(opt.interface));
-    const int status = run(opt, rank);
+        std::printf("[amr-ns] mesh=%s element=%s levels=%d box=(%g,%g) nu=%g dt=%g interface=%d\n", opt.mesh.c_str(),
+                    opt.tet ? "tet" : "hex", opt.levels, opt.lo, opt.hi, opt.nu, opt.dt, int(opt.interface));
+    const int status = opt.tet ? run<TetTag>(opt, rank) : run<HexTag>(opt, rank);
     MPI_Finalize();
     return status;
 }

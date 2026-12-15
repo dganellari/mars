@@ -1,5 +1,5 @@
-"""Incompressible Navier-Stokes with vertex-centred CVFEM on hexahedra with hanging nodes: reference
-for fem/mars_navier_stokes.hpp on red-refined meshes.
+"""Incompressible Navier-Stokes with vertex-centred CVFEM on hexahedra or tetrahedra with hanging nodes:
+reference for fem/mars_navier_stokes.hpp on red-refined meshes.
 
 The scheme is NavierStokes's with BDF1 (h = dt / rho, rho = 1):
   predictor   u*  = u + dt M^-1 [ N(F) + P^T (V f) ] + dt Q M^-1 D^T p
@@ -7,9 +7,11 @@ The scheme is NavierStokes's with BDF1 (h = dt / rho, rho = 1):
   projection  K phi = -D_F F** / dt,  F** = F(u**, p)              (p = 0 at the origin)
   corrector   F = F** - h (grad phi . A),  u = u** + h Q M^-1 D^T phi,  p += phi
 with the Rhie-Chow face flux F = A.(u_L + u_R)/2 - h [ (grad p . A) + A.(g_L + g_R)/2 ],
-g = M^-1 D^T p, (D^T p)_L = (D^T p)_R += (p_L - p_R)/2 A, and the skew-symmetric advection N
-(L gets -F q_R/2, R gets +F q_L/2). The faces are the 12 SCS per hex and, with interface
-fluxes, the 12 pieces of each coarse/fine face (cvfem_hanging_ref.py). Tied: hanging values
+g = Q M^-1 D^T p (0 where u is prescribed, as in the predictor), (D^T p)_L = (D^T p)_R += (p_L - p_R)/2 A,
+and the skew-symmetric advection N
+(L gets -F q_R/2, R gets +F q_L/2). The faces are the 12 SCS per hex (6 per tet) and, with
+interface fluxes, the pieces of each coarse/fine face (cvfem_hanging_ref.py, cvfem_hanging_tet_ref.py).
+On tets the diffusion pieces cancel after P^T, but the face values of the flux do not. Tied: hanging values
 come from their parents (u = P u_r) and rows are summed with P^T; free: hanging nodes are
 unknowns. Without the Rhie-Chow terms the pressure checkerboard is free and the pressure drifts.
 
@@ -26,6 +28,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cvfem_hanging_ref as ref  # noqa: E402
+import cvfem_hanging_tet_ref as tet  # noqa: E402
 
 PI = np.pi
 
@@ -132,8 +135,10 @@ class Ops:
         return self.scatter(t, t, 3)
 
     def g(self, p):
-        """M^-1 D^T p at the DOFs, prolonged"""
-        return self.P @ ((self.P.T @ self.dT(p)) / self.M[:, None])
+        """Q M^-1 D^T p at the DOFs, prolonged; Q zeroes it where u is prescribed (the boundary here)"""
+        gd = (self.P.T @ self.dT(p)) / self.M[:, None]
+        gd[self.mesh.boundary[self.reg]] = 0
+        return self.P @ gd
 
     def compact(self, p):
         """(grad p . A) per face with the element gradient"""
@@ -217,14 +222,16 @@ def main():
     ap.add_argument('--steps', type=int, default=5000)
     ap.add_argument('--tol', type=float, default=1e-11)
     ap.add_argument('--uniform', action='store_true', help='no refinement (control)')
+    ap.add_argument('--element', choices=['hex', 'tet'], default='hex')
     a = ap.parse_args()
     print(f'forcing vs finite differences: {check_forcing():.2e}')
     box = (2.0, 1.0) if a.uniform else (0.25, 0.75)
     for n in a.n:
-        mesh = ref.Mesh(n, box, True, a.distort)
+        mesh = ref.Mesh(n, box, True, a.distort) if a.element == 'hex' else tet.Mesh(n, box, a.distort)
         for v in a.variants:
             r, *_ = run(mesh, v, a.nu, a.dt, a.steps, a.tol)
-            print(f'n={n:2d} {v:8s} nodes={len(mesh.id)} hanging={len(mesh.links)} steps={r["steps"]} '
+            print(f'n={n:2d} {v:8s} nodes={len(mesh.id)} hanging={len(mesh.links)} split={len(getattr(mesh, "split", []))} '
+                  f'steps={r["steps"]} '
                   f'change={r["change"]:.1e} u_err={r["u_err"]:.9e} p_err={r["p_err"]:.9e} '
                   f'u_err_all={r["u_err_all"]:.4e} p_err_all={r["p_err_all"]:.4e} '
                   f'continuity={r["mass"]:.1e} mass_fine_cv={r["mass_fine_cv"]:.1e}')
