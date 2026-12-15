@@ -169,12 +169,17 @@ regular nodes the distorted mesh gives 7.87e-2 / 2.80e-2, about twice the unifor
 
 GPU: `mars_amr_cvfem_hanging --element=tet` (median-dual element, tied hanging nodes, no pieces).
 `--check-scs` compares its area vectors with `precomputeTetAreaVectors` and K with the P1 stiffness.
-Expected on `tests/amr/data/cvfem_hanging/tet_cube{4,8}_d15.mesh`, max over regular nodes:
+On `tests/amr/data/cvfem_hanging/tet_cube{4,8}_d15.mesh` the driver reports the max error over all
+nodes, hanging ones included. On these meshes it is at a hanging node.
 
-| Mesh | Elements | DOFs | Hanging | linear | sine |
-|---|---|---|---|---|---|
-| tet_cube4 | 650 | 141 | 69 | < 1e-10 | 7.873767e-2 |
-| tet_cube8 | 5305 | 939 | 361 | < 1e-10 | 2.796376e-2 |
+| Mesh | Elements | DOFs | Hanging | linear | sine, all nodes | sine, regular nodes |
+|---|---|---|---|---|---|---|
+| tet_cube4 | 650 | 141 | 69 | < 1e-10 | 1.377300e-1 | 7.873767e-2 |
+| tet_cube8 | 5305 | 939 | 361 | < 1e-10 | 6.566660e-2 | 2.796376e-2 |
+
+GPU result, job 5649142: the sine errors equal the all-node column to 7 digits, on 1, 4 and 8 ranks
+for tet_cube8. Linear is exact to 8.1e-12, also after a second refinement (2883 tets, 264 hanging,
+1 and 4 ranks). The Galerkin tet run and the hex cases of the templated driver pass unchanged.
 
 Navier–Stokes on tets is not covered: `NavierStokes` is hex-only. With edge-average face values the
 tet pieces do not cancel (the values at `x` and `y` differ), so tet flow would need them.
@@ -183,4 +188,4 @@ tet pieces do not cancel (the values at `x` and `y` differ), so tet flow would n
 
 1. **Scalar CVFEM on Hex8 (GPU).** Done (job 5640478).
 2. **Navier–Stokes (Hex8).** Done (job 5641672).
-3. **Tet4 scalar CVFEM.** Implemented (constraint only); GPU validation pending.
+3. **Scalar CVFEM on Tet4 (GPU).** Done (job 5649142); constraint only, no pieces.
