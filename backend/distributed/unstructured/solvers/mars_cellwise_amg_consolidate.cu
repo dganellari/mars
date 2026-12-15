@@ -13,11 +13,16 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <cmath>
+#include <algorithm>
 #include <vector>
 #ifdef BP3_CONSOLIDATE_CUDA
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
+#include <thrust/reduce.h>
+#include <thrust/functional.h>
 // Hypre 2.33 declares this accessor in its C++ utilities header alongside unrelated
 // vendor-solver headers. Keep the exact declaration without requiring those SDKs.
 extern "C++" cudaStream_t hypre_DeviceDataComputeStream(hypre_DeviceData* data);
@@ -79,6 +84,7 @@ template<class T> struct Buffer {
 };
 
 #include "mars_cellwise_root_exchange.hpp"
+#include "mars_cellwise_root_geometric.hpp"
 
 #ifdef BP3_CONSOLIDATE_CUDA
 __host__ __device__
@@ -201,6 +207,7 @@ struct State {
     std::unique_ptr<NodeExchange> node_exchange;
     const bool whole;
     const int cycles_per_call;
+    std::unique_ptr<RootGeometricLevel> geometric;
     hypre_ParCSRMatrix* source = nullptr; // Borrowed until the parent is destroyed.
     hypre_ParCSRMatrix* matrix = nullptr;
     hypre_ParVector* rhs = nullptr;
@@ -316,8 +323,15 @@ struct State {
             hypre(HYPRE_BoomerAMGSetMaxLevels(solver,25-level));
             hypre(HYPRE_BoomerAMGSetTol(solver,0));
             hypre(HYPRE_BoomerAMGSetMaxIter(solver,cycles_per_call));
-            hypre(original_setup()(solver,reinterpret_cast<HYPRE_ParCSRMatrix>(matrix),
-                                  reinterpret_cast<HYPRE_ParVector>(rhs),reinterpret_cast<HYPRE_ParVector>(solution)));
+            if (whole && std::getenv("BP3_ROOT_EXTRA_LEVEL")) {
+                check(std::strcmp(std::getenv("BP3_ROOT_EXTRA_LEVEL"),"1")==0, "invalid BP3_ROOT_EXTRA_LEVEL");
+                geometric=std::make_unique<RootGeometricLevel>(matrix,counts,offsets);
+            }
+            auto* amg_matrix=geometric ? geometric->coarse : matrix;
+            auto* amg_rhs=geometric ? geometric->bc : rhs;
+            auto* amg_x=geometric ? geometric->xc : solution;
+            hypre(original_setup()(solver,reinterpret_cast<HYPRE_ParCSRMatrix>(amg_matrix),
+                                  reinterpret_cast<HYPRE_ParVector>(amg_rhs),reinterpret_cast<HYPRE_ParVector>(amg_x)));
         }
         if (whole) {
             // direct: one message per rank on device buffers. host: the same through pinned
@@ -406,7 +420,8 @@ struct State {
         if (rank==0) {
             // A complete root solve keeps all its cycles between one gather and scatter.
             hypre(hypre_ParVectorSetConstantValues(solution,0));
-            hypre(HYPRE_BoomerAMGSolve(solver,reinterpret_cast<HYPRE_ParCSRMatrix>(matrix),
+            if (geometric) geometric->apply(solver,rhs,solution);
+            else hypre(HYPRE_BoomerAMGSolve(solver,reinterpret_cast<HYPRE_ParCSRMatrix>(matrix),
                                      reinterpret_cast<HYPRE_ParVector>(rhs),reinterpret_cast<HYPRE_ParVector>(solution)));
             sync();
         }
@@ -434,9 +449,17 @@ struct State {
         for (auto& r:scatter) mpi(MPI_Request_free(&r));
         node_exchange.reset();
         if (solver) hypre(original_destroy()(solver));
+        geometric.reset();
         hypre(hypre_ParVectorDestroy(rhs)); hypre(hypre_ParVectorDestroy(solution));
         hypre(hypre_ParCSRMatrixDestroy(matrix));
         if (comm!=MPI_COMM_NULL) mpi(MPI_Comm_free(&comm));
+        if (!rank && whole && !audit.calls.empty()) {
+            const int count=int(audit.calls.size());
+            double gather_s=0, root_s=0, scatter_s=0;
+            for (const auto& t : audit.calls) { gather_s+=t[0]; root_s+=t[1]; scatter_s+=t[2]; }
+            std::printf("BP3 root timing calls=%d mean_ms %.7f %.7f %.7f\n",count,
+                        1e3*gather_s/count,1e3*root_s/count,1e3*scatter_s/count);
+        }
         ++audit.destroyed;
     }
 };

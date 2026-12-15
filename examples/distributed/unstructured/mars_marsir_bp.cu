@@ -135,6 +135,7 @@
 #include "backend/distributed/unstructured/solvers/mars_cellwise_pmg.hpp"
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 #include "backend/distributed/unstructured/marsir/mars_marsir_pmg.hpp"
+#include "backend/distributed/unstructured/marsir/mars_marsir_fcg.hpp"
 #endif
 #include "backend/distributed/unstructured/solvers/mars_cellwise_lines.hpp"
 #include "backend/distributed/unstructured/marsir/mars_marsir_lines.hpp"
@@ -147,6 +148,9 @@
 #ifdef MARS_ENABLE_HYPRE
 #include "backend/distributed/unstructured/solvers/mars_cellwise_amg.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cellwise_h_coarse.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include "backend/distributed/unstructured/marsir/mars_marsir_h_levels.hpp"
+#endif
 namespace bp3_h = mars::cellwise::h_coarse;
 #ifdef MARS_BP3_HCOARSE_CHECK
 #include "check.hpp"
@@ -955,7 +959,8 @@ struct Options {
     bool rotate = false, mg = false, amg = false, amg_print = false, profile = false, p1_matrix_free = false;
     bool domain = false;         // --mesh through ElementDomain instead of the Morton chunks
     bool p1_assembled = false;   // set from the others after parsing
-    bool pmg_ptx = false;
+    bool fcg_ptx = false, h_ptx = false, stage_history = false;
+    bool pmg_ptx = false, pmg_two_step = false, pmg_fused_restrict = false, pmg_masked_residual = false;
     bool lines_ptx = false;      // --smoother lines with the MARSIR-generated passes
     std::string lines_update = "full";   // --lines-update full|requested
     std::string lines_residual = "full";   // --lines-residual full|summed
@@ -1304,6 +1309,14 @@ int run(const Options& o)
         };
     }
     std::unique_ptr<cellwise::P1Amg> amg;
+    bp3_h::Kernels* h_kernels = nullptr;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    std::unique_ptr<marsir::HLevelPtx> h_gen;
+    if (o.h_ptx) {
+        h_gen = std::make_unique<marsir::HLevelPtx>(o.ptx_dir);
+        h_kernels = h_gen.get();
+    }
+#endif
     std::unique_ptr<bp3_h::Hierarchy> hmg;
     auto coarse = [&](const double* in, double* out) {
         bp3_phase::entry_wait();
@@ -1365,7 +1378,8 @@ int run(const Options& o)
                                              d_gid, o.pre, o.post, o.coarse, MPI_COMM_WORLD, stream, interval);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
             if (o.pmg_ptx) {
-                generated_stages = std::make_unique<marsir::GalerkinPmgPtx>(o.ptx_dir, topo, level_apply);
+                generated_stages = std::make_unique<marsir::GalerkinPmgPtx>(o.ptx_dir, topo, level_apply,
+                    o.pmg_two_step, o.pmg_fused_restrict, stream, o.pmg_masked_residual);
                 mg->set_kernels(generated_stages.get());
             }
 #endif
@@ -1492,7 +1506,7 @@ int run(const Options& o)
             const cellwise::AmgSettings settings{
                 o.amg_theta, o.amg_agg, o.amg_coarse_size, o.amg_print, o.consolidate_rows};
             if (o.h_levels)
-                hmg = std::make_unique<bp3_h::Hierarchy>(dec, topo, h1, apply1, o.h_levels, o.amg_cycles, settings, stream, bottom_gather);
+                hmg = std::make_unique<bp3_h::Hierarchy>(dec, topo, h1, apply1, o.h_levels, o.amg_cycles, settings, stream, bottom_gather, h_kernels);
             else
                 amg = std::make_unique<cellwise::P1Amg>(topo, apply1, h1, MPI_COMM_WORLD, stream, o.amg_cycles, settings, bottom_gather);
             BP_CK(cudaStreamSynchronize(stream));
@@ -1515,6 +1529,13 @@ int run(const Options& o)
     }
 
     cellwise::FcgReduction red(MPI_COMM_WORLD);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    std::unique_ptr<marsir::FcgPtx> fcg_gen;
+    if (o.fcg_ptx) {
+        fcg_gen = std::make_unique<marsir::FcgPtx>(o.ptx_dir, P, E);
+        red.stages = fcg_gen.get();
+    }
+#endif
     auto solve = [&](const auto& pc) {
         return cellwise::fcg(apply, pc, raw(b), raw(x), N, raw(r), raw(q), raw(z), raw(pdir), red, o.tol, o.maxit,
                              stream);
@@ -1548,6 +1569,12 @@ int run(const Options& o)
 #endif
     for (int k = 0; k < o.solves; ++k) {
         const bool last = k + 1 == o.solves;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        if (fcg_gen) fcg_gen->calls = 0;
+#ifdef MARS_ENABLE_HYPRE
+        if (h_gen) h_gen->matrices = h_gen->restrictions = h_gen->prolongations = h_gen->residuals = h_gen->smoothers = 0;
+#endif
+#endif
         coarse_s = 0.0;   // of the last solve
         if (last) {
             if (mg) mg->reset_launches();
@@ -1567,7 +1594,7 @@ int run(const Options& o)
                                 raw(rx), m, raw(rr), raw(rq), raw(rz), raw(rp), red, o.tol, o.maxit, stream);
         else
 #endif
-            res = o.mg ? solve(cellwise::CyclePrecond<decltype(cycle)>{cycle, N}) : solve(precond);
+            res = o.mg ? solve(cellwise::CyclePrecond<decltype(cycle)>{cycle, N, red.stages}) : solve(precond);
         BP_CK(cudaEventRecord(t1, stream));
         BP_CK(cudaEventSynchronize(t1));
         const double wall_ms = std::chrono::duration<double, std::milli>(
@@ -1809,15 +1836,28 @@ int run(const Options& o)
                    (long long)rows, rows_ms, rows / (rows_ms * 1e6));
         printf("  FCG + %s: %d iterations, sqrt(<r,z>/<r0,z0>) = %.3e, true assembled residual %.3e\n",
                o.mg ? "V-cycle" : "DSS-Jacobi", res.iterations, res.relative, true_rel);
+        if (o.stage_history) {
+            printf("  FCG history:");
+            for (double v : res.history) printf(" %.17g",v);
+            printf("\n");
+        }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        if (fcg_gen) printf("  generated FCG stages: %lld\n", fcg_gen->calls);
+#ifdef MARS_ENABLE_HYPRE
+        if (h_gen) printf("  generated h stages: matrix %lld restrict %lld prolong %lld residual %lld smooth %lld\n",
+                          h_gen->matrices,h_gen->restrictions,h_gen->prolongations,h_gen->residuals,h_gen->smoothers);
+#endif
+#endif
         if (mg) {
-            // Rank 0's launches in the last solve. FCG and the geometric levels have no generated form yet.
+            // Rank 0's launches in the last solve.
             const cellwise::VcycleLaunches& l = mg->launches();
+            printf("  p3 two-step launches %lld; fused restrictions %lld\n", l.two_step, l.fused_restrictions);
             printf("  last-solve launches: smoother generated %lld hand %lld lines %lld; transfer generated %lld hand "
-                   "%lld; residual generated %lld hand %lld; AMG gather generated %lld hand %lld; FCG hand; geometric "
+                   "%lld; residual generated %lld hand %lld; AMG gather generated %lld hand %lld; FCG %s; geometric "
                    "levels %s\n",
                    l.smoother_generated, l.smoother_hand, l.smoother_lines, l.transfer_generated, l.transfer_hand,
                    l.residual_generated, l.residual_hand, amg_gather_generated, amg_gather_hand,
-                   o.h_levels ? "hand" : "none");
+                   o.fcg_ptx ? "generated" : "hand", o.h_ptx ? "generated" : o.h_levels ? "hand" : "none");
         }
         if (!converged) printf("  FCG did not reach tol %.1e in %d iterations\n", o.tol, o.maxit);
         printf("  backward error %.3e = ||b - A x|| / (||A|| ||x|| + ||b||); ||A|| %.6e (%d power steps), ||x|| %.6e, "
@@ -1924,6 +1964,24 @@ int main(int argc, char** argv)
             continue;
         }
 #endif
+        if (!strcmp(argv[i], "--fcg-ptx") || !strcmp(argv[i], "--h-ptx") || !strcmp(argv[i], "--stage-history")) {
+            if (!strcmp(argv[i], "--fcg-ptx")) o.fcg_ptx = true;
+            if (!strcmp(argv[i], "--h-ptx")) o.h_ptx = true;
+            if (!strcmp(argv[i], "--stage-history")) o.stage_history = true;
+            --i;
+            continue;
+        }
+        if (!strcmp(argv[i], "--pmg-two-step") || !strcmp(argv[i], "--pmg-fused-restrict")) {
+            if (!strcmp(argv[i], "--pmg-two-step")) o.pmg_two_step = true;
+            else o.pmg_fused_restrict = true;
+            --i;
+            continue;
+        }
+        if (!strcmp(argv[i], "--pmg-masked-residual")) {
+            o.pmg_masked_residual = true;
+            --i;
+            continue;
+        }
         if (!strcmp(argv[i], "--pmg-ptx")) {
             o.pmg_ptx = true;
             --i;
@@ -2076,6 +2134,18 @@ int main(int argc, char** argv)
     if (!error && o.cheb_interval != "mars" && o.cheb_interval != "mfem") error = "--cheb-interval is mars or mfem";
     if (!error && o.smoother != "jacobi" && o.smoother != "lines") error = "--smoother is jacobi or lines";
     if (!error && o.power_steps < 0) error = "--power-steps must not be negative";
+    if (!error && o.fcg_ptx && (o.spec != "bp3" || !o.mg || (o.p != 3 && o.p != 7)))
+        error = "--fcg-ptx needs a degree-three or degree-seven cell-wise multigrid solve";
+    if (!error && o.h_ptx && (!h_configuration(o) || o.h_levels <= 0))
+        error = "--h-ptx needs explicit geometric levels in an AMG multigrid solve";
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    if (!error && (o.h_ptx || o.fcg_ptx)) error = "--h-ptx and --fcg-ptx require CUDA";
+#endif
+    if (!error && o.pmg_masked_residual && (!o.pmg_ptx || o.pre == 0 || o.pmg_fused_restrict))
+        error = "--pmg-masked-residual needs --pmg-ptx, pre-smoothing and separate restriction";
+    if (!error && (o.pmg_two_step || o.pmg_fused_restrict) &&
+        (!o.pmg_ptx || o.p != 3 || o.smoother != "jacobi" || o.pre != 2 || o.post != 2))
+        error = "the p3 stages require --pmg-ptx at p=3 with two pre/post Chebyshev steps";
     if (!error && o.pmg_ptx && (!o.mg || o.p == 1)) error = "--pmg-ptx requires polynomial multigrid at p=3 or p=7";
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     if (!error && o.pmg_ptx) error = "--pmg-ptx requires the CUDA PMG module";
@@ -2134,7 +2204,7 @@ int main(int argc, char** argv)
     if (error) {
         if (rank == 0)
             fprintf(stderr, "%s\nusage: %s --ptx-dir <dir> --spec bp1|bp3|bp1_tri|bp3_tri --p 1|3|7 [--ne N] [--deform a] [--stretch s] [--tol t] [--true-tol t] "
-                            "[--h-levels -1|0|1|2|3] [--maxit k] [--gate relative|backward] [--backward-tol t] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--amg-dss-ptx file] [--pmg-ptx] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
+                            "[--h-levels -1|0|1|2|3] [--maxit k] [--gate relative|backward] [--backward-tol t] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--amg-dss-ptx file] [--pmg-ptx [--pmg-two-step] [--pmg-fused-restrict|--pmg-masked-residual]] [--fcg-ptx] [--h-ptx] [--stage-history] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
         MPI_Finalize();
         return 1;
     }

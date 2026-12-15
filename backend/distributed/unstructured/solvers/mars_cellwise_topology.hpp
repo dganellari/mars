@@ -1222,6 +1222,22 @@ __global__ void summed_unpack_kernel(const double* __restrict__ in, const long l
 // start() sends the local copies the peers need, the caller runs the elements that read
 // no ghost copies, finish() waits and files the received copies into the ghost blocks.
 // Device buffers throughout: GPU-aware MPI (on Cray MPICH, MPICH_GPU_SUPPORT_ENABLED=1).
+// Send the small messages from mapped pinned memory and larger ones from device
+// memory. The existing peer offsets and the order of the copies stay unchanged.
+__global__ void pack_mixed_halo(const double* b,const double* q,const long long* ids,long long n,
+                                const unsigned char* mapped,double* device,double* host)
+{
+    const long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<n) (mapped[i] ? host : device)[i]=q ? b[ids[i]]-q[ids[i]] : b[ids[i]];
+}
+
+__global__ void unpack_mixed_halo(const double* device,const double* host,const unsigned char* mapped,
+                                  const long long* ids,long long n,double* ghost)
+{
+    const long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<n) ghost[ids[i]]=(mapped[i] ? host : device)[i];
+}
+
 class UnstructuredHalo {
 public:
     UnstructuredHalo(const UnstructuredTopology& T, const unsigned long long* d_gid, const int* d_owner,
@@ -1321,9 +1337,37 @@ public:
         send_total_ = send_total;
         recv_total_ = recv_total;
         check_order(sgid, snode, rgid, rnode, rank);
+        const char* mode = std::getenv("BP3_EARLY_SMOOTH");
+        if (active() && mode && mode[0] == '1' && !mode[1]) {
+            MARS_CELLWISE_CK(cudaEventCreateWithFlags(&packed_, cudaEventDisableTiming));
+            MARS_CELLWISE_CK(cudaEventCreateWithFlags(&unpacked_, cudaEventDisableTiming));
+            report_degree_ = rank == 0 ? p : 0;
+            profile_ = std::getenv("BP3_HALO_PROFILE") != nullptr;
+            if (const char* limit=std::getenv("BP3_HALO_BYTES")) {
+                cutoff_=std::atoi(limit);
+                bind_halo();
+            }
+        }
     }
     ~UnstructuredHalo()
     {
+        if (packed_) {
+            if (report_degree_ && early_passes_)
+                std::printf("BP3 early smoother p=%d passes=%lld\n", report_degree_, early_passes_);
+            if (profile_ && early_passes_) report_times();
+            if (cutoff_>=0) {
+                if (has_unpack_) MARS_CELLWISE_CK(cudaEventSynchronize(unpacked_));
+                for (auto& req : inbound_) MARS_CELLWISE_MPI(MPI_Request_free(&req));
+                for (auto& req : outbound_) MARS_CELLWISE_MPI(MPI_Request_free(&req));
+                if (report_degree_ && early_passes_)
+                    std::printf("BP3 persistent p=%d cutoff=%d mapped=%lld total=%lld passes=%lld\n",
+                                report_degree_,cutoff_,send_plan_.mapped,send_total_,early_passes_);
+                send_plan_.close();
+                recv_plan_.close();
+            }
+            MARS_CELLWISE_CK(cudaEventDestroy(unpacked_));
+            MARS_CELLWISE_CK(cudaEventDestroy(packed_));
+        }
         cudaFree(send_);
         cudaFree(recv_);
         cudaFree(ghost_);
@@ -1348,13 +1392,53 @@ public:
         if (ghost_values_ > 0) MARS_CELLWISE_CK(cudaMemsetAsync(ghost_, byte, ghost_values_ * sizeof(double), stream));
     }
 
+    bool early_smooth() const { return packed_ != nullptr; }
+
+    template<class Launch>
+    int smooth_interior(const double* b, const double* q, cudaStream_t stream, Launch&& launch)
+    {
+        using namespace halo_detail;
+        const double t0=profile_ ? MPI_Wtime() : 0.;
+        if (!send_plan_.mapped) pack(b,q,stream);
+        else {
+            pack_mixed_halo<<<blocks(send_total_),kThreads,0,stream>>>(b,q,raw(send_index_),send_total_,
+                                                                      send_plan_.mask,send_,send_plan_.device);
+            MARS_CELLWISE_CK(cudaGetLastError());
+        }
+        MARS_CELLWISE_CK(cudaEventRecord(packed_, stream));
+        const int first = launch(interior_, nullptr, 0);
+        if (has_unpack_) MARS_CELLWISE_CK(cudaEventSynchronize(unpacked_));
+        if (cutoff_<0) post_receives(recv_);
+        else start_bound(inbound_);
+        const double t1=profile_ ? MPI_Wtime() : 0.;
+        // The pack event also makes writes to mapped host memory visible to MPI.
+        MARS_CELLWISE_CK(cudaEventSynchronize(packed_));
+        const double t2=profile_ ? MPI_Wtime() : 0.;
+        if (cutoff_<0) post_sends(send_);
+        else start_bound(outbound_);
+        const double t3=profile_ ? MPI_Wtime() : 0.;
+        ++early_passes_;
+        if (cutoff_<0) finish(stream);
+        else {
+            wait_bound(inbound_);
+            unpack(stream);
+        }
+        const double t4=profile_ ? MPI_Wtime() : 0.;
+        const int second=launch(boundary_,ghost_,first);
+        // Send completion can overlap boundary work. The next pack must wait for it.
+        if (cutoff_>=0) wait_bound(outbound_);
+        if (profile_) {
+            const double t5=MPI_Wtime();
+            const double elapsed[]={t1-t0,t2-t1,t3-t2,t4-t3,t5-t4,t5-t0};
+            for (int i=0;i<6;++i) seconds_[i]+=elapsed[i];
+        }
+        return first+second;
+    }
+
     // Sends b - q (b when q is null) at the copies the peers need.
     void start(const double* b, const double* q, cudaStream_t stream)
     {
-        using namespace halo_detail;
-        if (send_total_ > 0)
-            pack_kernel<<<blocks(send_total_), kThreads, 0, stream>>>(b, q, raw(send_index_), send_total_, send_);
-        MARS_CELLWISE_CK(cudaGetLastError());
+        pack(b, q, stream);
         MARS_CELLWISE_CK(cudaStreamSynchronize(stream));   // MPI reads send_ next
         post(send_, recv_);
     }
@@ -1362,12 +1446,107 @@ public:
     {
         using namespace halo_detail;
         MARS_CELLWISE_MPI(MPI_Waitall((int)requests_.size(), requests_.data(), MPI_STATUSES_IGNORE));
-        if (recv_total_ > 0)
+        unpack(stream,false);
+    }
+private:
+    void unpack(cudaStream_t stream,bool use_plan=true)
+    {
+        using namespace halo_detail;
+        if (use_plan && recv_plan_.mapped)
+            unpack_mixed_halo<<<blocks(recv_total_),kThreads,0,stream>>>(recv_,recv_plan_.device,recv_plan_.mask,
+                                                                       raw(recv_index_),recv_total_,ghost_);
+        else if (recv_total_ > 0)
             unpack_kernel<<<blocks(recv_total_), kThreads, 0, stream>>>(recv_, raw(recv_index_), recv_total_, ghost_);
         MARS_CELLWISE_CK(cudaGetLastError());
+        if (unpacked_ && recv_total_) {
+            MARS_CELLWISE_CK(cudaEventRecord(unpacked_, stream));
+            has_unpack_ = true;
+        }
     }
 
 private:
+    cudaEvent_t packed_ = nullptr, unpacked_ = nullptr;
+    bool has_unpack_ = false;
+    int report_degree_ = 0;
+    long long early_passes_ = 0;
+    int cutoff_=-1;
+    bool profile_=false;
+    double seconds_[6]={};
+    std::vector<MPI_Request> inbound_,outbound_;
+    struct Plan {
+        double *host=nullptr, *device=nullptr;
+        unsigned char* mask=nullptr;
+        long long mapped=0;
+        double* message(double* direct,long long n,long long start,long long count,int limit)
+        {
+            if (count>limit/8) return direct+start;
+            if (!host) {
+                MARS_CELLWISE_CK(cudaHostAlloc(&host,n*sizeof(double),cudaHostAllocMapped));
+                MARS_CELLWISE_CK(cudaHostGetDevicePointer(&device,host,0));
+                MARS_CELLWISE_CK(cudaMalloc(&mask,n));
+                MARS_CELLWISE_CK(cudaMemset(mask,0,n));
+            }
+            MARS_CELLWISE_CK(cudaMemset(mask+start,1,count));
+            mapped+=count;
+            return host+start;
+        }
+        void close()
+        {
+            if (mask) MARS_CELLWISE_CK(cudaFree(mask));
+            if (host) MARS_CELLWISE_CK(cudaFreeHost(host));
+        }
+    } send_plan_,recv_plan_;
+    void bind_halo()
+    {
+        inbound_.reserve(peers_.size());
+        outbound_.reserve(peers_.size());
+        for (const auto& peer : peers_) {
+            if (peer.recv_count) {
+                auto* buf=recv_plan_.message(recv_,recv_total_,peer.recv_offset,peer.recv_count,cutoff_);
+                inbound_.emplace_back();
+                MARS_CELLWISE_MPI(MPI_Recv_init(buf,int(peer.recv_count),MPI_DOUBLE,peer.rank,kTag,comm_,&inbound_.back()));
+            }
+            if (peer.send_count) {
+                auto* buf=send_plan_.message(send_,send_total_,peer.send_offset,peer.send_count,cutoff_);
+                outbound_.emplace_back();
+                MARS_CELLWISE_MPI(MPI_Send_init(buf,int(peer.send_count),MPI_DOUBLE,peer.rank,kTag,comm_,&outbound_.back()));
+            }
+        }
+        MARS_CELLWISE_CK(cudaStreamSynchronize(nullptr));
+    }
+    static void start_bound(std::vector<MPI_Request>& req)
+    {
+        if (!req.empty()) MARS_CELLWISE_MPI(MPI_Startall(int(req.size()),req.data()));
+    }
+    static void wait_bound(std::vector<MPI_Request>& req)
+    {
+        if (!req.empty()) MARS_CELLWISE_MPI(MPI_Waitall(int(req.size()),req.data(),MPI_STATUSES_IGNORE));
+    }
+    void report_times()
+    {
+        // Host intervals include progress and late peers. Different ranks can maximize each one.
+        double peak[6],sum[6];
+        int size=0;
+        MARS_CELLWISE_MPI(MPI_Comm_size(comm_,&size));
+        MARS_CELLWISE_MPI(MPI_Reduce(seconds_,peak,6,MPI_DOUBLE,MPI_MAX,0,comm_));
+        MARS_CELLWISE_MPI(MPI_Reduce(seconds_,sum,6,MPI_DOUBLE,MPI_SUM,0,comm_));
+        if (!report_degree_) return;
+        for (int k=0;k<2;++k) {
+            double* t=k ? peak : sum;
+            double us=1e6/(early_passes_*(k ? 1.0 : size));
+            std::printf("BP3 halo p=%d send=%lld samples=%lld %s_us %.5f %.5f %.5f %.5f %.5f %.5f\n",
+                        report_degree_,send_total_,early_passes_,k ? "peak" : "mean",t[0]*us,t[1]*us,
+                        t[2]*us,t[3]*us,t[4]*us,t[5]*us);
+        }
+    }
+
+    void pack(const double* b, const double* q, cudaStream_t stream)
+    {
+        using namespace halo_detail;
+        if (send_total_ > 0)
+            pack_kernel<<<blocks(send_total_), kThreads, 0, stream>>>(b, q, raw(send_index_), send_total_, send_);
+        MARS_CELLWISE_CK(cudaGetLastError());
+    }
     friend class RequestedHalo;
     friend class SummedHalo;
     struct Peer {
@@ -1379,6 +1558,13 @@ private:
     template <typename T>
     void post(const T* send, T* recv)
     {
+        post_receives(recv);
+        post_sends(send);
+    }
+
+    template <typename T>
+    void post_receives(T* recv)
+    {
         const MPI_Datatype type = halo_detail::mpi_type<T>();
         requests_.clear();
         for (const Peer& p : peers_)
@@ -1387,6 +1573,12 @@ private:
                 MARS_CELLWISE_MPI(MPI_Irecv(recv + p.recv_offset, (int)p.recv_count, type, p.rank, kTag, comm_,
                                             &requests_.back()));
             }
+    }
+
+    template <typename T>
+    void post_sends(const T* send)
+    {
+        const MPI_Datatype type = halo_detail::mpi_type<T>();
         for (const Peer& p : peers_)
             if (p.send_count > 0) {
                 requests_.emplace_back();
@@ -1808,6 +2000,15 @@ int run_unstructured_pass(Halo* halo, long long local, const double* b, const do
     const int first = launch(halo->interior(), nullptr, 0);
     halo->finish(stream);
     return first + launch(halo->boundary(), halo->ghost(), first);
+}
+
+template<class Launch>
+int run_smoother_pass(bool generated, UnstructuredHalo* halo, long long local, const double* b, const double* q,
+                      cudaStream_t stream, Launch&& launch)
+{
+    if (generated && halo && halo->early_smooth())
+        return halo->smooth_interior(b, q, stream, launch);
+    return run_unstructured_pass(halo, local, b, q, stream, launch);
 }
 
 // out = DSS(in) on every local copy of degree P. `halo` (of the same degree) is null on
