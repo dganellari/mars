@@ -277,9 +277,12 @@ class HypreAmgPcgSolver
 public:
     // envPrefix selects the environment overrides of the AMG settings, e.g. MARS_PAMG_STRONG.
     // maxLevels is the hierarchy depth unless <envPrefix>_MAX_LEVELS overrides it.
-    explicit HypreAmgPcgSolver(std::string envPrefix, int maxLevels = 25)
+    // gmres: GMRES instead of PCG, for matrices that are not symmetric (CVFEM on distorted hexes);
+    // restart length <envPrefix>_KDIM, default 50.
+    explicit HypreAmgPcgSolver(std::string envPrefix, int maxLevels = 25, bool gmres = false)
         : envPrefix_(std::move(envPrefix))
         , maxLevels_(maxLevels)
+        , gmres_(gmres)
     {
     }
     HypreAmgPcgSolver(const HypreAmgPcgSolver&)            = delete;
@@ -326,18 +329,36 @@ public:
         HYPRE_BoomerAMGSetMaxIter(amg_, 1);
         HYPRE_BoomerAMGSetPrintLevel(amg_, envInt("PRINT", 0));
 
-        HYPRE_ParCSRPCGCreate(comm_, &pcg_);
-        HYPRE_PCGSetTol(pcg_, tolerance);
-        HYPRE_PCGSetAbsoluteTol(pcg_, 0.0);
-        HYPRE_PCGSetTwoNorm(pcg_, 1); // ||r|| <= tol ||b||
-        HYPRE_PCGSetMaxIter(pcg_, maxIter);
-        HYPRE_PCGSetLogging(pcg_, 1);
-        HYPRE_PCGSetPrintLevel(pcg_, 0);
-        HYPRE_PCGSetPrecond(pcg_, reinterpret_cast<HYPRE_PtrToSolverFcn>(HYPRE_BoomerAMGSolve),
-                            reinterpret_cast<HYPRE_PtrToSolverFcn>(HYPRE_BoomerAMGSetup), amg_);
-        trace("PCG + BoomerAMG setup");
-        HYPRE_Int error = HYPRE_ParCSRPCGSetup(pcg_, matrix(), f_, u_);
-        hypreCheck(comm_, error == 0 && HYPRE_GetError() == 0, "PCG/BoomerAMG setup failed");
+        HYPRE_Int error = 0;
+        if (gmres_)
+        {
+            HYPRE_ParCSRGMRESCreate(comm_, &pcg_);
+            HYPRE_GMRESSetKDim(pcg_, envInt("KDIM", 50));
+            HYPRE_GMRESSetTol(pcg_, tolerance); // ||r|| <= tol ||b||
+            HYPRE_GMRESSetAbsoluteTol(pcg_, 0.0);
+            HYPRE_GMRESSetMaxIter(pcg_, maxIter);
+            HYPRE_GMRESSetLogging(pcg_, 1);
+            HYPRE_GMRESSetPrintLevel(pcg_, 0);
+            HYPRE_GMRESSetPrecond(pcg_, reinterpret_cast<HYPRE_PtrToSolverFcn>(HYPRE_BoomerAMGSolve),
+                                  reinterpret_cast<HYPRE_PtrToSolverFcn>(HYPRE_BoomerAMGSetup), amg_);
+            trace("GMRES + BoomerAMG setup");
+            error = HYPRE_ParCSRGMRESSetup(pcg_, matrix(), f_, u_);
+        }
+        else
+        {
+            HYPRE_ParCSRPCGCreate(comm_, &pcg_);
+            HYPRE_PCGSetTol(pcg_, tolerance);
+            HYPRE_PCGSetAbsoluteTol(pcg_, 0.0);
+            HYPRE_PCGSetTwoNorm(pcg_, 1); // ||r|| <= tol ||b||
+            HYPRE_PCGSetMaxIter(pcg_, maxIter);
+            HYPRE_PCGSetLogging(pcg_, 1);
+            HYPRE_PCGSetPrintLevel(pcg_, 0);
+            HYPRE_PCGSetPrecond(pcg_, reinterpret_cast<HYPRE_PtrToSolverFcn>(HYPRE_BoomerAMGSolve),
+                                reinterpret_cast<HYPRE_PtrToSolverFcn>(HYPRE_BoomerAMGSetup), amg_);
+            trace("PCG + BoomerAMG setup");
+            error = HYPRE_ParCSRPCGSetup(pcg_, matrix(), f_, u_);
+        }
+        hypreCheck(comm_, error == 0 && HYPRE_GetError() == 0, "Krylov/BoomerAMG setup failed");
         trace("setup done");
     }
 
@@ -361,14 +382,24 @@ public:
         if (useInitialGuess) copyIn(u, u_);
         else HYPRE_ParVectorSetConstantValues(u_, 0.0);
         trace("solve");
-        HYPRE_Int error = HYPRE_ParCSRPCGSolve(pcg_, matrix(), f_, u_);
+        HYPRE_Int error = gmres_ ? HYPRE_ParCSRGMRESSolve(pcg_, matrix(), f_, u_)
+                                 : HYPRE_ParCSRPCGSolve(pcg_, matrix(), f_, u_);
         trace("solve done");
         HYPRE_Int iterations = 0, converged = 0;
-        HYPRE_PCGGetNumIterations(pcg_, &iterations);
-        HYPRE_PCGGetConverged(pcg_, &converged);
-        HYPRE_PCGGetFinalRelativeResidualNorm(pcg_, &lastRelativeResidual_);
+        if (gmres_)
+        {
+            HYPRE_GMRESGetNumIterations(pcg_, &iterations);
+            HYPRE_GMRESGetConverged(pcg_, &converged);
+            HYPRE_GMRESGetFinalRelativeResidualNorm(pcg_, &lastRelativeResidual_);
+        }
+        else
+        {
+            HYPRE_PCGGetNumIterations(pcg_, &iterations);
+            HYPRE_PCGGetConverged(pcg_, &converged);
+            HYPRE_PCGGetFinalRelativeResidualNorm(pcg_, &lastRelativeResidual_);
+        }
         lastIterations_ = int(iterations);
-        hypreCheck(comm_, (error & ~HYPRE_ERROR_CONV) == 0, "PCG solve failed");
+        hypreCheck(comm_, (error & ~HYPRE_ERROR_CONV) == 0, "Krylov solve failed");
         HYPRE_ClearAllErrors();
         copyOut(u_, u);
         return converged ? int(iterations) : -2;
@@ -427,7 +458,7 @@ private:
 
     void destroy()
     {
-        if (pcg_) HYPRE_ParCSRPCGDestroy(pcg_);
+        if (pcg_) gmres_ ? HYPRE_ParCSRGMRESDestroy(pcg_) : HYPRE_ParCSRPCGDestroy(pcg_);
         if (amg_) HYPRE_BoomerAMGDestroy(amg_);
         if (f_) HYPRE_ParVectorDestroy(f_);
         if (u_) HYPRE_ParVectorDestroy(u_);
@@ -438,6 +469,7 @@ private:
 
     std::string envPrefix_;
     int maxLevels_;
+    bool gmres_;
     MPI_Comm comm_                = MPI_COMM_WORLD;
     HYPRE_Int rows_               = 0;
     HYPRE_BigInt partitioning_[2] = {0, 0};

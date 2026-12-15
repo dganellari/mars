@@ -65,7 +65,13 @@ class Mesh:
         self.n, self.shifted, self.distort = n, shifted, distort
         L = 2 * n                                    # fine lattice: coarse vertices at even indices
         self.h = 1.0 / L
-        refined = {c for c in itertools.product(range(n), repeat=3) if all(box[0] <= c[k] < box[1] for k in range(3))}
+        if isinstance(box[0], float):
+            # by the physical centroid of the coarse cell, as the GPU driver marks
+            def centroid(c):
+                return np.mean([self.coarse_vertex(tuple(2 * c[k] + 2 * b[k] for k in range(3))) for b in CORNERS], axis=0)
+            refined = {c for c in itertools.product(range(n), repeat=3) if all(box[0] < x < box[1] for x in centroid(c))}
+        else:
+            refined = {c for c in itertools.product(range(n), repeat=3) if all(box[0] <= c[k] < box[1] for k in range(3))}
         self.cells = []                              # (origin on the lattice, size in lattice units, coarse index)
         for c in itertools.product(range(n), repeat=3):
             o = tuple(2 * c[k] for k in range(3))
@@ -93,9 +99,12 @@ class Mesh:
 
     def coarse_vertex(self, p):
         x = np.array(p, float) * self.h
+        # Vanishes on the cube's faces, so they stay planar (the GPU driver finds them by coordinate).
         a = self.distort
-        s3 = np.sin(np.pi * x[0]) * np.sin(np.pi * x[1]) * np.sin(np.pi * x[2])
-        return x + a * s3 * np.array([1.0, 0.7, -0.5]) + a * 0.5 * np.array([x[1] * x[2], 0.0, x[0] ** 2]) * (x[0] - 0.5)
+        s = np.sin(np.pi * x)
+        s2 = np.sin(2 * np.pi * x)
+        return x + a * s[0] * s[1] * s[2] * np.array([1.0, 0.7, -0.5]) + \
+            0.5 * a * np.array([s2[1] * s[0] * s[2], s[0] * s2[2] * s[1], s2[0] * s[1] * s[2]])
 
     def _hanging(self):
         """Nodes inside a face or edge of a coarse cell: their parents and weights."""
@@ -277,7 +286,50 @@ def patch_residual(mesh, variant, side='coarse'):
     return np.abs(rr[~mesh.boundary[reg]]).max()
 
 
+MARS_TO_PY = [0, 1, 3, 2, 4, 5, 7, 6]   # MARS/MFEM Hex8 corner -> CORNERS index
+
+
+def write_mfem(mesh, path):
+    """The coarse mesh (before refinement) in MFEM's text format, Hex8 in MARS/MFEM corner order."""
+    n = mesh.n
+    vid = {}
+    verts = []
+    for c in itertools.product(range(n + 1), repeat=3):
+        vid[c] = len(verts)
+        verts.append(mesh.coarse_vertex(tuple(2 * k for k in c)))
+    lines = ['MFEM mesh v1.0', '', 'dimension', '3', '', 'elements', str(n ** 3)]
+    for c in itertools.product(range(n), repeat=3):
+        ids = [vid[tuple(c[k] + CORNERS[MARS_TO_PY[m]][k] for k in range(3))] for m in range(8)]
+        lines.append('1 5 ' + ' '.join(map(str, ids)))
+    lines += ['', 'boundary', '0', '', 'vertices', str(len(verts)), '3']
+    lines += ['%.17g %.17g %.17g' % tuple(v) for v in verts]
+    open(path, 'w').write('\n'.join(lines) + '\n')
+
+
+def gpu_reference(n, distort, path):
+    """Expected values of mars_amr_cvfem_hanging on the mesh written to path: n^3 hexes, one refinement of
+    the cells whose centroid lies in (1/4, 3/4)^3."""
+    m = Mesh(n, (0.25, 0.75), True, distort)
+    write_mfem(m, path)
+    lin = lambda p: 1.0 + 2.0 * p[0] + 3.0 * p[1] - p[2]
+    sine = lambda p: np.sin(np.pi * p[0]) * np.sin(np.pi * p[1]) * np.sin(np.pi * p[2])
+    zero = lambda p: 0.0
+    f = lambda p: 3 * np.pi ** 2 * sine(p)
+    elements = len(m.cells)
+    print('mesh %s: n=%d distort=%g elements=%d (refined %d) nodes=%d hanging=%d'
+          % (path, n, distort, elements, len(m.refined), len(m.id), len(m.links)))
+    for v in ('tied', 'tied+if'):
+        el = np.abs(solve(m, v, lin, zero)[0] - np.array([lin(p) for p in m.pts])).max()
+        es = np.abs(solve(m, v, sine, f)[0] - np.array([sine(p) for p in m.pts])).max()
+        print('  %-8s linear max %.6e  sine max %.6e' % (v, el, es))
+
+
 def main():
+    if '--gpu-reference' in sys.argv:
+        i = sys.argv.index('--gpu-reference')
+        n, distort, path = int(sys.argv[i + 1]), float(sys.argv[i + 2]), sys.argv[i + 3]
+        gpu_reference(n, distort, path)
+        return
     shifted = '--centres' not in sys.argv
     distort = 0.15 if '--distort' in sys.argv else 0.0
     side = next((a.split('=')[1] for a in sys.argv if a.startswith('--grad=')), 'coarse')

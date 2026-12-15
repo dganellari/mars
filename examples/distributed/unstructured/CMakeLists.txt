@@ -338,6 +338,11 @@ if(MARS_ENABLE_HYPRE)
     add_executable(mars_amr_galerkin mars_amr_galerkin.cu)
     target_link_libraries(mars_amr_galerkin PRIVATE mars)
     install(TARGETS mars_amr_galerkin RUNTIME DESTINATION bin/examples)
+
+    # CVFEM diffusion on the same meshes: tied hanging nodes plus the flux pieces of split faces, GMRES + BoomerAMG.
+    add_executable(mars_amr_cvfem_hanging mars_amr_cvfem_hanging.cu)
+    target_link_libraries(mars_amr_cvfem_hanging PRIVATE mars)
+    install(TARGETS mars_amr_cvfem_hanging RUNTIME DESTINATION bin/examples)
 endif()
 
 # Development drivers, not part of the v0.1 docs, so off by default (-DMARS_ENABLE_DEV_EXAMPLES=ON).
