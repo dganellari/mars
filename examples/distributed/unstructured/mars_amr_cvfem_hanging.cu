@@ -1,25 +1,29 @@
-// CVFEM diffusion -lap u = f on red-refined Hex8 meshes with hanging nodes.
+// CVFEM diffusion -lap u = f on red-refined Hex8 or Tet4 meshes with hanging nodes.
 //
 // The hanging nodes are tied to the corners of the coarse edge or face they lie on (HangingNodes, DofSpace:
-// P^T K P), and each coarse face that meets four finer hexes gets the flux on the pieces where a coarse control
-// volume touches a fine one (fem/mars_cvfem_hanging_element.hpp). The CVFEM matrix is not symmetric on distorted
-// hexes, so GMRES with BoomerAMG solves it.
+// P^T K P). On hexes each coarse face that meets four finer hexes also gets the flux on the pieces where a coarse
+// control volume touches a fine one (fem/mars_cvfem_hanging_element.hpp); on tets those fluxes cancel in the tied
+// system, so the constraint is all (docs/design/cvfem_hanging_tet_ref.py). The CVFEM matrix is not symmetric on
+// distorted hexes, so GMRES with BoomerAMG solves it.
 //
 //   --problem=linear  u = 1 + 2x + 3y - z, f = 0: the discrete solution is exact at every node, hanging ones
 //                     included. Without the face pieces (--no-interface) it is not on a distorted mesh.
 //   --problem=sine    u = sin(pi x) sin(pi y) sin(pi z), f = 3 pi^2 u: the nodal error.
 // Each level refines the elements whose centroid lies in (lo, hi)^3 (--box=lo,hi, default 0.25,0.75).
-// --check-scs compares the 12 sub-control-surface fluxes with the production CVFEM kernel's
-// (mars_cvfem_hex_kernel.hpp) on every own element. docs/design/cvfem_hanging_ref.py gives the expected values
-// for the meshes in tests/amr/data/cvfem_hanging.
+// --check-scs compares the sub-control surfaces with the production CVFEM kernels' (hex: the 12 fluxes of
+// mars_cvfem_hex_kernel.hpp; tet: the 6 area vectors of mars_cvfem_tet_area.hpp and K against the P1 stiffness)
+// on every own element. docs/design/cvfem_hanging_ref.py (hex) and cvfem_hanging_tet_ref.py (tet) give the
+// expected values for the meshes in tests/amr/data/cvfem_hanging.
 //
 //   srun -n 4 ./mars_amr_cvfem_hanging --mesh=cube8_d15.mesh --problem=linear --levels=1
+//   srun -n 4 ./mars_amr_cvfem_hanging --element=tet --mesh=tet_cube8_d15.mesh --problem=sine --levels=1
 
 #include "backend/distributed/unstructured/domain.hpp"
 #include "backend/distributed/unstructured/amr/mars_amr.hpp"
 #include "backend/distributed/unstructured/fem/mars_dof_space.hpp"
 #include "backend/distributed/unstructured/fem/mars_cvfem_hanging.hpp"
 #include "backend/distributed/unstructured/fem/mars_cvfem_hex_kernel.hpp"
+#include "backend/distributed/unstructured/fem/mars_cvfem_tet_area.hpp"
 #include "backend/distributed/unstructured/solvers/mars_hypre_amg_pcg_solver.hpp"
 #include "backend/distributed/unstructured/utils/mars_gpu_reduce.hpp"
 
@@ -60,6 +64,7 @@ struct Problem
 struct Options
 {
     std::string mesh;
+    bool tet = false;
     Problem problem;
     int levels      = 1;
     double lo = 0.25, hi = 0.75;
@@ -70,22 +75,37 @@ struct Options
     bool checkScs   = false;
 };
 
+template<int N>
+struct Corners
+{
+    const KeyType* c[N];
+};
+
+template<int N, class Connectivity>
+Corners<N> cornersOf(const Connectivity& conn)
+{
+    Corners<N> c;
+    [&]<std::size_t... I>(std::index_sequence<I...>) { ((c.c[I] = std::get<I>(conn).data()), ...); }
+    (std::make_index_sequence<N>{});
+    return c;
+}
+
 // Every corner pair of the own elements as (row << 32 | col), then the diagonal of every slot.
-__global__ void patternKernel(HexCorners<KeyType> conn, size_t first, size_t own, size_t numSlots,
-                              unsigned long long* keys)
+template<int N>
+__global__ void patternKernel(Corners<N> conn, size_t first, size_t own, size_t numSlots, unsigned long long* keys)
 {
     const size_t t = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
     if (t < own)
     {
         const size_t e = first + t;
-        for (int i = 0; i < 8; ++i)
-            for (int j = 0; j < 8; ++j)
-                keys[(t * 8 + i) * 8 + j] = (unsigned long long)conn.c[i][e] << 32 | (unsigned long long)conn.c[j][e];
+        for (int i = 0; i < N; ++i)
+            for (int j = 0; j < N; ++j)
+                keys[(t * N + i) * N + j] = (unsigned long long)conn.c[i][e] << 32 | (unsigned long long)conn.c[j][e];
     }
     else if (t < own + numSlots)
     {
         const unsigned long long s = t - own;
-        keys[own * 64 + s]         = s << 32 | s;
+        keys[own * N * N + s]      = s << 32 | s;
     }
 }
 
@@ -98,10 +118,11 @@ struct PatternRow
     __host__ __device__ unsigned long long operator()(long long r) const { return (unsigned long long)r << 32; }
 };
 
-__device__ inline void cornersOf(const HexCorners<KeyType>& conn, size_t e, const double* x, const double* y,
-                                 const double* z, int (&n)[8], double (&X)[8][3])
+template<int N>
+__device__ inline void nodesOf(const Corners<N>& conn, size_t e, const double* x, const double* y, const double* z,
+                               int (&n)[N], double (&X)[N][3])
 {
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < N; ++i)
     {
         n[i]    = int(conn.c[i][e]);
         X[i][0] = x[n[i]];
@@ -111,21 +132,23 @@ __device__ inline void cornersOf(const HexCorners<KeyType>& conn, size_t e, cons
 }
 
 // Element flux operator and load f(x_i) V_i of the own elements, added into the slot CSR and load vector
-__global__ void assembleKernel(HexCorners<KeyType> conn, size_t first, size_t own, const double* x, const double* y,
+template<int N>
+__global__ void assembleKernel(Corners<N> conn, size_t first, size_t own, const double* x, const double* y,
                                const double* z, const uint8_t* splitFaces, Problem p, const int* rowPtr,
                                const int* cols, double* values, double* load)
 {
     const size_t t = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
     if (t >= own) return;
     const size_t e = first + t;
-    int n[8];
-    double X[8][3], K[8][8], V[8];
-    cornersOf(conn, e, x, y, z, n, X);
-    cvfem_hex::diffusion(X, splitFaces ? splitFaces[e] : 0u, K, V);
-    for (int i = 0; i < 8; ++i)
+    int n[N];
+    double X[N][3], K[N][N], V[N];
+    nodesOf(conn, e, x, y, z, n, X);
+    if constexpr (N == 8) cvfem_hex::diffusion(X, splitFaces ? splitFaces[e] : 0u, K, V);
+    else cvfem_tet::diffusion(X, K, V);
+    for (int i = 0; i < N; ++i)
     {
         atomicAdd(&load[n[i]], p.f(X[i][0], X[i][1], X[i][2]) * V[i]);
-        for (int j = 0; j < 8; ++j)
+        for (int j = 0; j < N; ++j)
         {
             int lo = rowPtr[n[i]], hi = rowPtr[n[i] + 1];
             while (lo < hi) // sorted columns
@@ -141,14 +164,14 @@ __global__ void assembleKernel(HexCorners<KeyType> conn, size_t first, size_t ow
 
 // The 12 sub-control-surface fluxes of the production kernel against cvfem_hex::diffusion without split faces:
 // the largest difference of each own element relative to its largest entry.
-__global__ void checkScsKernel(HexCorners<KeyType> conn, size_t first, size_t own, const double* x, const double* y,
+__global__ void checkScsKernel(Corners<8> conn, size_t first, size_t own, const double* x, const double* y,
                                const double* z, double* rel)
 {
     const size_t t = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
     if (t >= own) return;
     int n[8];
     double X[8][3], K[8][8], V[8], P[8][8] = {};
-    cornersOf(conn, first + t, x, y, z, n, X);
+    nodesOf(conn, first + t, x, y, z, n, X);
     cvfem_hex::diffusion(X, 0u, K, V);
     for (int ip = 0; ip < 12; ++ip)
     {
@@ -173,19 +196,54 @@ __global__ void checkScsKernel(HexCorners<KeyType> conn, size_t first, size_t ow
     rel[t] = diff / scale;
 }
 
+// The 6 area vectors of cvfem_tet against the production ones (area[d][t * 6 + ip]), and its K against the P1
+// stiffness vol grad N_i . grad N_j: the larger relative difference of each own element.
+__global__ void checkTetKernel(Corners<4> conn, size_t first, size_t own, const double* x, const double* y,
+                               const double* z, const double* ax, const double* ay, const double* az, double* rel)
+{
+    const size_t t = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
+    if (t >= own) return;
+    int n[4];
+    double X[4][3], K[4][4], V[4], g[4][3];
+    nodesOf(conn, first + t, x, y, z, n, X);
+    cvfem_tet::diffusion(X, K, V);
+    const double vol = cvfem_tet::gradients(X, g);
+    double diffA = 0, scaleA = 0, diffK = 0, scaleK = 0;
+    for (int ip = 0; ip < 6; ++ip)
+    {
+        double A[3];
+        cvfem_tet::scsArea(X, ip, A);
+        const double ref[3] = {ax[t * 6 + ip], ay[t * 6 + ip], az[t * 6 + ip]};
+        for (int d = 0; d < 3; ++d)
+        {
+            diffA  = fmax(diffA, fabs(A[d] - ref[d]));
+            scaleA = fmax(scaleA, fabs(ref[d]));
+        }
+    }
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+        {
+            const double p1 = vol * (g[i][0] * g[j][0] + g[i][1] * g[j][1] + g[i][2] * g[j][2]);
+            diffK  = fmax(diffK, fabs(K[i][j] - p1));
+            scaleK = fmax(scaleK, fabs(p1));
+        }
+    rel[t] = fmax(diffA / scaleA, diffK / scaleK);
+}
+
 // 1 for elements whose centroid lies in (lo, hi)^3
-__global__ void boxKernel(HexCorners<KeyType> conn, size_t numElements, const double* x, const double* y,
-                          const double* z, double lo, double hi, double* indicator)
+template<int N>
+__global__ void boxKernel(Corners<N> conn, size_t numElements, const double* x, const double* y, const double* z,
+                          double lo, double hi, double* indicator)
 {
     const size_t e = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
     if (e >= numElements) return;
     double m[3] = {0, 0, 0};
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < N; ++i)
     {
         const KeyType s = conn.c[i][e];
-        m[0] += x[s] / 8;
-        m[1] += y[s] / 8;
-        m[2] += z[s] / 8;
+        m[0] += x[s] / N;
+        m[1] += y[s] / N;
+        m[2] += z[s] / N;
     }
     bool in = true;
     for (int d = 0; d < 3; ++d)
@@ -220,9 +278,11 @@ struct NodalError
     }
 };
 
+template<typename ElementTag>
 int run(const Options& opt, int rank)
 {
-    using Manager    = amr::AmrManager<HexTag, KeyType, RealType>;
+    constexpr int N  = ElementTag::NodesPerElement;
+    using Manager    = amr::AmrManager<ElementTag, KeyType, RealType>;
     using Domain     = typename Manager::Domain;
     using Space      = DofSpace<KeyType, RealType, Domain>;
     using Vector     = cstone::DeviceVector<double>;
@@ -248,15 +308,24 @@ int run(const Options& opt, int rank)
         const size_t n = domain.getNodeCount(), numElements = domain.getElementCount();
         const size_t first = domain.startIndex(), own = domain.localElementCount();
         const double *x = domain.getNodeX().data(), *y = domain.getNodeY().data(), *z = domain.getNodeZ().data();
-        const auto& conn = domain.getElementToNodeConnectivity();
-        HexCorners<KeyType> c;
-        [&]<std::size_t... I>(std::index_sequence<I...>) { ((c.c[I] = std::get<I>(conn).data()), ...); }
-        (std::make_index_sequence<8>{});
+        const Corners<N> c = cornersOf<N>(domain.getElementToNodeConnectivity());
 
         if (opt.checkScs && own > 0)
         {
             Vector rel(own);
-            checkScsKernel<<<unsigned((own + 255) / 256), 256>>>(c, first, own, x, y, z, rel.data());
+            if constexpr (N == 8)
+                checkScsKernel<<<unsigned((own + 255) / 256), 256>>>(c, first, own, x, y, z, rel.data());
+            else
+            {
+                Vector area[3];
+                for (auto& a : area)
+                    a.resize(6 * own);
+                precomputeTetAreaVectors<KeyType, double>(c.c[0] + first, c.c[1] + first, c.c[2] + first,
+                                                          c.c[3] + first, own, x, y, z, area[0].data(), area[1].data(),
+                                                          area[2].data());
+                checkTetKernel<<<unsigned((own + 255) / 256), 256>>>(c, first, own, x, y, z, area[0].data(),
+                                                                     area[1].data(), area[2].data(), rel.data());
+            }
             cudaCheckError();
             double worst = mars::reduce(thrust::device_pointer_cast(rel.data()),
                                         thrust::device_pointer_cast(rel.data()) + own, 0.0, thrust::maximum<double>());
@@ -266,11 +335,18 @@ int run(const Options& opt, int rank)
         }
 
         auto hanging = std::make_unique<HangingNodes<KeyType, RealType>>(domain);
-        thrust::device_vector<uint8_t> splitFaces = splitFaceMask(domain);
-        long long numSplit = numElements ? mars::transformReduce(splitFaces.begin(), splitFaces.end(), PopCount{}, 0LL,
-                                                                 thrust::plus<long long>())
-                                         : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &numSplit, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        // Split faces get flux pieces on hexes only
+        thrust::device_vector<uint8_t> splitFaces;
+        long long numSplit = 0;
+        if constexpr (N == 8)
+        {
+            splitFaces = splitFaceMask(domain);
+            numSplit   = numElements ? mars::transformReduce(splitFaces.begin(), splitFaces.end(), PopCount{}, 0LL,
+                                                             thrust::plus<long long>())
+                                     : 0;
+            MPI_Allreduce(MPI_IN_PLACE, &numSplit, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        }
+        const bool pieces = N == 8 && opt.interface;
         Space space(domain, nullptr, hanging.get());
         const uint8_t* isDof = space.isDof();
 
@@ -299,9 +375,10 @@ int run(const Options& opt, int rank)
                           dofRow.begin(), [=] __host__ __device__(size_t s) { return isDof[s] ? idx[s] : -1; });
 
         // Slot CSR over the own elements. The split-face pieces stay inside the coarse element's rows and columns.
-        const size_t numKeys = own * 64 + n;
+        const size_t numKeys = own * N * N + n;
         thrust::device_vector<unsigned long long> keys(numKeys);
-        patternKernel<<<unsigned((own + n + 255) / 256), 256>>>(c, first, own, n, thrust::raw_pointer_cast(keys.data()));
+        patternKernel<N><<<unsigned((own + n + 255) / 256), 256>>>(c, first, own, n,
+                                                                   thrust::raw_pointer_cast(keys.data()));
         cudaCheckError();
         thrust::sort(thrust::device, keys.begin(), keys.end());
         const size_t nnz = thrust::unique(thrust::device, keys.begin(), keys.end()) - keys.begin();
@@ -311,9 +388,9 @@ int run(const Options& opt, int rank)
         thrust::lower_bound(thrust::device, keys.begin(), keys.begin() + nnz, rowKeys, rowKeys + n + 1, rowPtr.begin());
         thrust::device_vector<double> values(nnz, 0.0);
         Vector load(n, 0.0);
-        const uint8_t* split = opt.interface ? thrust::raw_pointer_cast(splitFaces.data()) : nullptr;
+        const uint8_t* split = pieces ? thrust::raw_pointer_cast(splitFaces.data()) : nullptr;
         if (own > 0)
-            assembleKernel<<<unsigned((own + 255) / 256), 256>>>(c, first, own, x, y, z, split, p,
+            assembleKernel<N><<<unsigned((own + 255) / 256), 256>>>(c, first, own, x, y, z, split, p,
                                                                   thrust::raw_pointer_cast(rowPtr.data()),
                                                                   thrust::raw_pointer_cast(cols.data()),
                                                                   thrust::raw_pointer_cast(values.data()), load.data());
@@ -399,15 +476,15 @@ int run(const Options& opt, int rank)
             std::printf("[amr-cvfem] level=%d elements=%lld dofs=%lld hanging=%lld split_faces=%lld interface=%d "
                         "iterations=%d relres=%.3e max=%.6e\n",
                         level, elements, space.numDofs(), hanging->globalCount(), numSplit,
-                        int(opt.interface), iterations, solver.lastRelativeResidual(), maxErr);
+                        int(pieces), iterations, solver.lastRelativeResidual(), maxErr);
             std::fflush(stdout);
         }
 
         if (level == opt.levels) break;
         Vector indicator(numElements > 0 ? numElements : 1, 0.0);
         if (numElements > 0)
-            boxKernel<<<unsigned((numElements + 255) / 256), 256>>>(c, numElements, x, y, z, opt.lo, opt.hi,
-                                                                    indicator.data());
+            boxKernel<N><<<unsigned((numElements + 255) / 256), 256>>>(c, numElements, x, y, z, opt.lo, opt.hi,
+                                                                       indicator.data());
         cudaCheckError();
         Vector next;
         amr.adaptMesh(indicator.data(), u.data(), next);
@@ -433,6 +510,8 @@ int main(int argc, char** argv)
         const std::string a = argv[i];
         auto value          = [&](const char* key) { return a.substr(std::string(key).size()); };
         if (a.rfind("--mesh=", 0) == 0) opt.mesh = value("--mesh=");
+        else if (a == "--element=hex") opt.tet = false;
+        else if (a == "--element=tet") opt.tet = true;
         else if (a == "--problem=linear") opt.problem.linear = true;
         else if (a == "--problem=sine") opt.problem.linear = false;
         else if (a.rfind("--levels=", 0) == 0) opt.levels = std::stoi(value("--levels="));
@@ -453,16 +532,18 @@ int main(int argc, char** argv)
     if (bad || opt.mesh.empty() || opt.levels < 0 || !(opt.tol > 0) || opt.maxIter <= 0 || !(opt.lo < opt.hi))
     {
         if (rank == 0)
-            std::fprintf(stderr, "usage: %s --mesh=FILE [--problem=linear|sine] [--levels=N] [--box=lo,hi] [--tol=T] "
-                                 "[--max-iter=N] [--bucket-size=N] [--no-interface] [--check-scs]\n",
+            std::fprintf(stderr, "usage: %s --mesh=FILE [--element=hex|tet] [--problem=linear|sine] [--levels=N] "
+                                 "[--box=lo,hi] [--tol=T] [--max-iter=N] [--bucket-size=N] [--no-interface] "
+                                 "[--check-scs]\n",
                          argv[0]);
         MPI_Finalize();
         return 2;
     }
     if (rank == 0)
-        std::printf("[amr-cvfem] mesh=%s problem=%s levels=%d box=(%g,%g) interface=%d\n", opt.mesh.c_str(),
-                    opt.problem.linear ? "linear" : "sine", opt.levels, opt.lo, opt.hi, int(opt.interface));
-    const int status = run(opt, rank);
+        std::printf("[amr-cvfem] mesh=%s element=%s problem=%s levels=%d box=(%g,%g) interface=%d\n", opt.mesh.c_str(),
+                    opt.tet ? "tet" : "hex", opt.problem.linear ? "linear" : "sine", opt.levels, opt.lo, opt.hi,
+                    int(opt.interface && !opt.tet));
+    const int status = opt.tet ? run<TetTag>(opt, rank) : run<HexTag>(opt, rank);
     MPI_Finalize();
     return status;
 }

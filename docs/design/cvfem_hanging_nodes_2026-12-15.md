@@ -134,9 +134,46 @@ test above; `cvfem_hanging_ns_ref.py` gives its expected values (errors at the D
 | cube4 | 5.056288e-1 / 3.956120 | 5.108149e-1 / 3.755537 |
 | cube8 | 2.259008e-1 / 1.556403 | 2.232854e-1 / 1.563330 |
 
+## Tet4
+
+`docs/design/cvfem_hanging_tet_ref.py`: the unit cube in 6 Kuhn tets per cell, the coarse tets whose
+centroid lies in the middle half split with MARS's red refinement (`core/mars_tet_red.hpp`,
+octahedron cut along 02-13), the same distortion. Hanging nodes are edge midpoints only. The
+element is MARS's median dual (`fem/mars_cvfem_tet_area.hpp`); on a linear tet its flux form equals
+the P1 stiffness (3e-16).
+
+On a coarse face against four fine triangles, corner `x` meets the midpoint `m` of edge `xy` in two
+pieces: `m`'s part of the corner triangle (`|face|/12`) and half of its part of the middle triangle
+(`|face|/24`). From `y` to `m` the pieces have the same total area, `|face|/8`, and the coarse tet's
+gradient is constant. Folding `m`'s row into `x` and `y` with weight 1/2 therefore cancels the pieces
+exactly: `|P^T (K_if - K) P| / |P^T K P| = 4e-16`, and `tied` = `tied+if` for any field. Tets need
+the constraint only, no split faces. With the fine tets' gradients the pieces no longer cancel but
+change the error by less than 0.5%.
+
+| Variant | Patch residual | Max nodal error n = 4 / 8 (distorted, all nodes) |
+|---|---|---|
+| free | 1.5e-1 | 8.62e-1 / 3.57e-1 |
+| free+if | 4.0e-15 | 4.53e-1 / 1.27e-1 |
+| tied = tied+if | 2.7e-15 | 1.38e-1 / 6.57e-2 |
+
+The tied errors converge at second order (n = 8 to 12: 2.09 distorted, 1.73 undistorted). The
+largest errors are at hanging nodes, whose values are interpolated along a coarse edge; over the
+regular nodes the distorted mesh gives 7.87e-2 / 2.80e-2, about twice the uniform mesh's.
+
+GPU: `mars_amr_cvfem_hanging --element=tet` (median-dual element, tied hanging nodes, no pieces).
+`--check-scs` compares its area vectors with `precomputeTetAreaVectors` and K with the P1 stiffness.
+Expected on `tests/amr/data/cvfem_hanging/tet_cube{4,8}_d15.mesh`, max over regular nodes:
+
+| Mesh | Elements | DOFs | Hanging | linear | sine |
+|---|---|---|---|---|---|
+| tet_cube4 | 650 | 141 | 69 | < 1e-10 | 7.873767e-2 |
+| tet_cube8 | 5305 | 939 | 361 | < 1e-10 | 2.796376e-2 |
+
+Navier–Stokes on tets is not covered: `NavierStokes` is hex-only. With edge-average face values the
+tet pieces do not cancel (the values at `x` and `y` differ), so tet flow would need them.
+
 ## Plan
 
 1. **Scalar CVFEM on Hex8 (GPU).** Done (job 5640478).
-2. **Navier–Stokes.** Implemented; GPU validation against the values above pending.
-3. **Tet4.** Red-refined tetrahedra have hanging edge midpoints only; the pieces lie on
-   triangular faces. Same reference first.
+2. **Navier–Stokes (Hex8).** Implemented; GPU validation against the values above pending.
+3. **Tet4 scalar CVFEM.** Implemented (constraint only); GPU validation pending.

@@ -1,6 +1,6 @@
 #pragma once
 
-// CVFEM diffusion on one Hex8, including the faces where it meets four finer hexes.
+// CVFEM diffusion on one Hex8, including the faces where it meets four finer hexes, and on one Tet4.
 //
 // The element flux is MARS's: 12 sub-control surfaces (SCS), each between two corners that share an edge, with
 // the trilinear gradient at the shifted point (the edge midpoint) and the exact area vector of the SCS quad.
@@ -270,5 +270,106 @@ MARS_HD inline void diffusion(const double X[8][3], unsigned splitFaces, double 
 }
 
 } // namespace cvfem_hex
+
+// CVFEM diffusion on one Tet4: MARS's median dual (fem/mars_cvfem_tet_area.hpp), one sub-control surface per edge,
+// the quad [edge midpoint, face centroid, tet centroid, other face centroid], with the tet's constant gradient.
+//
+// Tets need no split-face pieces. On a coarse face against four fine triangles the pieces from corner x to the
+// hanging midpoint m of edge xy have area |face| / 8 in total, as have those from y to m, and both use the coarse
+// tet's constant gradient. Once m's row goes to x and y with weight 1/2 their fluxes cancel, so the tied system is
+// the same with or without them (docs/design/cvfem_hanging_tet_ref.py checks it).
+namespace cvfem_tet
+{
+
+// Edge ip in MARS's SCS order (d_tetLRSCV): L = corner 0, R = corner 1
+MARS_HD inline int edgeEnd(int ip, int k)
+{
+    const int e[6][2] = {{0, 1}, {1, 2}, {0, 2}, {0, 3}, {1, 3}, {2, 3}};
+    return e[ip][k];
+}
+
+// Physical gradients of the 4 shape functions; returns the volume.
+MARS_HD inline double gradients(const double X[4][3], double g[4][3])
+{
+    double J[3][3]; // J[i][j] = d x_i / d xi_j
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            J[i][j] = X[j + 1][i] - X[0][i];
+    const double det = J[0][0] * (J[1][1] * J[2][2] - J[1][2] * J[2][1]) -
+                       J[0][1] * (J[1][0] * J[2][2] - J[1][2] * J[2][0]) +
+                       J[0][2] * (J[1][0] * J[2][1] - J[1][1] * J[2][0]);
+    const double r = 1.0 / det;
+    // rows of J^-1: the gradients of xi_1..3
+    double inv[3][3];
+    inv[0][0] = (J[1][1] * J[2][2] - J[1][2] * J[2][1]) * r;
+    inv[0][1] = (J[0][2] * J[2][1] - J[0][1] * J[2][2]) * r;
+    inv[0][2] = (J[0][1] * J[1][2] - J[0][2] * J[1][1]) * r;
+    inv[1][0] = (J[1][2] * J[2][0] - J[1][0] * J[2][2]) * r;
+    inv[1][1] = (J[0][0] * J[2][2] - J[0][2] * J[2][0]) * r;
+    inv[1][2] = (J[0][2] * J[1][0] - J[0][0] * J[1][2]) * r;
+    inv[2][0] = (J[1][0] * J[2][1] - J[1][1] * J[2][0]) * r;
+    inv[2][1] = (J[0][1] * J[2][0] - J[0][0] * J[2][1]) * r;
+    inv[2][2] = (J[0][0] * J[1][1] - J[0][1] * J[1][0]) * r;
+    for (int k = 0; k < 3; ++k)
+    {
+        g[k + 1][0] = inv[k][0];
+        g[k + 1][1] = inv[k][1];
+        g[k + 1][2] = inv[k][2];
+        g[0][k]     = -(inv[0][k] + inv[1][k] + inv[2][k]);
+    }
+    return (det < 0 ? -det : det) / 6.0;
+}
+
+// Area vector of SCS ip, from L towards R
+MARS_HD inline void scsArea(const double X[4][3], int ip, double A[3])
+{
+    const int L = edgeEnd(ip, 0), R = edgeEnd(ip, 1);
+    int o[2], k = 0;
+    for (int c = 0; c < 4; ++c)
+        if (c != L && c != R) o[k++] = c;
+    double p[4][3]; // M, Fa, C, Fb
+    for (int d = 0; d < 3; ++d)
+    {
+        p[0][d] = 0.5 * (X[L][d] + X[R][d]);
+        p[1][d] = (X[L][d] + X[R][d] + X[o[0]][d]) / 3.0;
+        p[2][d] = 0.25 * (X[0][d] + X[1][d] + X[2][d] + X[3][d]);
+        p[3][d] = (X[L][d] + X[R][d] + X[o[1]][d]) / 3.0;
+    }
+    const double d1[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+    const double d2[3] = {p[3][0] - p[1][0], p[3][1] - p[1][1], p[3][2] - p[1][2]};
+    A[0] = 0.5 * (d1[1] * d2[2] - d1[2] * d2[1]);
+    A[1] = 0.5 * (d1[2] * d2[0] - d1[0] * d2[2]);
+    A[2] = 0.5 * (d1[0] * d2[1] - d1[1] * d2[0]);
+    const double dot = A[0] * (X[R][0] - X[L][0]) + A[1] * (X[R][1] - X[L][1]) + A[2] * (X[R][2] - X[L][2]);
+    if (dot < 0) A[0] = -A[0], A[1] = -A[1], A[2] = -A[2];
+}
+
+// K: the element's flux operator (row i: outflow of corner i's control volume per unit gamma), V: a quarter of
+// the volume per corner.
+MARS_HD inline void diffusion(const double X[4][3], double K[4][4], double V[4])
+{
+    double g[4][3];
+    const double vol = gradients(X, g);
+    for (int i = 0; i < 4; ++i)
+    {
+        V[i] = 0.25 * vol;
+        for (int j = 0; j < 4; ++j)
+            K[i][j] = 0;
+    }
+    for (int ip = 0; ip < 6; ++ip)
+    {
+        double A[3];
+        scsArea(X, ip, A);
+        const int L = edgeEnd(ip, 0), R = edgeEnd(ip, 1);
+        for (int c = 0; c < 4; ++c)
+        {
+            const double coef = -(g[c][0] * A[0] + g[c][1] * A[1] + g[c][2] * A[2]);
+            K[L][c] += coef;
+            K[R][c] -= coef;
+        }
+    }
+}
+
+} // namespace cvfem_tet
 } // namespace fem
 } // namespace mars
