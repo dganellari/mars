@@ -134,6 +134,13 @@ test above; `cvfem_hanging_ns_ref.py` gives its expected values (errors at the D
 | cube4 | 5.056288e-1 / 3.956120 | 5.108149e-1 / 3.755537 |
 | cube8 | 2.259008e-1 / 1.556403 | 2.232854e-1 / 1.563330 |
 
+Daint job 5641672 (H100, `.review/cvfem-hanging-ns-20261215/check.py`): every value above and the
+uniform-mesh controls agree with the reference to all printed digits (10), as do the steps to the
+steady state; cube8 gives the same on 1, 4 and 8 ranks, two refinement levels the same on 1 and 4
+ranks; continuity at most 8e-15 per unit volume; the assembled pressure operator equals the
+matrix-free one to 2e-15. The conforming lid-driven cavity gives the same kinetic energy as before
+this change (commit 1283f35cc) and on 4 ranks as on 1.
+
 ## Tet4
 
 `docs/design/cvfem_hanging_tet_ref.py`: the unit cube in 6 Kuhn tets per cell, the coarse tets whose
@@ -175,5 +182,5 @@ tet pieces do not cancel (the values at `x` and `y` differ), so tet flow would n
 ## Plan
 
 1. **Scalar CVFEM on Hex8 (GPU).** Done (job 5640478).
-2. **Navier–Stokes (Hex8).** Implemented; GPU validation against the values above pending.
+2. **Navier–Stokes (Hex8).** Done (job 5641672).
 3. **Tet4 scalar CVFEM.** Implemented (constraint only); GPU validation pending.
