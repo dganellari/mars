@@ -11,7 +11,8 @@
 // spec (bp1_tri.op, bp3_tri.op) takes gq, wq (q: the Gauss points and weights) and X (E x
 // 3 x 2 x 2 x 2: the corners by component, then corner bit along each reference axis)
 // instead of G, and forms the geometry in registers. The launch shape is the published
-// {kernel}__launch, or one warp per element. A matrix with a published {symbol}__fold =
+// {kernel}__launch = {threads, elements[, dynamic shared bytes]} per block. Without
+// a record the kernel uses one warp per element. A matrix with a published {symbol}__fold =
 // {rows, cols, sign} is read in the even-odd folded form (marsir-mlir --mir-even-odd,
 // mars_marsir_fold.hpp), which is formed here on the device from the matrix given.
 
@@ -41,13 +42,42 @@ public:
         MARS_MARSIR_CU(cuModuleGetFunction(&fn_, module_, kernel.c_str()));
         CUdeviceptr global = 0;
         size_t bytes = 0;
-        if (cuModuleGetGlobal(&global, &bytes, module_, (kernel + "__launch").c_str()) == CUDA_SUCCESS &&
-            bytes == sizeof(long long[2])) {
-            long long v[2];
-            MARS_MARSIR_CU(cuMemcpyDtoH(v, global, sizeof(v)));
+        const auto status = cuModuleGetGlobal(&global, &bytes, module_, (kernel + "__launch").c_str());
+        if (status == CUDA_SUCCESS) {
+            long long v[3] = {};
+            if (bytes != 2 * sizeof(v[0]) && bytes != sizeof(v)) {
+                fprintf(stderr, "%s: invalid launch record (%zu bytes)\n", kernel.c_str(), bytes);
+                std::abort();
+            }
+            MARS_MARSIR_CU(cuMemcpyDtoH(v, global, bytes));
             threads_ = (unsigned)v[0];
             per_block_ = v[1];
+            if (bytes == sizeof(v)) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+                fprintf(stderr, "%s: dynamic shared memory requires the CUDA launcher\n", kernel.c_str());
+                std::abort();
+#else
+                // This runs once at load time. A device may have a smaller limit than the generation target.
+                CUdevice device;
+                int limit, fixed;
+                MARS_MARSIR_CU(cuCtxGetDevice(&device));
+                MARS_MARSIR_CU(cuDeviceGetAttribute(&limit, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device));
+                MARS_MARSIR_CU(cuFuncGetAttribute(&fixed, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn_));
+                if (v[2] <= 0 || v[2] > limit - fixed) {
+                    fprintf(stderr, "%s: requested %lld dynamic shared bytes per block, available %d\n",
+                            kernel.c_str(), v[2], limit - fixed);
+                    std::abort();
+                }
+                dynamic_bytes_ = (unsigned)v[2];
+                MARS_MARSIR_CU(cuFuncSetAttribute(fn_, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)dynamic_bytes_));
+#endif
+            }
         }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        else if (status != CUDA_ERROR_NOT_FOUND) {
+            MARS_MARSIR_CU(status);
+        }
+#endif
         for (int k = 0; k < (grad ? 4 : 2); ++k) {
             const std::string name = kernel + "__m" + std::to_string(k);
             MARS_MARSIR_CU(cuModuleGetGlobal(&matrix_[k], &matrix_bytes_[k], module_, name.c_str()));
@@ -91,7 +121,7 @@ public:
     }
 
     // What the GPU holds at once: resident thread blocks per SM/CU at this launch shape, and
-    // the kernel's registers per thread and static shared memory per block.
+    // the kernel's registers per thread and total shared memory per block.
     struct Residency {
         int blocks, registers, shared_bytes, threads;
         long long elements_per_block;
@@ -99,9 +129,10 @@ public:
     Residency residency() const
     {
         Residency r{0, 0, 0, (int)threads_, per_block_};
-        MARS_MARSIR_CU(cuOccupancyMaxActiveBlocksPerMultiprocessor(&r.blocks, fn_, (int)threads_, 0));
+        MARS_MARSIR_CU(cuOccupancyMaxActiveBlocksPerMultiprocessor(&r.blocks, fn_, (int)threads_, dynamic_bytes_));
         MARS_MARSIR_CU(cuFuncGetAttribute(&r.registers, CU_FUNC_ATTRIBUTE_NUM_REGS, fn_));
         MARS_MARSIR_CU(cuFuncGetAttribute(&r.shared_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn_));
+        r.shared_bytes += (int)dynamic_bytes_;
         return r;
     }
 
@@ -159,8 +190,8 @@ private:
             for (int r = 0; r < d.rank; ++r) params.push_back(&d.sizes[r]);
             for (int r = 0; r < d.rank; ++r) params.push_back(&d.strides[r]);
         }
-        MARS_MARSIR_CU(cuLaunchKernel(fn_, (unsigned)((E + per_block_ - 1) / per_block_), 1, 1, threads_, 1, 1, 0,
-                                      (CUstream)stream, params.data(), nullptr));
+        MARS_MARSIR_CU(cuLaunchKernel(fn_, (unsigned)((E + per_block_ - 1) / per_block_), 1, 1, threads_, 1, 1,
+                                      dynamic_bytes_, (CUstream)stream, params.data(), nullptr));
     }
 
     CUmodule module_ = nullptr;
@@ -169,6 +200,7 @@ private:
     bool grad_;
     int K_;
     unsigned threads_ = 32;
+    unsigned dynamic_bytes_ = 0;
     long long per_block_ = 1;
     CUdeviceptr matrix_[4] = {};
     size_t matrix_bytes_[4] = {};

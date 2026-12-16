@@ -86,7 +86,9 @@ void buildBpSchedule(OpPassManager &pm, const BpScheduleOptions &o) {
   // 8 warps per SM), so two warps share an element: GH200 operator -26% BP3, -16% BP1. Three
   // or four warps lose the register blocking and are 2.4x slower. On MI300A 64 lanes are one
   // wavefront (757112: 2 elements per block fastest, which fit-shared gives).
-  int lanes = o.lanes >= 0 ? (int)o.lanes : (in({{"bp1", 7}, {"bp3", 7}}) ? 64 : 0);
+  // The FP64 degree sweep on GH200 also favored two warps with even-odd at p=10.
+  const bool highBp3 = !amd && s == "bp3" && p == 10 && q == 12;
+  int lanes = o.lanes >= 0 ? (int)o.lanes : (highBp3 || in({{"bp1", 7}, {"bp3", 7}}) ? 64 : 0);
   // Warps per block: the CVFEM operator's measured default, which fit-shared halves (fewer
   // elements per block) until the static shared memory fits the target's limit; an explicit
   // count is used as given. MI300A, BP3 p = 3: one wave per block, 1.01 ms against 1.18 ms
@@ -99,7 +101,7 @@ void buildBpSchedule(OpPassManager &pm, const BpScheduleOptions &o) {
   // The even-odd split (--mir-even-odd) is faster at p = 7 (BP3 10%, BP1 32%, BP3 trilinear
   // 12%) and for bp3_tri p = 3 (3%), but bp3 p = 3 is 6% slower with it and p = 1 gains
   // nothing. bp1_tri is not timed; it follows bp1.
-  const bool evenOdd = o.evenOdd && (p == 7 || in({{"bp3_tri", 3}}));
+  const bool evenOdd = o.evenOdd && (p == 7 || highBp3 || in({{"bp3_tri", 3}}));
   // Less scratch is not always faster (docs/design/cellwise_bp_fcg.md, "Scratch reuse"): bp1
   // p = 7 is 5% slower with largest-first packing (4 instead of 2 elements per block), and
   // bp3 p = 1 keeps the form measured fastest.
@@ -113,6 +115,7 @@ void buildBpSchedule(OpPassManager &pm, const BpScheduleOptions &o) {
     pl += "mir-even-odd,canonicalize,cse,";
   pl += "mir-fuse-phases,canonicalize,cse,";
   pl += std::string("mir-warp-per-element{largest-first=") + (firstFit ? "false" : "true") +
+        " allow-dynamic-shared=" + (amd ? "false" : "true") +
         " fit-shared=" + (fit ? "true" : "false") + " pad-scratch=" + (o.pad ? "true" : "false") +
         " lane-owned=" + (o.laneOwned ? "true" : "false") + "},canonicalize,cse,loop-invariant-code-motion";
   if (failed(parsePassPipeline(pl, pm, llvm::errs())))

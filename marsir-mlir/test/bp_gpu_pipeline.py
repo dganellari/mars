@@ -10,7 +10,8 @@ PTX, or to the CPU warp emulation.
   -> generated/{spec}_p{p}[_f32]_sm90.ptx  kernel {spec}_apply_p{p}[_f32]; arguments u,
      [G (E x K x q^3)], y; the 1D matrices B (q x n), Bt (n x q) [, D, Dt (q x q)] in
      constant memory, {kernel}__m0 .. __m3, filled by the host; launch shape published as
-     {kernel}__launch
+     {kernel}__launch = {threads, elements} per block. When the packed scratch exceeds
+     the NVIDIA static limit, a third word supplies the dynamic byte count to GalerkinPtx.
 
 --emulate: tools/emu_bp.cpp runs the emulated kernel on random u, matrices and geometry
 against direct six-index sums. --q=Q sets the Gauss points (default p + 2), --f32 the

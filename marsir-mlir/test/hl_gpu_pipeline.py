@@ -228,6 +228,16 @@ def finish(ir, p, tag, no_chain, prefix="hl_full", stats=None, direct=False, max
     for name, good in checks:
         print(f"  {'ok  ' if good else 'FAIL'} {name}")
     shared = sum(int(x) for x in re.findall(r"\.shared \.align \d+ \.b8 \S+\[(\d+)\]", ptx))
+    if ".extern .shared" in ptx:
+        # NVPTX omits trailing zero bytes in initialized globals.
+        record = re.search(r'__launch\[24\] = \{([^}]+)\}', ptx)
+        if not record:
+            sys.exit("dynamic scratch needs a three-word launch record")
+        data = bytes(map(int, record[1].split(',')))
+        dynamic = int.from_bytes(data[16:], 'little')
+        if dynamic <= 0 or len(data) > 24:
+            sys.exit("invalid dynamic shared-memory size")
+        shared += dynamic
     print(f"  shared memory {shared} B/block, {ptx.count('bar.sync') + ptx.count('barrier.sync')} barriers in PTX")
     if stats:
         print(f"  IR had {stats[0]} nvgpu.mma.sync and {stats[1]} gpu.shuffle, {stats[2]} gpu.barrier; "

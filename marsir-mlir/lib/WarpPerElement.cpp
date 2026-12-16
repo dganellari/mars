@@ -1152,6 +1152,9 @@ struct WarpPerElementPass : public PassWrapper<WarpPerElementPass, OperationPass
                          llvm::cl::desc("keep scratch every phase touches lane by lane in registers "
                                         "(loops of phases are unrolled first)"),
                          llvm::cl::init(false)};
+  Option<bool> allowDynamic{*this, "allow-dynamic-shared",
+                             llvm::cl::desc("allow the NVIDIA Galerkin launcher to supply oversized scratch"),
+                             llvm::cl::init(false)};
   Option<bool> fitShared{*this, "fit-shared",
                          llvm::cl::desc("halve the warps per block until the shared memory fits the "
                                         "target's limit (for a warp count that is a default, not a choice)"),
@@ -1189,7 +1192,7 @@ struct WarpPerElementPass : public PassWrapper<WarpPerElementPass, OperationPass
   }
 
   // The warps per block, halved until the block's shared memory fits the target's static
-  // limit, or one element per block remains (then the kernel cannot be built: an error).
+  // limit. At one element, only a launcher supporting dynamic scratch can proceed.
   LogicalResult fitWarps(func::FuncOp func, scf::ParallelOp loop) {
     const mir::GpuTarget target = mir::getGpuTarget(func);
     auto attr = [&](StringRef name) { return loop->getAttrOfType<IntegerAttr>(name); };
@@ -1202,9 +1205,12 @@ struct WarpPerElementPass : public PassWrapper<WarpPerElementPass, OperationPass
         return failure();
       if (*bytes <= target.maxSharedBytes)
         return success();
-      if (W == 1 || target.waveSize * W <= L)
+      if (W == 1 || target.waveSize * W <= L) {
+        if (allowDynamic && !target.isAmd())
+          return success();
         return func.emitOpError("shared memory ") << *bytes << " B per block exceeds the target's "
                << target.maxSharedBytes << " B even with " << W << " warp(s) per block";
+      }
       W /= 2;
     }
   }
@@ -1225,6 +1231,8 @@ struct WarpPerElementPass : public PassWrapper<WarpPerElementPass, OperationPass
           return signalPassFailure();
         if (failed(mapElements(func, p, padScratch, largestFirst, laneOwned)))
           return signalPassFailure();
+        if (allowDynamic && !mir::getGpuTarget(func).isAmd())
+          func->setAttr("mir.allow_dynamic_shared", UnitAttr::get(func.getContext()));
       }
     }
   }
