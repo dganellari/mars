@@ -259,10 +259,15 @@ The tet matrices stay symmetric with hanging nodes (P1 stiffness, pieces that ca
 `NavierStokes` uses PCG on hanging tet meshes and checks `y.Ax = x.Ay` at setup; hex pieces make the
 matrices non-symmetric and keep GMRES.
 
+Daint job 5653607 (`.review/cvfem-hanging-pcg-20261216`): with PCG the tet values equal the GMRES ones of job
+5649851 to all printed digits, on 1, 4 and 8 ranks and two levels; the symmetry check gives at most 1.2e-15 in
+all 16 runs. The refined tet step takes 29.4 instead of 49.0 ms on one GPU (138 instead of 195 ms on 8 GPUs),
+and the conforming-mesh hanging path 23.9 instead of 41.5 ms, the same as the conforming path (24.1 ms).
+
 ## Plan
 
 1. **Scalar CVFEM on Hex8 (GPU).** Done (job 5640478).
 2. **Navier–Stokes (Hex8).** Done (job 5641672).
 3. **Scalar CVFEM on Tet4 (GPU).** Done (job 5649142); constraint only, no pieces.
 4. **Navier–Stokes on Tet4, and `Q g` at the walls for both elements.** Done (job 5649851).
-5. **Cost and the cavity check.** Done (job 5653486). PCG on hanging tets: GPU validation pending.
+5. **Cost and the cavity check.** Done (job 5653486). PCG on hanging tets: done (job 5653607).
