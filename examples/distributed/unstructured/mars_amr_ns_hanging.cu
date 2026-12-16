@@ -9,7 +9,7 @@
 // leaves out the flux pieces of the split faces (hanging nodes still tied).
 //
 // Timing: --steps=N runs exactly N steps and prints the stage times of the last N - 5. --conforming (levels 0
-// only) gives the solver no hanging nodes, so it takes the conforming path with PCG instead of GMRES.
+// only) gives the solver no hanging nodes, so it takes the conforming path (on hexes PCG instead of GMRES).
 //
 //   srun -n 4 ./mars_amr_ns_hanging --mesh=cube8_d15.mesh --levels=1
 //   srun -n 4 ./mars_amr_ns_hanging --element=tet --mesh=tet_cube8_d15.mesh --levels=1

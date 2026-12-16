@@ -47,8 +47,9 @@
 // faces, from a coarse corner to a hanging node, with the coarse element's
 // gradient; its hanging end lands on the coarse corners with the hanging weights,
 // so the pieces stay inside the coarse element. Continuity then holds on every
-// control volume of the tied unknowns. The matrices are not symmetric there, so
-// both systems use GMRES. docs/design/cvfem_hanging_ns_ref.py is the reference.
+// control volume of the tied unknowns. With hex pieces the matrices are not
+// symmetric, so both systems use GMRES; on tets they stay symmetric and use PCG.
+// docs/design/cvfem_hanging_ns_ref.py is the reference.
 
 #include "backend/distributed/unstructured/domain.hpp"
 #include "backend/distributed/unstructured/fem/mars_cvfem_hex_kernel.hpp"
@@ -658,12 +659,12 @@ __global__ void nsDiagonalKernel(size_t n, const uint8_t* isDof, const uint8_t* 
 
 template<typename RealType>
 __global__ void nsTestVectorKernel(size_t n, const uint8_t* isDof, const uint8_t* pressureFixed, const RealType* gid,
-                                   RealType* x)
+                                   long long seed, RealType* x)
 {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     long long g = (long long)gid[i];
-    x[i] = isDof[i] && !pressureFixed[i] ? RealType(1) + RealType((g * 7919) % 97) / RealType(97) : RealType(0);
+    x[i] = isDof[i] && !pressureFixed[i] ? RealType(1) + RealType((g * seed) % 97) / RealType(97) : RealType(0);
 }
 
 // Slot values into DOF order.
@@ -1318,6 +1319,13 @@ struct NsOperatorDifference
     }
 };
 
+template<typename RealType>
+struct NsDotTerm
+{
+    const RealType *a, *b;
+    __device__ double operator()(size_t i) const { return double(a[i]) * b[i]; }
+};
+
 struct NsMaxPair
 {
     __device__ thrust::tuple<double, double> operator()(const thrust::tuple<double, double>& a,
@@ -1477,6 +1485,7 @@ public:
         , rank_(domain.rank())
         , comps_(params.planar ? 2 : 3)
         , hanging_(hanging != nullptr)
+        , gmres_(hanging_ && !std::is_same_v<ElementTag, TetTag>)
         , space_(domain, periodic, hanging, params.blockSize)
     {
         if (hanging_ && (periodic || prm_.planar))
@@ -2282,7 +2291,7 @@ private:
         // Three levels: on the channel at 256 and 1024 GPUs they gave the same velocity iterations and 3 to 5% less
         // time per step; the coarser levels cost mostly communication. MARS_VAMG_MAX_LEVELS overrides.
         constexpr int velocityLevels = 3;
-        viscousBdf1_ = std::make_unique<HypreAmgPcgSolver>("MARS_VAMG", velocityLevels, hanging_);
+        viscousBdf1_ = std::make_unique<HypreAmgPcgSolver>("MARS_VAMG", velocityLevels, gmres_);
         viscousBdf1_->setup(MPI_COMM_WORLD, assembleReduced(prm_.nu, fixed_.data(), &c1, true, nullptr), prm_.tolerance,
                             prm_.maxIter);
         trace("velocity AMG (BDF1)");
@@ -2291,7 +2300,7 @@ private:
             for (int d = 0; d < comps_; ++d)
                 space_.restrict(lift_[d]);
         if (!prm_.bdf2) return;
-        viscousBdf2_ = std::make_unique<HypreAmgPcgSolver>("MARS_VAMG", velocityLevels, hanging_);
+        viscousBdf2_ = std::make_unique<HypreAmgPcgSolver>("MARS_VAMG", velocityLevels, gmres_);
         viscousBdf2_->setup(MPI_COMM_WORLD, assembleReduced(prm_.nu, fixed_.data(), &c2, false, nullptr),
                             prm_.tolerance, prm_.maxIter);
         trace("velocity AMG (BDF2)");
@@ -2318,15 +2327,17 @@ private:
     void buildPressureSolver()
     {
         double asymmetry = 0;
-        pressure_        = std::make_unique<HypreAmgPcgSolver>("MARS_PAMG", 25, hanging_);
+        pressure_        = std::make_unique<HypreAmgPcgSolver>("MARS_PAMG", 25, gmres_);
         pressure_->setup(MPI_COMM_WORLD,
                          assembleReduced(RealType(1), pressureFixed_.data(), nullptr, false, &asymmetry),
                          prm_.tolerance, prm_.maxIter);
         trace("pressure AMG");
         checkPressureOperator();
+        if (hanging_ && !gmres_) checkPressureSymmetry();
         // The velocity matrices add only a diagonal mass to nu K, so this covers them too.
         if (rank_ == 0 && hanging_)
-            std::cout << "Hanging nodes: " << splitFaces() << " split faces on rank 0, GMRES for both systems\n";
+            std::cout << "Hanging nodes: " << splitFaces() << " split faces on rank 0, " << (gmres_ ? "GMRES" : "PCG")
+                      << " for both systems\n";
         else if (rank_ == 0)
         {
             std::cout << "Pressure matrix symmetry: max |a_ij - a_ji| / max |a_ij| = " << std::scientific
@@ -2343,7 +2354,7 @@ private:
     {
         Vector& xs      = work_[1];
         Vector& matFree = work_[2];
-        nsTestVectorKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), pressureFixed_.data(), gid_.data(),
+        nsTestVectorKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), pressureFixed_.data(), gid_.data(), 7919,
                                                        xs.data());
         cudaCheckError();
         space_.prolong(xs);
@@ -2367,6 +2378,45 @@ private:
         if (!(relative <= 1e-10))
         {
             if (rank_ == 0) std::cerr << "NavierStokes: the assembled pressure operator is wrong\n";
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+    }
+
+    // y . A x against x . A y for two varied x, y that are zero where p = 0: PCG needs the assembled P^T K P to be
+    // symmetric. Stops if it is not.
+    void checkPressureSymmetry()
+    {
+        Vector dof[2], action[2];
+        for (int k = 0; k < 2; ++k)
+        {
+            Vector& slots = work_[1];
+            nsTestVectorKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), pressureFixed_.data(), gid_.data(),
+                                                           k == 0 ? 7919 : 104729, slots.data());
+            dof[k].resize(std::max(numOwned_, 1));
+            action[k].resize(std::max(numOwned_, 1));
+            nsToDofKernel<RealType><<<grid(), bs()>>>(n_, space_.isDof(), dofIndex_.data(), slots.data(),
+                                                      dof[k].data());
+            cudaCheckError();
+            pressure_->apply(dof[k].data(), action[k].data());
+        }
+        auto dot = [&](const Vector& a, const Vector& b) {
+            double local = numOwned_ ? mars::transformReduce(thrust::counting_iterator<size_t>(0),
+                                                             thrust::counting_iterator<size_t>(numOwned_),
+                                                             NsDotTerm<RealType>{a.data(), b.data()}, 0.0,
+                                                             thrust::plus<double>())
+                                     : 0.0;
+            double global = 0;
+            MPI_Allreduce(&local, &global, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            return global;
+        };
+        const double yAx = dot(dof[1], action[0]), xAy = dot(dof[0], action[1]);
+        const double relative = std::abs(yAx - xAy) / std::max(std::max(std::abs(yAx), std::abs(xAy)), 1e-300);
+        if (rank_ == 0)
+            std::cout << "Pressure matrix symmetry: |y.Ax - x.Ay| / |y.Ax| = " << std::scientific << relative
+                      << std::defaultfloat << "\n";
+        if (!(relative <= 1e-10))
+        {
+            if (rank_ == 0) std::cerr << "NavierStokes: the hanging-node matrix is not symmetric, PCG does not apply\n";
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
     }
@@ -2406,6 +2456,10 @@ private:
     const bool pressureGuess_ = std::getenv("MARS_PRESSURE_GUESS") != nullptr;
     int comps_;
     const bool hanging_;
+    // GMRES where the hanging matrices are not symmetric: the hex pieces. On tets the Laplacian is the P1 stiffness
+    // and the pieces cancel after P^T, so P^T K P stays symmetric and PCG applies (checkPressureSymmetry). On the
+    // 720k-tet mesh GMRES made a conforming step 73% slower than PCG (job 5653486).
+    const bool gmres_;
     Space space_;
     Elements<KeyType, N> hex_{};
     Box<RealType> box_{};
