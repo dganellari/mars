@@ -8,6 +8,9 @@
 // docs/design/cvfem_hanging_ns_ref.py gives the expected values on tests/amr/data/cvfem_hanging; --no-interface
 // leaves out the flux pieces of the split faces (hanging nodes still tied).
 //
+// Timing: --steps=N runs exactly N steps and prints the stage times of the last N - 5. --conforming (levels 0
+// only) gives the solver no hanging nodes, so it takes the conforming path with PCG instead of GMRES.
+//
 //   srun -n 4 ./mars_amr_ns_hanging --mesh=cube8_d15.mesh --levels=1
 //   srun -n 4 ./mars_amr_ns_hanging --element=tet --mesh=tet_cube8_d15.mesh --levels=1
 
@@ -22,6 +25,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <mpi.h>
 #include <string>
 
@@ -189,7 +193,11 @@ struct Options
     int maxSteps  = 2000;
     int bucketSize = 64;
     bool interface = true;
+    int fixedSteps  = 0; // > 0: timing run of exactly this many steps
+    bool conforming = false;
 };
+
+constexpr int kWarmupSteps = 5;
 
 double globalMax(double local)
 {
@@ -237,7 +245,8 @@ int run(const Options& opt, int rank)
 
     Domain& domain = amr.domain();
     domain.cacheNodeCoordinates();
-    HangingNodes<KeyType, RealType> hanging(domain);
+    std::unique_ptr<HangingNodes<KeyType, RealType>> hanging;
+    if (!opt.conforming) hanging = std::make_unique<HangingNodes<KeyType, RealType>>(domain);
     const Box<RealType> box = boundingBox(domain);
     const double eps        = 1e-8 * box.extent();
     WallsAndCorner rule{{box.lo[0], box.lo[1], box.lo[2]}, {box.hi[0], box.hi[1], box.hi[2]}, eps};
@@ -248,7 +257,7 @@ int run(const Options& opt, int rank)
     prm.bdf2       = false;
     prm.tolerance  = opt.solverTol;
     prm.splitFaces = opt.interface;
-    Solver ns(domain, prm, rule, {}, nullptr, &hanging);
+    Solver ns(domain, prm, rule, {}, nullptr, hanging.get());
 
     const size_t n = domain.getNodeCount();
     const double *x = domain.getNodeX().data(), *y = domain.getNodeY().data(), *z = domain.getNodeZ().data();
@@ -272,8 +281,10 @@ int run(const Options& opt, int rank)
     bool pass  = true;
     int steps  = 0;
     double last = 0;
-    for (steps = 1; steps <= opt.maxSteps; ++steps)
+    const int maxSteps = opt.fixedSteps > 0 ? opt.fixedSteps : opt.maxSteps;
+    for (steps = 1; steps <= maxSteps; ++steps)
     {
+        if (opt.fixedSteps > kWarmupSteps && steps == kWarmupSteps + 1) ns.resetTiming();
         for (int k = 0; k < 4; ++k)
             cudaMemcpyAsync(saved[k].data(), state[k]->data(), n * sizeof(double), cudaMemcpyDeviceToDevice);
         if (!ns.step())
@@ -299,9 +310,11 @@ int run(const Options& opt, int rank)
             pass = false;
             break;
         }
-        if (last < opt.tol) break;
+        if (opt.fixedSteps == 0 && last < opt.tol) break;
     }
-    const bool converged = pass && last < opt.tol;
+    steps                = std::min(steps, maxSteps);
+    const bool converged = pass && (opt.fixedSteps > 0 || last < opt.tol);
+    if (opt.fixedSteps > kWarmupSteps) ns.printTiming(opt.fixedSteps - kWarmupSteps);
 
     const double pLo = pressure(box.lo[0], box.lo[1], box.lo[2]);
     NodalError err{isDof, x, y, z, ns.u.data(), ns.v.data(), ns.w.data(), ns.p.data(), pLo, true};
@@ -320,7 +333,8 @@ int run(const Options& opt, int rank)
     {
         std::printf("[amr-ns] levels=%d elements=%lld dofs=%lld hanging=%lld split_faces=%lld interface=%d "
                     "steps=%d change=%.3e u_err=%.9e p_err=%.9e continuity=%.3e\n",
-                    opt.levels, elements, ns.globalDofs(), hanging.globalCount(), splitFaces, int(opt.interface),
+                    opt.levels, elements, ns.globalDofs(), hanging ? hanging->globalCount() : 0LL, splitFaces,
+                    int(opt.interface),
                     steps, last, uErr, pErr, continuity);
         std::printf("[amr-ns] %s\n", pass ? "PASS" : "FAIL");
     }
@@ -360,14 +374,17 @@ int main(int argc, char** argv)
         else if (a.rfind("--max-steps=", 0) == 0) opt.maxSteps = std::stoi(value("--max-steps="));
         else if (a.rfind("--bucket-size=", 0) == 0) opt.bucketSize = std::stoi(value("--bucket-size="));
         else if (a == "--no-interface") opt.interface = false;
+        else if (a.rfind("--steps=", 0) == 0) opt.fixedSteps = std::stoi(value("--steps="));
+        else if (a == "--conforming") opt.conforming = true;
         else bad = true;
     }
     if (bad || opt.mesh.empty() || opt.levels < 0 || !(opt.nu > 0) || !(opt.dt > 0) || !(opt.tol > 0) ||
-        !(opt.solverTol > 0) || opt.maxSteps <= 0 || !(opt.lo < opt.hi))
+        !(opt.solverTol > 0) || opt.maxSteps <= 0 || !(opt.lo < opt.hi) || opt.fixedSteps < 0 ||
+        (opt.conforming && opt.levels != 0))
     {
         if (rank == 0)
             std::fprintf(stderr, "usage: %s --mesh=FILE [--element=hex|tet] [--levels=N] [--box=lo,hi] [--nu=V] "
-                                 "[--dt=T] [--tol=T] "
+                                 "[--dt=T] [--tol=T] [--steps=N] [--conforming] "
                                  "[--solver-tol=T] [--max-steps=N] [--bucket-size=N] [--no-interface]\n",
                          argv[0]);
         MPI_Finalize();
