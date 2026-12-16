@@ -136,6 +136,13 @@ times (DOF nodes, velocity / pressure):
 `NavierStokes` uses `Q g` since this change (user decision, 2026-12-15), so the conforming cavity
 and channel results change too; the periodic TGV has no fixed nodes and does not.
 
+Cavity check, Daint job 5653486 (`.review/cvfem-hanging-perf-20261216`): the Re = 100 cavity to t = 25
+(steady: KE changes 2e-7 per 1000 steps), with `Q g` and with the one line reverted, on 16^3, 32^3, 64^3.
+Both converge at second order to the same steady flow: Richardson limits of the kinetic energy
+2.6823e-2 and 2.6870e-2 (0.17% apart), centreline extremes on 64^3 within 0.03%. The 9% difference on
+16^3 is discretization error; with `Q g` the kinetic-energy error is 1.3 to 1.5 times smaller on every
+grid (18.7 / 4.9 / 1.2% against 28.2 / 6.5 / 1.5%).
+
 Implementation: `NavierStokes` takes the `HangingNodes` (last constructor argument). Its
 `DofSpace` ties the hanging nodes; separate kernels, launched only on hanging meshes, add the
 pieces to every face operator (stabilized flux, flux correction, `D_F`, advection, `D^T`, the
@@ -234,9 +241,28 @@ periodic TGV gives the previous commit's kinetic energy to all 11 printed digits
 `|u|_M` 1e-4 lower, the same on 4 ranks as on 1; the cavity has no reference in this job, so which
 value is closer to the true flow is not established here.
 
+## Cost
+
+Daint job 5653486, H100, 30 BDF1 steps of the forced flow (the last 25 timed), relative solver tolerance
+1e-10. Hex mesh 80^3 (531k DOFs) and refined (889k DOFs, 33.5k hanging, 11.2k split faces); tet mesh 40^3
+(69k DOFs) and refined (111k DOFs, 9.3k hanging, 6.2k split faces). One GPU, ms per step:
+
+| | conforming, PCG | conforming, GMRES | hanging, no pieces | hanging, pieces |
+|---|---|---|---|---|
+| hex | 75.9 | 96.8 | 152.6 | 156.5 |
+| tet | 24.0 | 41.5 | 48.6 | 49.0 |
+
+Per DOF, the hanging mesh costs what the conforming one does with the same solver (hex 172 against
+182 ns per DOF); the pieces add 1 to 3%. The cost is GMRES: 28% (hex) and 73% (tet) on the same mesh.
+On 8 GPUs these meshes are too small to scale (9k to 111k DOFs per GPU) and show the same GMRES penalty.
+The tet matrices stay symmetric with hanging nodes (P1 stiffness, pieces that cancel after `P^T`), so
+`NavierStokes` uses PCG on hanging tet meshes and checks `y.Ax = x.Ay` at setup; hex pieces make the
+matrices non-symmetric and keep GMRES.
+
 ## Plan
 
 1. **Scalar CVFEM on Hex8 (GPU).** Done (job 5640478).
 2. **Navier–Stokes (Hex8).** Done (job 5641672).
 3. **Scalar CVFEM on Tet4 (GPU).** Done (job 5649142); constraint only, no pieces.
 4. **Navier–Stokes on Tet4, and `Q g` at the walls for both elements.** Done (job 5649851).
+5. **Cost and the cavity check.** Done (job 5653486). PCG on hanging tets: GPU validation pending.
