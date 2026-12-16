@@ -223,10 +223,20 @@ Reference, `cvfem_hanging_ns_ref.py --element tet` (errors at the DOF nodes, `Q 
 The errors fall 4.3 to 4.8 times from n = 4 to 8, refined meshes as accurate as uniform ones. The pieces
 cut the mass imbalance of the hanging nodes' own control volumes 11x (4.2e-3 to 3.9e-4 at n = 8).
 
+GPU result, Daint job 5649851 (H100, `.review/cvfem-hanging-tetns-20261215/check.py`): all twelve hex and
+tet values of the two tables above agree with the reference to 1e-6 relative (most to 9 digits), with
+the reference's mesh counts and split faces (24/110 hex, 46/244 tet); tet_cube8 and cube8 give the same
+on 1, 4 and 8 ranks, two refinement levels the same on 1 and 4 ranks (tets: 2883 elements, 166 split
+faces); continuity at most 1.1e-14; the assembled pressure operator equals the matrix-free one. The
+periodic TGV gives the previous commit's kinetic energy to all 11 printed digits on 1 and 4 ranks
+(KE/KE_Stokes 1.0015017), so the element refactor leaves the hex kernels unchanged. With `Q g` the
+16^3 cavity's kinetic energy at t = 0.5 and 1 is 9.3% and 8.3% lower than before and the channel's
+`|u|_M` 1e-4 lower, the same on 4 ranks as on 1; the cavity has no reference in this job, so which
+value is closer to the true flow is not established here.
+
 ## Plan
 
 1. **Scalar CVFEM on Hex8 (GPU).** Done (job 5640478).
 2. **Navier–Stokes (Hex8).** Done (job 5641672).
 3. **Scalar CVFEM on Tet4 (GPU).** Done (job 5649142); constraint only, no pieces.
-4. **Navier–Stokes on Tet4, and `Q g` at the walls for both elements.** Implemented, reference above;
-   GPU validation pending.
+4. **Navier–Stokes on Tet4, and `Q g` at the walls for both elements.** Done (job 5649851).
