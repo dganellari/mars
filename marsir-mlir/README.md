@@ -103,6 +103,31 @@ The wing line smoother selects lookahead explicitly. Use `--smoother lines
 --lines-ahead 8` for the hand-written path and add `--lines-ptx` for the
 generated path. Leave out `--lines-ahead` or set it to zero to turn it off.
 
+For the GH200 wing runs, the default degree-three node-line residual groups
+four elements per block, reads faces directly and separates the edge and
+corner sums. Only the two residual entries change. To reproduce the
+single-warp control in a separate directory, run
+`MARSIR_GENERATED=build/control python3 test/dss_gpu_pipeline.py 3 --lines --dss-warps=1`.
+
+The wing scaling runs use `--domain --sfc-points density` with a static,
+open, single-block FP64 hex mesh, GPU-aware MPI and a nonempty input
+slice on every rank. At setup the GPU maps element centres by cumulative
+element counts along each axis. Cornerstone still assigns the Hilbert
+intervals and redistributes elements. The owner lookup uses the same map
+while mesh coordinates and vertex keys stay physical. The default is still
+`corner`. The controls `centre` and `line` use unscaled centres or add a
+direction penalty to the density map. Partition cuts can change iteration counts.
+
+Use the following options together with the BP3 mesh and PTX paths:
+
+```sh
+--spec bp3 --p 3 --mg --amg --h-levels 0 --domain --sfc-points density \
+--smoother lines --lines-ptx --lines-ahead 8 --lines-max-block 256 \
+--lines-update requested --lines-residual summed --amg-cycles 1 --amg-consolidate -1 \
+--pmg-ptx --pmg-masked-residual --fcg-ptx \
+--dss-ptx generated/dss_p3_sm90.ptx --amg-dss-ptx generated/dss_p1_sm90.ptx
+```
+
 The degree-three node-line residual has an optional schedule for launches over
 interior elements. It uses four warps per block and reads face values directly.
 A null ghost pointer selects the local gather loop. Boundary launches retain

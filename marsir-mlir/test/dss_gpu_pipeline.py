@@ -91,7 +91,7 @@ sys.stdout.write(mlir_ir.{emitter}({repr(real) if pmg else p}))
     early_cleanup = [] if bicg or pmg or lines or tet else ["--canonicalize", "--cse"]
     # The standalone DSS kernel's shape by degree, from GH200 BP1 timings against the hand
     # kernel: two elements per block at p = 3, descriptors once per element at p = 7.
-    # --dss-warps=N / --dss-hoist=0|1 override it; the other kernels keep the plain shape.
+    # Explicit schedule options still select the original experiments.
     plain = emitter == "emit_dss"
     warps = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--dss-warps=")), "2" if plain and p == 3 else None)
     hoist = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--dss-hoist=")), "1" if plain and p == 7 else None)
@@ -106,6 +106,11 @@ sys.stdout.write(mlir_ir.{emitter}({repr(real) if pmg else p}))
         shape.append("dss-interior=true")
     if "--dss-direct-faces" in sys.argv:
         shape.append("dss-direct-faces=true")
+    # Group four independent element residuals per block on GH200. Keep the
+    # one-warp control available via --dss-warps=1 and leave the line solve alone.
+    grouped = emitter == "emit_lines" and p == 3 and not shape
+    if grouped:
+        shape = ["dss-warps=4", "dss-direct-faces=true", "dss-split-stars-degree=3"]
     ir = run([MIROPT, "-", "--mir-lower-cellwise" + ("=" + " ".join(shape) if shape else ""), *early_cleanup,
               "--mir-warp-per-element", "--canonicalize", "--cse",
               "--loop-invariant-code-motion"], src)
@@ -132,6 +137,11 @@ sys.stdout.write(mlir_ir.{emitter}({repr(real) if pmg else p}))
             [sys.executable, os.path.join(HERE, "ptx_convergence.py"), out],
             capture_output=True).returncode == 0),
     ]
+    if grouped:
+        for kernel in ("lines_residual0_p3", "lines_residual_p3"):
+            launch = re.search(kernel + r"__launch\[16\] = \{(.*?)\}", ptx)
+            checks.append((kernel + " four elements per block",
+                           launch is not None and list(map(int, launch[1].split(", "))) == [128] + [0] * 7 + [4]))
     for name, good in checks:
         print(f"  {'ok  ' if good else 'FAIL'} {name}")
     shared = sum(int(x) for x in re.findall(r"\.shared \.align \d+ \.b8 \S+\[(\d+)\]", ptx))

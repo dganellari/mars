@@ -778,17 +778,32 @@ __global__ void domain_corners_kernel(cellwise::domain_detail::Corners<uint64_t>
     }
 }
 
+// Compare physical elements irrespective of which rank owns them or where they are stored.
+struct OwnedHexHash {
+    const unsigned long long* key;
+    const double* corners;
+    __device__ unsigned long long operator()(long long i) const {
+        unsigned long long h = 14695981039346656037ull;
+        for (int j = 0; j < 8; ++j) h = (h ^ key[8 * i + j]) * 1099511628211ull;
+        for (int j = 0; j < 24; ++j) h = (h ^ __double_as_longlong(corners[24 * i + j])) * 1099511628211ull;
+        return h;
+    }
+};
+
 // The counts and (with `keys`, for the node lines) corner keys of this rank's elements; the
 // tables and corners stay on the device. The domain is needed only here, so it is freed on
 // return.
 MeshTables domain_mesh_tables(const std::string& path, MPI_Comm comm, cellwise::DomainTables& tables,
                               thrust::device_vector<double>& X, bool keys, const std::string& heat_case,
-                              thrust::device_vector<unsigned char>& heat_faces)
+                              thrust::device_vector<unsigned char>& heat_faces, const std::string& points)
 {
     int rank = 0, size = 1;
     MARS_CELLWISE_MPI(MPI_Comm_rank(comm, &rank));
     MARS_CELLWISE_MPI(MPI_Comm_size(comm, &size));
-    MeshDomain domain(path, rank, size, true, 64, 8, 0, 0.0, 0.0, !heat_case.empty());
+    using Mode = line_sfc::Mode;
+    const Mode mode = points == "centre" ? Mode::centre : points == "density" ? Mode::density :
+                      points == "line" ? Mode::line : Mode::corner;
+    MeshDomain domain(path, rank, size, true, 64, 8, 0, 0.0, 0.0, !heat_case.empty(), mode);
     MeshTables t;
     t.local = (long long)domain.localElementCount();
     const long long first = (long long)domain.startIndex();
@@ -808,6 +823,14 @@ MeshTables domain_mesh_tables(const std::string& path, MPI_Comm comm, cellwise::
             first, t.local, thrust::raw_pointer_cast(X.data()), thrust::raw_pointer_cast(mirror.data()),
             keys ? thrust::raw_pointer_cast(vkey.data()) : nullptr);
     BP_CK(cudaGetLastError());
+    if (!points.empty()) {
+        const auto begin = thrust::make_counting_iterator(0LL);
+        OwnedHexHash hex{thrust::raw_pointer_cast(vkey.data()), thrust::raw_pointer_cast(X.data())};
+        unsigned long long hash = thrust::transform_reduce(thrust::device, begin, begin + t.local, hex, 0ull,
+                                                          thrust::plus<unsigned long long>());
+        MARS_CELLWISE_MPI(MPI_Allreduce(MPI_IN_PLACE, &hash, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm));
+        if (!rank) printf("Cornerstone SFC points %s, owned hex checksum %016llx\n", points.c_str(), hash);
+    }
     tables = cellwise::build_tables(domain, comm, thrust::raw_pointer_cast(mirror.data()));
     if (!heat_case.empty()) heat::boundary_faces(domain, ids, mirror, first, t.local, tables.topo, heat_case, heat_faces);
     tables.halo.reset();   // its p = 7 exchange; run() makes one per degree from gid and owner
@@ -1000,6 +1023,7 @@ struct Options {
     bool consolidate_explicit = false;
     int power_steps = 0;   // > 0: the power steps of every level's lmax instead of the interval's
     bool rotate = false, mg = false, amg = false, amg_print = false, profile = false, p1_matrix_free = false;
+    std::string sfc_points;
     bool domain = false;         // --mesh through ElementDomain instead of the Morton chunks
     bool line_stats = false;     // print per-rank node-line sizes and solve times, then stop
     bool p1_assembled = false;   // set from the others after parsing
@@ -1058,7 +1082,7 @@ int run(const Options& o)
     double read_s = 0.0;
     if (meshed) {
         const auto m0 = std::chrono::steady_clock::now();
-        mt = o.domain ? domain_mesh_tables(o.mesh, MPI_COMM_WORLD, dtables, domain_X, o.smoother == "lines", o.heat_case, heat_faces)
+        mt = o.domain ? domain_mesh_tables(o.mesh, MPI_COMM_WORLD, dtables, domain_X, o.smoother == "lines", o.heat_case, heat_faces, o.sfc_points)
                       : mesh_tables(o.mesh, MPI_COMM_WORLD);
         read_s = all_max(std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count());
     }
@@ -2108,6 +2132,7 @@ int main(int argc, char** argv)
         }
         if (i + 1 >= argc) error = "an option needs a value";
         else if (!strcmp(argv[i], "--ptx-dir")) o.ptx_dir = argv[i + 1];
+        else if (!strcmp(argv[i], "--sfc-points")) o.sfc_points = argv[i + 1];
         else if (!strcmp(argv[i], "--heat-case")) o.heat_case = argv[i + 1];
         else if (!strcmp(argv[i], "--export-slice")) o.export_prefix = argv[i + 1];
         else if (!strcmp(argv[i], "--slice-window")) {
@@ -2288,6 +2313,11 @@ int main(int argc, char** argv)
     if (!error && !o.mesh.empty() &&
         (o.spec.rfind("bp3", 0) != 0 || o.rhs == "pde" || o.block || o.rotate || !o.block_dss.empty()))
         error = "--mesh is for bp3 and bp3_tri, without --rhs pde, --block, --rotate or --block-dss";
+    if (!error && !o.sfc_points.empty() &&
+        (!o.domain || o.p != 3 || o.spec != "bp3" || !o.mg || !o.amg || o.smoother != "lines" ||
+         !o.heat_case.empty() || (o.sfc_points != "corner" && o.sfc_points != "centre" &&
+                                 o.sfc_points != "density" && o.sfc_points != "line")))
+        error = "--sfc-points corner|centre|density|line requires the p=3 BP3 node-line domain solve";
     if (!error && o.domain && o.mesh.empty()) error = "--domain goes with --mesh";
     if (!error && !(o.stretch >= 1.0)) error = "--stretch is at least 1";
     if (!error && o.stretch != 1.0 && (!o.mesh.empty() || o.rhs == "pde"))
@@ -2319,7 +2349,7 @@ int main(int argc, char** argv)
     if (error) {
         if (rank == 0)
             fprintf(stderr, "%s\nusage: %s --ptx-dir <dir> --spec bp1|bp3|bp1_tri|bp3_tri --p 1|3|7 [--ne N] [--deform a] [--stretch s] [--tol t] [--true-tol t] "
-                            "[--h-levels -1|0|1|2|3] [--maxit k] [--gate relative|backward] [--backward-tol t] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed] [--lines-max-block rows] [--lines-warp-rows rows] [--lines-ahead 0|2|4|8] [--line-stats]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--amg-dss-ptx file] [--pmg-ptx [--pmg-two-step] [--pmg-fused-restrict|--pmg-masked-residual]] [--fcg-ptx] [--h-ptx] [--stage-history] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
+                            "[--h-levels -1|0|1|2|3] [--maxit k] [--gate relative|backward] [--backward-tol t] [--reps r] [--solves k] [--profile] [--cheb-interval mars|mfem] [--smoother jacobi|lines [--lines-ptx] [--lines-update full|requested] [--lines-residual full|summed] [--lines-max-block rows] [--lines-warp-rows rows] [--lines-ahead 0|2|4|8] [--line-stats]] [--power-steps k] [--p1-matrix-free] [--rhs discrete|pde] [--mesh file.e [--domain [--sfc-points corner|centre|density|line]]] [--heat-case wing|slab [--export-slice prefix] [--slice-window xmin,xmax,ymin,ymax,z]] [--dss-ptx file] [--amg-dss-ptx file] [--pmg-ptx [--pmg-two-step] [--pmg-fused-restrict|--pmg-masked-residual]] [--fcg-ptx] [--h-ptx] [--stage-history] [--block B] [--rotate] [--block-dss passes|nodes|generated] [--mg [--pre k] [--post k] [--coarse k] [--amg [--amg-cycles k] [--amg-consolidate root|-1|0|rows] [--amg-theta t] [--amg-agg k] [--amg-coarse-size n] [--amg-print]]]\n", error, argv[0]);
         MPI_Finalize();
         return 1;
     }

@@ -1,4 +1,5 @@
 #include "domain.hpp"
+#include "mars_line_partition.cuh"
 #include "thrust/sort.h"
 #include "thrust/unique.h"
 #include "thrust/binary_search.h"

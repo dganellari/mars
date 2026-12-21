@@ -334,6 +334,12 @@ ConnPtrs<KeyType, NodesPerElement> connPtrsOf(const ConnTuple& conn, std::index_
     return {{thrust::raw_pointer_cast(std::get<I>(conn).data())...}};
 }
 
+namespace line_sfc
+{
+void representatives(Mode mode, ConnPtrs<uint64_t, 8> conn, const double* x, const double* y, const double* z,
+                     size_t n, double* rx, double* ry, double* rz, double* table);
+}
+
 // Shortest edge of each element
 template<typename ElementTag, typename KeyType, typename RealType>
 void shortestEdgeLengths(ConnPtrs<KeyType, ElementTag::NodesPerElement> conn,
@@ -722,7 +728,7 @@ public:
                   int periodicAxesMask = 0,
                   RealType periodicBoxLo = RealType(0),
                   RealType periodicBoxHi = RealType(0),
-                  bool storeSideSets = false);
+                  bool storeSideSets = false, line_sfc::Mode points = line_sfc::Mode::corner);
 
     // Constructor from mesh data (for MFEM or other formats) - automatically computes bounding box
     ElementDomain(const HostCoordsTuple& h_coords, const HostConnectivityTuple& h_conn,
@@ -951,7 +957,8 @@ public:
     // Owner rank of a node key (device-callable); valid after sync() when sfcOwnership() is on
     SfcNodeOwner<KeyType, RealType> sfcNodeOwner() const
     {
-        return {box_, sfcBox_, thrust::raw_pointer_cast(d_rankBounds_.data()), numRanks_};
+        return {box_, sfcBox_, thrust::raw_pointer_cast(d_rankBounds_.data()), numRanks_,
+                d_line_metric_.size() ? thrust::raw_pointer_cast(d_line_metric_.data()) : nullptr};
     }
 
     // Start and end indices for local work assignment
@@ -1894,6 +1901,10 @@ private:
     std::size_t elementCount_ = 0;
     std::size_t nodeCount_    = 0;
 
+    // The owner lookup needs the same partition map after Cornerstone redistributes cells.
+    line_sfc::Mode points_ = line_sfc::Mode::corner;
+    DeviceVector<double> d_line_metric_;
+
     // Flag to store original coordinates instead of SFC-decoded coords
     bool storeOriginalCoords_ = false;
 
@@ -2460,10 +2471,12 @@ ElementDomain<ElementTag, RealType, KeyType, AcceleratorTag>::ElementDomain(cons
                                                                             int periodicAxesMask,
                                                                             RealType periodicBoxLo,
                                                                             RealType periodicBoxHi,
-                                                                            bool storeSideSets)
+                                                                            bool storeSideSets,
+                                                                            line_sfc::Mode points)
     : rank_(rank)
     , numRanks_(numRanks)
     , box_(0, 1)
+    , points_(points)
     , storeOriginalCoords_(storeOriginalCoords)
     , storeSideSets_(storeSideSets)
     , meshFile_(meshFile)
@@ -3153,6 +3166,25 @@ void ElementDomain<ElementTag, RealType, KeyType, AcceleratorTag>::sync(const De
                 thrust::raw_pointer_cast(d_elemY.data()), thrust::raw_pointer_cast(d_elemZ.data()),
                 thrust::raw_pointer_cast(d_elemH.data()), elementCount_);
         cudaCheckError();
+
+        // Only the input positions for Cornerstone change. Keep physical vertex keys and coordinates.
+        if (points_ != line_sfc::Mode::corner)
+        {
+            if constexpr (std::is_same_v<ElementTag, HexTag> && std::is_same_v<RealType, double> &&
+                          std::is_same_v<KeyType, uint64_t>)
+            {
+                amr::require_collectively(sfcOwnership_ && storeOriginalCoords_ && periodicAxesMask_ == 0 &&
+                                          !storeSideSets_ && elementCount_ > 0,
+                                          "SFC representatives require nonempty open hex slices", MPI_COMM_WORLD);
+                auto conn = connPtrsOf<KeyType, 8>(d_conn_, std::make_index_sequence<8>{});
+                bool remap = points_ == line_sfc::Mode::density || points_ == line_sfc::Mode::line;
+                if (remap) d_line_metric_.resize(3 * line_sfc::stride);
+                line_sfc::representatives(points_, conn, d_x.data(), d_y.data(), d_z.data(), elementCount_,
+                                          d_elemX.data(), d_elemY.data(), d_elemZ.data(),
+                                          remap ? d_line_metric_.data() : nullptr);
+            }
+            else MPI_Abort(MPI_COMM_WORLD, 5);
+        }
 
         // With SFC node ownership the star completion adds every element an owner needs, so the distance search
         // only has to find direct neighbours. Search with each element's shortest edge: the mean edge length at

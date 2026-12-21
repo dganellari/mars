@@ -219,6 +219,42 @@ void checkCompleteStars(int n, RealType hScale)
 
 } // namespace
 
+TEST(SfcOwnership, mappedCentresKeepPhysicalNodeKeys)
+{
+    using Key = uint64_t;
+    using Curve = cstone::SfcKind<Key>;
+    constexpr int bins = line_sfc::bins;
+    double table[3 * line_sfc::stride]{};
+    cstone::Box<double> physical(0, 1, 0, 1, 0, 1);
+    cstone::Box<double> mapped(0, 1, 0, 1, 0, 1);
+
+    // x^2 moves a vertex at x=5/8 into the lower half of the partition box.
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        auto* map = table + axis * line_sfc::stride;
+        map[1] = bins;
+        for (int i = 0; i <= bins; ++i)
+        {
+            const double u = double(i) / bins;
+            map[i + 2] = axis == 0 ? u * u : u;
+        }
+    }
+    EXPECT_EQ(line_sfc::project(table, 0, -0.25), 0.);
+    EXPECT_EQ(line_sfc::project(table, 0, 1.25), 1.);
+    EXPECT_GT(line_sfc::weight(0., 0., 1., false), 0.);
+
+    // One rank per octant makes the expected owner independent of rounding at the finest level.
+    Key bounds[9];
+    for (int i = 0; i <= 8; ++i) bounds[i] = Key(i) * cstone::nodeRange<Key>(1);
+    SfcNodeOwner<Key, double> original{physical, mapped, bounds, 8};
+    SfcNodeOwner<Key, double> rescaled{physical, mapped, bounds, 8, table};
+    const Key vertex = cstone::sfc3D<Curve>(0.625, 0.25, 0.25, physical);
+    const Key projected = cstone::sfc3D<Curve>(0.625 * 0.625, 0.25, 0.25, mapped);
+    EXPECT_EQ(original(vertex), int(vertex / bounds[1]));
+    EXPECT_EQ(rescaled(vertex), int(projected / bounds[1]));
+    EXPECT_NE(original(vertex), rescaled(vertex));
+}
+
 TEST(SfcOwnership, completeStarsDefaultReach)
 {
     checkCompleteStars<uint64_t, double>(12, 1.0);
