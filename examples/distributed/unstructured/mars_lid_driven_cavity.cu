@@ -18,8 +18,10 @@
 
 #include "backend/distributed/unstructured/fem/mars_navier_stokes.hpp"
 #include "backend/distributed/unstructured/utils/mars_generate_cube.hpp"
+#include "backend/distributed/unstructured/utils/mars_gpu_reduce.hpp"
 #include "backend/distributed/unstructured/utils/mars_vtu_parallel_writer.hpp"
 
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -102,6 +104,23 @@ bool parseOptions(int argc, char** argv, int rank, Options& o, int& exitCode)
     return true;
 }
 
+// sign * q at the nodes on the line through the box centre along axis, +inf elsewhere: the minimum over the
+// nodes is the minimum of q on the line (sign 1) or minus its maximum (sign -1).
+struct OnCentreline
+{
+    const RealType *x, *y, *z, *q;
+    RealType mid[3], eps;
+    int axis;
+    double sign;
+    __host__ __device__ double operator()(size_t i) const
+    {
+        const RealType c[3] = {x[i], y[i], z[i]};
+        for (int d = 0; d < 3; ++d)
+            if (d != axis && fabs(c[d] - mid[d]) > eps) return HUGE_VAL;
+        return sign * double(q[i]);
+    }
+};
+
 // storeOriginalCoords keeps the exact node coordinates; otherwise they are
 // decoded from the space-filling-curve keys.
 std::unique_ptr<Domain> makeDomain(const Options& o, int rank, int numRanks)
@@ -182,6 +201,28 @@ int runCavity(Options opt, int rank, int numRanks)
     }
 
     solver.printTiming(opt.numSteps - 1); // step 1 (first-use allocations, BDF1) is left out
+
+    // The usual cavity benchmark quantities: the extremes of u on the vertical centreline and of w on the
+    // horizontal one in the lid's direction. The lines hold nodes when the cell count is even.
+    {
+        const size_t n     = domain->getNodeCount();
+        const RealType mid[3] = {(box.lo[0] + box.hi[0]) / 2, (box.lo[1] + box.hi[1]) / 2, (box.lo[2] + box.hi[2]) / 2};
+        auto extreme = [&](const Solver::Vector& q, int axis, double sign) {
+            OnCentreline f{domain->getNodeX().data(), domain->getNodeY().data(), domain->getNodeZ().data(),
+                           q.data(), {mid[0], mid[1], mid[2]}, eps, axis, sign};
+            double v = n ? mars::transformReduce(thrust::counting_iterator<size_t>(0),
+                                                 thrust::counting_iterator<size_t>(n), f, HUGE_VAL,
+                                                 thrust::minimum<double>())
+                         : HUGE_VAL;
+            MPI_Allreduce(MPI_IN_PLACE, &v, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+            return sign * v;
+        };
+        const double uMin = extreme(solver.u, 2, 1), wMin = extreme(solver.w, 0, 1), wMax = extreme(solver.w, 0, -1);
+        if (rank == 0)
+            std::cout << std::scientific << std::setprecision(10) << "Centrelines: u_min(z)=" << uMin
+                      << "  w_min(x)=" << wMin << "  w_max(x)=" << wMax << "\n"
+                      << std::defaultfloat;
+    }
     return 0;
 }
 

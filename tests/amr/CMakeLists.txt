@@ -191,6 +191,23 @@ if(MARS_AMR_GPU_CHECKS)
                 ${MPIEXEC_PREFLAGS} $<TARGET_FILE:amr_geometry_migration_gpu> ${MPIEXEC_POSTFLAGS})
         set_tests_properties(amr_geometry_migration_gpu_mpi${ranks} PROPERTIES
             LABELS "amr;geometry;gpu;mpi" PROCESSORS ${ranks} TIMEOUT 120)
+
+        if(TARGET mars_amr_cvfem_hanging)
+            set(patch_dir "${CMAKE_CURRENT_SOURCE_DIR}/data/cvfem_hanging")
+            foreach(element IN ITEMS hex tet)
+                set(mesh cube8_d15.mesh)
+                if(element STREQUAL "tet")
+                    set(mesh tet_cube8_d15.mesh)
+                endif()
+                add_test(NAME cvfem_hanging_${element}_mpi${ranks}
+                    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks}
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:mars_amr_cvfem_hanging> ${MPIEXEC_POSTFLAGS}
+                        --element=${element} "--mesh=${patch_dir}/${mesh}" --problem=linear --levels=1 --check-scs)
+                set_tests_properties(cvfem_hanging_${element}_mpi${ranks} PROPERTIES
+                    LABELS "amr;nonconforming;cvfem;gpu;mpi" PROCESSORS ${ranks} TIMEOUT 120
+                    FAIL_REGULAR_EXPRESSION "level=1 elements=[0-9]+ dofs=[0-9]+ hanging=0 ")
+            endforeach()
+        endif()
     endforeach()
 endif()
 if(MARS_AMR_EXODUS_CHECKS)
