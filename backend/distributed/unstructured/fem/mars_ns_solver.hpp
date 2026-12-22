@@ -34,6 +34,7 @@
 #include "backend/distributed/unstructured/fem/mars_sparsity_builder.hpp"
 #include "backend/distributed/unstructured/fem/mars_perf_counters.hpp"
 #include "backend/distributed/unstructured/fem/mars_sparse_matrix.hpp"
+#include "backend/distributed/unstructured/fem/mars_hex_ddt.hpp"
 #include "backend/distributed/unstructured/fem/mars_periodic_bc.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cg_solver.hpp"
 #include "backend/distributed/unstructured/utils/mars_gpu_reduce.hpp"
@@ -690,29 +691,8 @@ __global__ void addLumpedMassDiagonalKernel(const RealType* mass,
     if (dp >= 0) values[dp] += mass[dof] * invDt;
 }
 
-// O(1)-per-row diagonal extraction using the precomputed d_diagPtr indirection.
-// Cached at setup once (after BC enforcement + optional MARS_DDT_DIAG_SHIFT)
-// and reused as the Jacobi preconditioner in solvePressureDDT every CG iter.
-// Floor by 1e-30 so the 1/diag step in jacobiPrecondKernel cannot divide by
-// zero on a (pathological) empty/zero-diag row.
-template<typename RealType>
-__global__ void extractDiagByDiagPtrKernel(const int* diagPtr,
-                                           const RealType* values,
-                                           RealType* diag,
-                                           int numOwnedDofs)
-{
-    int dof = blockIdx.x * blockDim.x + threadIdx.x;
-    if (dof >= numOwnedDofs) return;
-    int dp = diagPtr[dof];
-    RealType d = (dp >= 0) ? values[dp] : RealType(0);
-    // Defensive: a non-positive diagonal would break Jacobi. Floor to keep CG
-    // robust without changing the SpMV (we only divide r by this).
-    if (!(d > RealType(1e-30))) d = RealType(1);
-    diag[dof] = d;
-}
-
 // Matrix-free Jacobi diagonal for the tet D M^-1 D^T pressure operator.
-// The assembled DDT matrix (and extractDiagByDiagPtrKernel above) is hex-only,
+// The assembled DDT matrix (and the cached diagonal) is hex-only,
 // so tet has no diagonal to precondition with -> CG stalls. This builds the
 // diagonal directly from the same SCS area vectors and node lumped mass the
 // matrix-free applyDDTPerNode uses.
@@ -774,7 +754,7 @@ __global__ void computeTetDDTDiagonalKernel(const KeyType* c0, const KeyType* c1
 }
 
 // Fold owned-node diagonal accumulators into the per-DOF diagonal, flooring
-// non-positive entries (mirrors extractDiagByDiagPtrKernel's robustness).
+// non-positive entries (mirrors the cached diagonal).
 template<typename RealType>
 __global__ void gatherTetDDTDiagToDofKernel(const RealType* diagAccNode,
                                             const int* nodeToDof,
@@ -1415,165 +1395,6 @@ __global__ void assembleDDTPerElementKernel(const KeyType* c0, const KeyType* c1
     }
 }
 
-// Node-driven assembly of A = D M^-1 D^T into a CSR matrix sharing K's
-// 27-NNZ full-element sparsity. Replicates matrix-free applyDDTPerNode
-// EXACTLY, including cross-element face-pair contributions through the
-// per-node M^-1 step.
-//
-// One CUDA thread per OWNED node i. For each i, we gather ALL SCS faces
-// incident to i across every element that touches i (via the node->element
-// CSR adjacency map d_nodeToElementOffsets/d_nodeToElementList). For each
-// touching element e, we find which local corner of e is node i (search
-// the 8 connectivity entries), then look up the 3 incident SCS faces of
-// e at that corner and append each as a face record (other_node, area,
-// sigma) to a per-thread list.
-//
-// Then we double-loop over the ordered (g, f) pairs of incident faces and
-// contribute
-//   delta_A[i, c] = 0.25 * sigma_g(i) * sigma_f(c) * (A_g . A_f) / V[i]
-// for c in {i, other_f}. Row "other_g" is NOT written here -- it is owned
-// by another node thread, which will fill that row from its own
-// perspective. Each owned row is therefore written by exactly one thread.
-//
-// This is exactly the analytical expansion of the matrix-free chain
-// D^T (scatter), M^-1 (per-node divide), D (scatter) applied to a unit
-// vector e_c -- so the assembled matrix is bit-identical to the operator.
-//
-// Hex8 specific: max 8 elements per corner node * 3 SCS faces per element
-// per corner = 24 faces in the worst case. We store them in a fixed-size
-// register array (MAX_FACES = 32 for safety; nodes with more incidents --
-// e.g., from non-conformal AMR -- would need a fallback, but plain hex
-// meshes never exceed 24).
-template<typename KeyType, typename RealType>
-__global__ void assembleDDTPerNodeKernel(const KeyType* c0, const KeyType* c1,
-                                         const KeyType* c2, const KeyType* c3,
-                                         const KeyType* c4, const KeyType* c5,
-                                         const KeyType* c6, const KeyType* c7,
-                                         const RealType* areaVecX,
-                                         const RealType* areaVecY,
-                                         const RealType* areaVecZ,
-                                         const KeyType* nodeToElemOffsets,
-                                         const KeyType* nodeToElemList,
-                                         const int* nodeToDof,
-                                         const uint8_t* ownership,
-                                         const RealType* lumpedMassNode,
-                                         const int* rowPtr,
-                                         const int* colInd,
-                                         int numOwnedDofs,
-                                         RealType* values,
-                                         size_t numNodes)
-{
-    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= numNodes) return;
-    if (ownership[i] != 1) return;
-    int dofI = nodeToDof[i];
-    if (dofI < 0 || dofI >= numOwnedDofs) return;
-
-    RealType vi = lumpedMassNode[i];
-    if (!(vi > RealType(0))) return;
-    RealType invVi = RealType(1) / vi;
-
-    // Per-node incidence: which 3 of the 12 local SCS faces touch each
-    // local corner.
-    constexpr int nodeFaces[8][3] = { {0,3,8},  {0,1,9},  {1,2,10}, {2,3,11},
-                                       {4,7,8},  {4,5,9},  {5,6,10}, {6,7,11} };
-
-    constexpr int MAX_FACES = 32;
-    int      incCount = 0;
-    KeyType  incOtherNode[MAX_FACES];
-    int      incOtherDof[MAX_FACES];
-    RealType incAx[MAX_FACES], incAy[MAX_FACES], incAz[MAX_FACES];
-    int8_t   incSigma[MAX_FACES];
-
-    KeyType eStart = nodeToElemOffsets[i];
-    KeyType eEnd   = nodeToElemOffsets[i + 1];
-    for (KeyType ep = eStart; ep < eEnd; ++ep)
-    {
-        KeyType e = nodeToElemList[ep];
-        KeyType en[8] = {c0[e], c1[e], c2[e], c3[e], c4[e], c5[e], c6[e], c7[e]};
-        int iLocal = -1;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) if (en[k] == (KeyType)i) iLocal = k;
-        if (iLocal < 0) continue;
-
-        #pragma unroll
-        for (int gi = 0; gi < 3; ++gi)
-        {
-            if (incCount >= MAX_FACES) break;
-            int gFace = nodeFaces[iLocal][gi];
-            int gL_local = d_hexLRSCV[gFace * 2];
-            int gR_local = d_hexLRSCV[gFace * 2 + 1];
-            int sigma = (iLocal == gL_local) ? +1 : -1;
-            int otherLocal = (iLocal == gL_local) ? gR_local : gL_local;
-            KeyType otherNode = en[otherLocal];
-            size_t off = e * 12 + gFace;
-
-            incOtherNode[incCount] = otherNode;
-            incOtherDof[incCount]  = nodeToDof[otherNode];
-            incAx[incCount]        = areaVecX[off];
-            incAy[incCount]        = areaVecY[off];
-            incAz[incCount]        = areaVecZ[off];
-            incSigma[incCount]     = int8_t(sigma);
-            incCount++;
-        }
-    }
-
-    // Row r=i is owned by THIS thread; write that row directly.
-    int rs_i = rowPtr[dofI];
-    int re_i = rowPtr[dofI + 1];
-
-    // Double-loop over face pairs (g, f) at intermediate node i.
-    // The 2x2 contribution to A is at rows r in {i, other_g}, cols c in
-    // {i, other_f} with signs sigma_g(r) * sigma_f(c).
-    //   sigma_g(i)        = sg_i        sigma_g(other_g) = -sg_i
-    //   sigma_f(i)        = sf_i        sigma_f(other_f) = -sf_i
-    // We must write all four cells because no other node's thread will
-    // ever visit this pair at intermediate i (other_g's thread iterates
-    // pairs at intermediate other_g, not at i). Writes to "other" rows
-    // gate on ownership[other_g] == 1.
-    for (int g = 0; g < incCount; ++g)
-    {
-        RealType agx = incAx[g], agy = incAy[g], agz = incAz[g];
-        int sg_i = incSigma[g];
-        KeyType otherG_node = incOtherNode[g];
-        // Look up row info for other_g if owned.
-        int otherG_dof = -1;
-        int rs_og = 0, re_og = 0;
-        if (ownership[otherG_node] == 1)
-        {
-            otherG_dof = nodeToDof[otherG_node];
-            if (otherG_dof >= 0 && otherG_dof < numOwnedDofs)
-            {
-                rs_og = rowPtr[otherG_dof];
-                re_og = rowPtr[otherG_dof + 1];
-            }
-            else otherG_dof = -1;
-        }
-
-        for (int f = 0; f < incCount; ++f)
-        {
-            RealType dot   = agx * incAx[f] + agy * incAy[f] + agz * incAz[f];
-            RealType scale = RealType(0.25) * dot * invVi;
-            int sf_i = incSigma[f];
-            int otherF_dof = incOtherDof[f];
-            RealType base = RealType(sg_i) * RealType(sf_i) * scale;
-            // (r=i,         c=i):         + base
-            // (r=i,         c=other_f):   - base   (sigma_f(other_f)=-sf_i)
-            // (r=other_g,   c=i):         - base   (sigma_g(other_g)=-sg_i)
-            // (r=other_g,   c=other_f):   + base
-            fem::atomicAddSparseEntry(values, colInd, rs_i, re_i, dofI,  base);
-            if (otherF_dof >= 0)
-                fem::atomicAddSparseEntry(values, colInd, rs_i, re_i, otherF_dof, -base);
-            if (otherG_dof >= 0)
-            {
-                fem::atomicAddSparseEntry(values, colInd, rs_og, re_og, dofI, -base);
-                if (otherF_dof >= 0)
-                    fem::atomicAddSparseEntry(values, colInd, rs_og, re_og, otherF_dof, base);
-            }
-        }
-    }
-}
-
 // Divide accumulator by V; write to per-node output (kept node-indexed for the
 // predictor/corrector apply, which iterates over nodes).
 template<typename RealType>
@@ -2050,6 +1871,7 @@ enum class KrylovHint { PCG, GMRES };
 //         cube16). Production preconditioning (multigrid or Hypre on assembled
 //         D D^T) is a separate work item.
 enum class PressureSolveKind { K, DDT };
+enum class PressureSetup { Both, SelectedOnly };
 
 template<typename KeyType, typename RealType, typename ElementTag = HexTag> struct NSStepper;
 
@@ -2058,7 +1880,7 @@ template<typename KeyType, typename RealType, typename ElementTag = HexTag> stru
 // lives HERE (on the forward decl) -- repeating it on the definition below is a
 // C++ redefinition-of-default-argument error. applyPeriodic=false drops every
 // periodic leg, leaving a bare self-adjoint element op + cstone halo (the
-// reduced P^T A P matvec); default true keeps all existing callers identical.
+// reduced P^T A P matvec). That caller supplies an input with valid ghosts.
 template<typename KeyType, typename RealType, typename ElementTag = HexTag>
 void applyDDTPerNode(NSStepper<KeyType, RealType, ElementTag>& s,
                      cstone::DeviceVector<RealType>& phi,
@@ -2147,12 +1969,7 @@ struct NSStepper
     cstone::DeviceVector<int> d_diagPtr;
     cstone::DeviceVector<RealType> d_valuesVel;
     cstone::DeviceVector<RealType> d_valuesPre;
-    // Assembled D M^-1 D^T uses its OWN reduced (7-NNZ) sparsity that exactly
-    // matches the SCS-face graph the assembler writes to. Sharing K's 27-NNZ
-    // sparsity left ~20 explicit-zero entries per row that confused Hypre
-    // BoomerAMG's coarsening (the stored zeros made the graph denser than the
-    // operator). Separate CSR avoids that. Diagnosed via parallel research
-    // agents during Phase E Stage 4 debug.
+    // D M^-1 D^T needs a separate two-hop graph through shared velocity nodes.
     cstone::DeviceVector<int> d_rowPtrDDT;
     cstone::DeviceVector<int> d_colIndDDT;
     cstone::DeviceVector<int> d_diagPtrDDT;
@@ -2601,7 +2418,8 @@ template<typename KeyType, typename RealType, typename ElementTag = HexTag>
 void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
                     RealType nu,
                     RealType dt,
-                    CvfemKernelVariant kernelVariant)
+                    CvfemKernelVariant kernelVariant,
+                    PressureSetup pressureSetup = PressureSetup::Both)
 {
     // Live-print each setup lap on rank 0; the final report still summarizes.
     PhaseTimer pt(/*sync=*/true, /*liveRank=*/0);
@@ -3347,154 +3165,19 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
         }
     }
 
-    // Assemble the matrix-free DDT operator into a CSR matrix with the
-    // DEDICATED two-hop-through-shared-node sparsity. The operator
-    // A = D M^-1 D^T couples pairs (r,c) of nodes that share ANY face-endpoint
-    // i, INCLUDING the case where r and c live in different hex elements
-    // that share only the corner i. buildFullSparsity only emits intra-element
-    // pairs, so cross-element pairs that the assembler kernel writes get
-    // silently dropped by atomicAddSparseEntry's binary search. The dedicated
-    // buildDDTSparsity uses the same node->element CSR the assembler uses
-    // and emits exactly the pairs the assembler writes; verified bit-exact
-    // against applyDDTPerNode via MARS_DDT_PROBE_DIFF=1.
-    //
-    // Hex-only: buildDDTSparsity / assembleDDTPerNodeKernel spell std::get<7>
-    // and the fixed hex 8-corner / nodeFaces[8][3] incidence. The tet DDT
-    // operator is a separate follow-up; if constexpr keeps the whole block
-    // (sparsity, node-driven assembly, health check, diagonal shift) out of
-    // the tet compile entirely.
+    int needDDT = 0;
     if constexpr (std::is_same_v<ElementTag, HexTag>)
     {
-    const auto& d_n2eOff_sparsity  = s.domain.getNodeToElementOffsets();
-    const auto& d_n2eList_sparsity = s.domain.getNodeToElementList();
-    s.d_rowPtrDDT.resize(s.numTotalDofs + 1);
-    s.d_diagPtrDDT.resize(s.numTotalDofs);
-    s.nnzDDT = CvfemSparsityBuilder<KeyType>::buildDDTSparsity(
-        std::get<0>(d_conn).data(), std::get<1>(d_conn).data(), std::get<2>(d_conn).data(),
-        std::get<3>(d_conn).data(), std::get<4>(d_conn).data(), std::get<5>(d_conn).data(),
-        std::get<6>(d_conn).data(), std::get<7>(d_conn).data(),
-        s.elementCount, s.nodeCount,
-        d_n2eOff_sparsity.data(), d_n2eList_sparsity.data(),
-        s.d_node_to_dof.data(), s.numTotalDofs,
-        s.d_rowPtrDDT.data(), nullptr, nullptr, 0);
-    s.d_colIndDDT.resize(s.nnzDDT);
-    CvfemSparsityBuilder<KeyType>::buildDDTSparsity(
-        std::get<0>(d_conn).data(), std::get<1>(d_conn).data(), std::get<2>(d_conn).data(),
-        std::get<3>(d_conn).data(), std::get<4>(d_conn).data(), std::get<5>(d_conn).data(),
-        std::get<6>(d_conn).data(), std::get<7>(d_conn).data(),
-        s.elementCount, s.nodeCount,
-        d_n2eOff_sparsity.data(), d_n2eList_sparsity.data(),
-        s.d_node_to_dof.data(), s.numTotalDofs,
-        s.d_rowPtrDDT.data(), s.d_colIndDDT.data(), s.d_diagPtrDDT.data(), 0);
-    s.d_valuesDDT.resize(s.nnzDDT);
-    thrust::fill(thrust::device_pointer_cast(s.d_valuesDDT.data()),
-                 thrust::device_pointer_cast(s.d_valuesDDT.data() + s.nnzDDT),
-                 RealType(0));
-    {
-        // Node-driven assembly: one thread per OWNED node i, gather all
-        // SCS faces incident to i via the node->element CSR (which spans
-        // local + halo elements), enumerate all face pairs (g, f), and
-        // contribute analytically. Captures cross-element face pairs that
-        // a per-element kernel would miss because of the per-node M^-1
-        // step in applyDDTPerNode (root cause documented above the kernel).
-        const auto& d_n2eOff  = s.domain.getNodeToElementOffsets();
-        const auto& d_n2eList = s.domain.getNodeToElementList();
-        if (s.nodeCount > 0)
-        {
-            int nBlocks = int((s.nodeCount + s.blockSize - 1) / s.blockSize);
-            assembleDDTPerNodeKernel<KeyType, RealType><<<nBlocks, s.blockSize>>>(
-                std::get<0>(d_conn).data(), std::get<1>(d_conn).data(),
-                std::get<2>(d_conn).data(), std::get<3>(d_conn).data(),
-                std::get<4>(d_conn).data(), std::get<5>(d_conn).data(),
-                std::get<6>(d_conn).data(), std::get<7>(d_conn).data(),
-                s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(),
-                d_n2eOff.data(), d_n2eList.data(),
-                s.d_node_to_dof.data(), d_nodeOwnership.data(),
-                s.d_massNode.data(),
-                s.d_rowPtrDDT.data(), s.d_colIndDDT.data(), s.numOwnedDofs,
-                s.d_valuesDDT.data(), s.nodeCount);
-            cudaDeviceSynchronize();
-        }
-        // Post-assembly health check: every owned row must have a non-zero
-        // diagonal entry (Hypre BoomerAMG strength-of-connection asserts on
-        // |A[i,i]| > 0; missing or zero diag is a documented cause of
-        // HYPRE_ERROR_GENERIC on setup). Run on rank 0 only since this is
-        // a structural property -- all ranks should see the same answer for
-        // their own owned rows. (Print only if a defect is found.)
-        if (s.rank == 0)
-        {
-            std::vector<int> hRowPtr(s.numOwnedDofs + 1);
-            cudaMemcpy(hRowPtr.data(), s.d_rowPtrDDT.data(),
-                       (s.numOwnedDofs + 1) * sizeof(int), cudaMemcpyDeviceToHost);
-            std::vector<int> hColInd(hRowPtr[s.numOwnedDofs]);
-            std::vector<RealType> hVals(hRowPtr[s.numOwnedDofs]);
-            cudaMemcpy(hColInd.data(), s.d_colIndDDT.data(),
-                       hRowPtr[s.numOwnedDofs] * sizeof(int), cudaMemcpyDeviceToHost);
-            cudaMemcpy(hVals.data(), s.d_valuesDDT.data(),
-                       hRowPtr[s.numOwnedDofs] * sizeof(RealType), cudaMemcpyDeviceToHost);
-            int emptyRows = 0, missingDiag = 0, zeroDiag = 0, negDiag = 0;
-            int firstEmpty = -1, firstMissingDiag = -1;
-            RealType minDiag = 1e30, maxDiag = -1e30;
-            for (int r = 0; r < s.numOwnedDofs; ++r)
-            {
-                int rs = hRowPtr[r], re = hRowPtr[r + 1];
-                if (re == rs) { emptyRows++; if (firstEmpty<0) firstEmpty=r; continue; }
-                int diagIdx = -1;
-                for (int k = rs; k < re; ++k) if (hColInd[k] == r) { diagIdx = k; break; }
-                if (diagIdx < 0) {
-                    missingDiag++;
-                    if (firstMissingDiag<0) firstMissingDiag=r;
-                    continue;
-                }
-                RealType d = hVals[diagIdx];
-                if (d == RealType(0)) zeroDiag++;
-                else if (d < RealType(0)) negDiag++;
-                if (d < minDiag) minDiag = d;
-                if (d > maxDiag) maxDiag = d;
-            }
-            std::cout << "  [DDT-health] emptyRows=" << emptyRows
-                      << " missingDiag=" << missingDiag
-                      << " zeroDiag=" << zeroDiag
-                      << " negDiag=" << negDiag
-                      << " diag range=[" << minDiag << ", " << maxDiag << "]\n";
-            if (emptyRows > 0)
-                std::cout << "    first empty row: " << firstEmpty << "\n";
-            if (missingDiag > 0)
-                std::cout << "    first missing-diag row: " << firstMissingDiag << "\n";
-        }
+        // The projection driver fixes its pressure choice for the entire run.
+        // Other callers can still switch operators after the default setup.
+        needDDT = pressureSetup == PressureSetup::Both || s.pressureSolve == PressureSolveKind::DDT ||
+                  s.nnzDDT > 0 || std::getenv("MARS_DDT_PROBE_DIFF") || std::getenv("MARS_DDT_ROWSUM") ||
+                  std::getenv("MARS_DDT_DIAG_SHIFT") || std::getenv("MARS_DDT_JACOBI_CLIP_FRAC");
+        // The diagonal cache performs a collective, even for diagnostic builds.
+        if (s.numRanks > 1) MPI_Allreduce(MPI_IN_PLACE, &needDDT, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if (needDDT) setupHexDDT<KeyType, RealType>(s, d_conn, d_nodeOwnership.data());
+        pt.lap("Hex8 pressure operator setup");
     }
-    pt.lap("assembly D M^-1 D^T (node-driven, 27-NNZ)");
-
-    // Optional diagonal shift on the DDT matrix: A := A + eps * I. Hypre PCG
-    // strictly requires SPD. D M^-1 D^T is SPSD (constant mode in nullspace);
-    // even with the pin BC, near-null modes survive in finite precision and
-    // trigger PCG's pAp <= 0 check, returning error 1. A small diagonal shift
-    // breaks the null mode (operator becomes A + eps*I with smallest eigenvalue
-    // >= eps > 0) at the cost of perturbing the projection slightly. Default
-    // 0 (no shift); set env MARS_DDT_DIAG_SHIFT=1e-10 to enable.
-    {
-        const char* shiftEnv = std::getenv("MARS_DDT_DIAG_SHIFT");
-        RealType eps = (shiftEnv) ? RealType(std::atof(shiftEnv)) : RealType(0);
-        if (eps > RealType(0))
-        {
-            int dofBlocks = (s.numOwnedDofs + s.blockSize - 1) / s.blockSize;
-            const int* dpDdt = s.d_diagPtrDDT.data();
-            RealType* vDdt   = s.d_valuesDDT.data();
-            int n            = s.numOwnedDofs;
-            thrust::for_each(thrust::device,
-                thrust::counting_iterator<int>(0),
-                thrust::counting_iterator<int>(n),
-                [dpDdt, vDdt, eps] __device__ (int r) {
-                    vDdt[dpDdt[r]] += eps;
-                });
-            cudaDeviceSynchronize();
-            if (s.rank == 0)
-                std::cout << "  [DDT] diagonal shift A := A + "
-                          << std::scientific << eps << " * I (Hypre SPD regularization)\n"
-                          << std::defaultfloat;
-        }
-    }
-    } // end if constexpr hex (DDT operator block)
 
     // Add M/dt to the velocity matrix diagonal -> (M/dt + nu K).
     {
@@ -4525,41 +4208,10 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
         pt.lap("BD pressure stabilization");
     }
 
-    // Cache the DDT diagonal (BC-modified, post-shift) for use as the Jacobi
-    // preconditioner in solvePressureDDT. Single O(numOwnedDofs) kernel; the
-    // diagonal stays valid for the whole run because BC enforcement and the
-    // optional shift are setup-time-only modifications of s.d_valuesDDT.
-    // Note: BD-periodic adds matrix-free terms inside applyDDTPerNode that are
-    // NOT reflected in s.d_valuesDDT, so this cached diagonal will be slightly
-    // off the actual operator diagonal on periodic runs. Acceptable: Jacobi
-    // is a preconditioner, not the exact inverse; a small mismatch only slows
-    // convergence, not correctness.
     if (s.numOwnedDofs > 0 && s.nnzDDT > 0)
     {
-        s.d_diagDDT.resize(s.numOwnedDofs);
-        int dofBlocks = (s.numOwnedDofs + s.blockSize - 1) / s.blockSize;
-        extractDiagByDiagPtrKernel<RealType><<<dofBlocks, s.blockSize>>>(
-            s.d_diagPtrDDT.data(), s.d_valuesDDT.data(),
-            s.d_diagDDT.data(), s.numOwnedDofs);
-        cudaDeviceSynchronize();
-        // Cavity-only override: the cavity pin is enforced in the matrix-free
-        // applyDDTPerNode as an identity row (out[pin]=phi[pin], effective
-        // diag=1.0), but the assembled s.d_valuesDDT keeps the pin's native
-        // diagonal (~0.04-0.14) via enforcePinRowKeepDiagKernel. Without this
-        // override the Jacobi step would compute z[pin] = r[pin]/0.04 = ~25x
-        // amplification at the pin DOF every iter -- biasing the global
-        // search direction and producing the |gphi|~5x divergence injection
-        // observed earlier in this session before the loop-bound fix landed.
-        // Channel/pump already get diag=1 from enforceBcMatrixKernel so they
-        // need no override. Predicted Jacobi-PCG pump iter count: ~400-700
-        // to 1e-8 (vs un-precond stall at 1e-3 after 20k).
-        if (s.pressurePinDof >= 0
-            && s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Cavity)
-        {
-            RealType one = RealType(1);
-            cudaMemcpy(s.d_diagDDT.data() + s.pressurePinDof, &one,
-                       sizeof(RealType), cudaMemcpyHostToDevice);
-        }
+        const int pin = s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Cavity ? s.pressurePinDof : -1;
+        cacheDdtDiagonal<KeyType, RealType, ElementTag>(s, d_conn, d_nodeOwnership.data(), pin);
     }
     else if (s.numOwnedDofs > 0 && s.pressureSolve == PressureSolveKind::DDT
              && std::is_same_v<ElementTag, TetTag>)
@@ -4630,12 +4282,15 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
     // ~1/diag, biasing the CG search direction. The floor caps amplification
     // at 1/eps. 1e-3 fraction is the PETSc/Hypre default; env override
     // MARS_DDT_JACOBI_CLIP_FRAC=F sets eps = F * max(diag).
-    if (s.d_diagDDT.size() == static_cast<size_t>(s.numOwnedDofs) && s.numOwnedDofs > 0)
+    // Ranks without owned rows still participate in the Hex8 maximum.
+    const bool hasDiagonal = s.numOwnedDofs > 0 && s.d_diagDDT.size() == size_t(s.numOwnedDofs);
+    if (hasDiagonal || needDDT)
     {
-        RealType localMax = mars::reduce(
-            thrust::device_pointer_cast(s.d_diagDDT.data()),
-            thrust::device_pointer_cast(s.d_diagDDT.data() + s.numOwnedDofs),
-            RealType(0), thrust::maximum<RealType>());
+        RealType localMax = 0;
+        if (hasDiagonal)
+            localMax = mars::reduce(thrust::device_pointer_cast(s.d_diagDDT.data()),
+                                    thrust::device_pointer_cast(s.d_diagDDT.data() + s.numOwnedDofs),
+                                    RealType(0), thrust::maximum<RealType>());
         RealType globalMax = localMax;
         if (s.numRanks > 1)
         {
@@ -4660,7 +4315,7 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
     pt.lap("DDT diagonal cache (for Jacobi PCG)");
 
     // Wrap into SparseMatrix for the solvers. Avel and Apre share K's 27-NNZ
-    // layout; AddT uses its own reduced 7-NNZ layout (rowPtrDDT/colIndDDT).
+    // layout; AddT uses its own two-hop layout (rowPtrDDT/colIndDDT).
     // Avel_bdf2 (when present) uses the SAME row layout as Avel but with the
     // 3M/(2 dt) mass coefficient instead of M/dt; used from step 1 of BDF2.
     wrapIntoSparseMatrix<RealType>(s.Avel, s.numOwnedDofs, s.numTotalDofs, s.nnz,
@@ -4747,9 +4402,6 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
                 thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(1),
                 [targetDof, x = xDof.data()] __device__ (int) { x[targetDof] = RealType(1); });
             cudaDeviceSynchronize();
-
-            // Forward halo of phiNode so D^T scatter sees correct ghost values.
-            s.domain.exchangeNodeHalo(phiNode);
 
             // Matrix-free path
             applyDDTPerNode<KeyType, RealType, ElementTag>(s, phiNode, yMfNode, gx, gy, gz);
@@ -5339,13 +4991,6 @@ void applyDDTPerNode(NSStepper<KeyType, RealType, ElementTag>& s,
     // documented anti-pattern that stalled CG on >1 rank. No-op for Dirichlet/
     // pump (no periodic map). The slave's own incoming value is overwritten and
     // inert -- it never contributes to a dot product (ownedDot skips slaves).
-    // applyPeriodic=false (reduced P^T A P path): the caller has ALREADY done the
-    // node-indexed prolongation P (scatter dof->node + periodic master->slave +
-    // plain node halo) before this matvec, so the input is already periodic-
-    // consistent. Re-applying P here would double the prolongation. Gated so the
-    // bare element-op-only operator (this branch off, the g-bcast off, the output
-    // P^T off) is structurally self-adjoint. Default true keeps every existing
-    // node-indexed caller bit-identical.
     if (applyPeriodic
         && s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Periodic && s.periodicMap)
     {
@@ -5355,8 +5000,12 @@ void applyDDTPerNode(NSStepper<KeyType, RealType, ElementTag>& s,
         cudaDeviceSynchronize();
         if (s.numRanks > 1)
             mars::fem::crossRankPeriodicBroadcast<KeyType, RealType>(*s.periodicMap, phi);
-        s.domain.exchangeNodeHalo(phi);
     }
+
+    // CG updates only owned nodes. D^T reads both ends of each face, even
+    // on nonperiodic meshes. Only applyDDTReduced passes applyPeriodic=false
+    // because it fills ghosts before copying periodic master values to slaves.
+    if (applyPeriodic) s.domain.exchangeNodeHalo(phi);
 
     // Step a: g = D^T phi (un-normalized per-node 3-vector accumulator).
     zeroVec(gxAcc); zeroVec(gyAcc); zeroVec(gzAcc);
@@ -6162,10 +5811,8 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
     // node_to_dof[master]) but slave and master remain TWO distinct NODES, both
     // owned. The CG below is NODE-indexed, so that one collapsed DOF occupies
     // two node slots. To make the CG consistent in DOF space we (i) count each
-    // DOF once -- ownedDot skips same-rank slaves via partnerPtr -- and (ii)
-    // keep the two slots identical -- bcastMasterToSlave copies master->slave
-    // after every update of r/p/phi and inside the operator on g. partnerPtr is
-    // null off the periodic path, so both are exact no-ops for Dirichlet/pump.
+    // DOF once in ownedDot and (ii) copy master values to slaves inside
+    // applyDDTPerNode before the element kernels read the search direction.
     const int* partnerPtr = (s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Periodic
                              && s.periodicMap)
                             ? s.periodicMap->d_periodicPartner.data() : nullptr;
@@ -6218,7 +5865,7 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
                       << (useJacobi
                           ? (std::is_same_v<ElementTag, TetTag>
                              ? "Jacobi (diag from s.d_diagDDT; matrix-free area+mass)"
-                             : "Jacobi (diag from s.d_diagDDT; extracted from assembled s.d_valuesDDT)")
+                             : "Jacobi (cached Hex8 pressure diagonal)")
                           : "NONE (un-precond)")
                       << "\n";
             if (useJacobi)
@@ -6766,10 +6413,7 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
             p.data(), z.data(), p.data(), beta,
             s.d_node_to_dof.data(), d_nodeOwnership.data(), s.nodeCount);
         cudaDeviceSynchronize();
-        // p is NOT re-broadcast: its slave slot rides along inert (excluded from
-        // ownedDot; re-established by P inside the next matvec). Mutating the
-        // search direction here breaks M-conjugacy -- the P^T A P structure keeps
-        // the iterate consistent without touching it (MFEM/deal.II pattern).
+        // The next matvec fills periodic slaves and ghost copies from owners.
         rho_old = rho_new;
     }
 

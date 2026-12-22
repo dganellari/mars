@@ -33,3 +33,29 @@ convection, SUPG, and the penalised projection with β = 1/2.
 
 The shared NS solver's hex regressions are master's release tests (`ctest -L release`). They cover
 the lumped mass, which now uses the exact hex sub-volumes.
+
+## Shared projection interface
+
+Use the same time loop for the cavity driver and for the conservative face-flux
+examples. Choose one stepper header per translation unit. The legacy headers
+both declare a global `NSStepper`. Include `mars_projection_flow.hpp` after it.
+Set the stepper's boundary conditions and pressure solver before construction.
+
+```cpp
+mars::fem::ProjectionFlow flow(s, dt, nu, rho, CvfemKernelVariant::Tensor);
+flow.start();
+for (int i = 0; i < steps; ++i)
+    if (!flow.step()) throw std::runtime_error("Linear solve failed");
+```
+
+The stepper owns the fields and must outlive the driver. Use a fixed positive
+time step, kinematic viscosity and physical density. For prescribed initial
+fields, call `startFromFields()` instead of `start()` after setting the owned
+values and wall data. It exchanges halos before computing the first transport
+flux. For restart use `resume(restore)`, where the callback restores the
+fields, corrected flux and any time history, and returns success on each rank.
+Run all these calls collectively. A failed linear solve stops all ranks.
+
+See `../face_flux/gpu.cu` for the pressure-driven duct and `../slip_walls/gpu.cu`
+for a nonzero initial field. The existing `NavierStokes` class also supports
+`start()` and `step()`. It retains its own stabilisation and boundary treatment.

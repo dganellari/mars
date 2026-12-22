@@ -34,6 +34,7 @@
 #include "backend/distributed/unstructured/fem/mars_sparsity_builder.hpp"
 #include "backend/distributed/unstructured/fem/mars_perf_counters.hpp"
 #include "backend/distributed/unstructured/fem/mars_sparse_matrix.hpp"
+#include "backend/distributed/unstructured/fem/mars_hex_ddt.hpp"
 #include "backend/distributed/unstructured/fem/mars_outlet_flux.hpp"
 #include "backend/distributed/unstructured/fem/mars_periodic_bc.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cg_solver.hpp"
@@ -102,6 +103,7 @@ struct PhaseTimer
         auto t1 = clk::now();
         float ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
         phases.emplace_back(name, ms);
+        if (sync) setupMemProbe("after " + name);  // MARS_SETUP_MEM=1
         t0 = t1;
         int worldRank = 0;
         if (liveRank >= 0)
@@ -762,6 +764,10 @@ __device__ __forceinline__ void scsLR(int ip, int& L, int& R)
 // header above. Off by default (s.useFemProjection).
 #include "backend/distributed/unstructured/fem/mars_fem_projection.hpp"
 
+// Opt-in projection on a stored face flux (s.useFaceFlux): the flux, the nodal gradient G and
+// the self-check against the assembled K. Same inclusion contract as the two headers above.
+#include "backend/distributed/unstructured/fem/mars_face_flux.hpp"
+
 // Host-side connectivity pointer gather. Returns NodesPerElem device pointers
 // from the connectivity tuple so launch sites can dispatch on element type
 // without spelling std::get<7> for tet (which has only 4 columns).
@@ -890,27 +896,6 @@ __global__ void addLumpedMassDiagonalInteriorKernel(const RealType* mass,
     if (dp >= 0) values[dp] += mass[dof] * invDt;
 }
 
-// O(1)-per-row diagonal extraction using the precomputed d_diagPtr indirection.
-// Cached at setup once (after BC enforcement + optional MARS_DDT_DIAG_SHIFT)
-// and reused as the Jacobi preconditioner in solvePressureDDT every CG iter.
-// Floor by 1e-30 so the 1/diag step in jacobiPrecondKernel cannot divide by
-// zero on a (pathological) empty/zero-diag row.
-template<typename RealType>
-__global__ void extractDiagByDiagPtrKernel(const int* diagPtr,
-                                           const RealType* values,
-                                           RealType* diag,
-                                           int numOwnedDofs)
-{
-    int dof = blockIdx.x * blockDim.x + threadIdx.x;
-    if (dof >= numOwnedDofs) return;
-    int dp = diagPtr[dof];
-    RealType d = (dp >= 0) ? values[dp] : RealType(0);
-    // Defensive: a non-positive diagonal would break Jacobi. Floor to keep CG
-    // robust without changing the SpMV (we only divide r by this).
-    if (!(d > RealType(1e-30))) d = RealType(1);
-    diag[dof] = d;
-}
-
 // Symmetric-Jacobi scaling of the assembled FEM-Gram pressure operator A_fem.
 // Three small kernels: (1) build the per-OWNED-DOF inverse-sqrt diagonal
 // invSqrt_r = 1/sqrt(diag_r); (2) scatter it onto a per-NODE array so columns
@@ -1002,7 +987,7 @@ __global__ void applyInvSqrtScaleKernel(const RealType* invSqrtDiag,
 }
 
 // Matrix-free Jacobi diagonal for the tet D M^-1 D^T pressure operator.
-// The assembled DDT matrix (and extractDiagByDiagPtrKernel above) is hex-only,
+// The assembled DDT matrix (and the cached diagonal) is hex-only,
 // so tet has no diagonal to precondition with -> CG stalls. This builds the
 // diagonal directly from the same SCS area vectors and node lumped mass the
 // matrix-free applyDDTPerNode uses.
@@ -1064,7 +1049,7 @@ __global__ void computeTetDDTDiagonalKernel(const KeyType* c0, const KeyType* c1
 }
 
 // Fold owned-node diagonal accumulators into the per-DOF diagonal, flooring
-// non-positive entries (mirrors extractDiagByDiagPtrKernel's robustness).
+// non-positive entries (mirrors the cached diagonal).
 template<typename RealType>
 __global__ void gatherTetDDTDiagToDofKernel(const RealType* diagAccNode,
                                             const int* nodeToDof,
@@ -1759,171 +1744,6 @@ __global__ void assembleDDTPerElementKernel(const KeyType* c0, const KeyType* c1
                         fem::atomicAddSparseEntry(values, colInd, rs, re, dofC, v);
                     }
                 }
-            }
-        }
-    }
-}
-
-// Node-driven assembly of A = D M^-1 D^T into a CSR matrix sharing K's
-// 27-NNZ full-element sparsity. Replicates matrix-free applyDDTPerNode
-// EXACTLY, including cross-element face-pair contributions through the
-// per-node M^-1 step.
-//
-// One CUDA thread per OWNED node i. For each i, we gather ALL SCS faces
-// incident to i across every element that touches i (via the node->element
-// CSR adjacency map d_nodeToElementOffsets/d_nodeToElementList). For each
-// touching element e, we find which local corner of e is node i (search
-// the 8 connectivity entries), then look up the 3 incident SCS faces of
-// e at that corner and append each as a face record (other_node, area,
-// sigma) to a per-thread list.
-//
-// Then we double-loop over the ordered (g, f) pairs of incident faces and
-// contribute
-//   delta_A[i, c] = 0.25 * sigma_g(i) * sigma_f(c) * (A_g . A_f) / V[i]
-// for c in {i, other_f}. Row "other_g" is NOT written here -- it is owned
-// by another node thread, which will fill that row from its own
-// perspective. Each owned row is therefore written by exactly one thread.
-//
-// This is exactly the analytical expansion of the matrix-free chain
-// D^T (scatter), M^-1 (per-node divide), D (scatter) applied to a unit
-// vector e_c -- so the assembled matrix is bit-identical to the operator.
-//
-// Hex8 specific: 3 SCS faces per incident element. A structured hex mesh has
-// at most 8 elements per node (24 faces); unstructured hex meshes have more
-// (12 in a gmsh-recombined quad mesh extruded to hexes: 36 faces). The faces
-// are stored in a fixed-size array of ElemTraits<HexTag>::MaxFacesPerNode;
-// a node with more counts in *overflow (setup aborts on it).
-template<typename KeyType, typename RealType>
-__global__ void assembleDDTPerNodeKernel(const KeyType* c0, const KeyType* c1,
-                                         const KeyType* c2, const KeyType* c3,
-                                         const KeyType* c4, const KeyType* c5,
-                                         const KeyType* c6, const KeyType* c7,
-                                         const RealType* areaVecX,
-                                         const RealType* areaVecY,
-                                         const RealType* areaVecZ,
-                                         const KeyType* nodeToElemOffsets,
-                                         const KeyType* nodeToElemList,
-                                         const int* nodeToDof,
-                                         const uint8_t* ownership,
-                                         const RealType* lumpedMassNode,
-                                         const int* rowPtr,
-                                         const int* colInd,
-                                         int numOwnedDofs,
-                                         RealType* values,
-                                         size_t numNodes,
-                                         int* overflow)
-{
-    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= numNodes) return;
-    if (ownership[i] != 1) return;
-    int dofI = nodeToDof[i];
-    if (dofI < 0 || dofI >= numOwnedDofs) return;
-
-    RealType vi = lumpedMassNode[i];
-    if (!(vi > RealType(0))) return;
-    RealType invVi = RealType(1) / vi;
-
-    // Per-node incidence: which 3 of the 12 local SCS faces touch each
-    // local corner.
-    constexpr int nodeFaces[8][3] = { {0,3,8},  {0,1,9},  {1,2,10}, {2,3,11},
-                                       {4,7,8},  {4,5,9},  {5,6,10}, {6,7,11} };
-
-    constexpr int MAX_FACES = ElemTraits<HexTag>::MaxFacesPerNode;
-    if (KeyType(3) * (nodeToElemOffsets[i + 1] - nodeToElemOffsets[i]) > KeyType(MAX_FACES))
-    {
-        atomicAdd(overflow, 1);
-        return;
-    }
-    int      incCount = 0;
-    KeyType  incOtherNode[MAX_FACES];
-    int      incOtherDof[MAX_FACES];
-    RealType incAx[MAX_FACES], incAy[MAX_FACES], incAz[MAX_FACES];
-    int8_t   incSigma[MAX_FACES];
-
-    KeyType eStart = nodeToElemOffsets[i];
-    KeyType eEnd   = nodeToElemOffsets[i + 1];
-    for (KeyType ep = eStart; ep < eEnd; ++ep)
-    {
-        KeyType e = nodeToElemList[ep];
-        KeyType en[8] = {c0[e], c1[e], c2[e], c3[e], c4[e], c5[e], c6[e], c7[e]};
-        int iLocal = -1;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) if (en[k] == (KeyType)i) iLocal = k;
-        if (iLocal < 0) continue;
-
-        #pragma unroll
-        for (int gi = 0; gi < 3; ++gi)
-        {
-            if (incCount >= MAX_FACES) break;
-            int gFace = nodeFaces[iLocal][gi];
-            int gL_local = d_hexLRSCV[gFace * 2];
-            int gR_local = d_hexLRSCV[gFace * 2 + 1];
-            int sigma = (iLocal == gL_local) ? +1 : -1;
-            int otherLocal = (iLocal == gL_local) ? gR_local : gL_local;
-            KeyType otherNode = en[otherLocal];
-            size_t off = e * 12 + gFace;
-
-            incOtherNode[incCount] = otherNode;
-            incOtherDof[incCount]  = nodeToDof[otherNode];
-            incAx[incCount]        = areaVecX[off];
-            incAy[incCount]        = areaVecY[off];
-            incAz[incCount]        = areaVecZ[off];
-            incSigma[incCount]     = int8_t(sigma);
-            incCount++;
-        }
-    }
-
-    // Row r=i is owned by THIS thread; write that row directly.
-    int rs_i = rowPtr[dofI];
-    int re_i = rowPtr[dofI + 1];
-
-    // Double-loop over face pairs (g, f) at intermediate node i.
-    // The 2x2 contribution to A is at rows r in {i, other_g}, cols c in
-    // {i, other_f} with signs sigma_g(r) * sigma_f(c).
-    //   sigma_g(i)        = sg_i        sigma_g(other_g) = -sg_i
-    //   sigma_f(i)        = sf_i        sigma_f(other_f) = -sf_i
-    // We must write all four cells because no other node's thread will
-    // ever visit this pair at intermediate i (other_g's thread iterates
-    // pairs at intermediate other_g, not at i). Writes to "other" rows
-    // gate on ownership[other_g] == 1.
-    for (int g = 0; g < incCount; ++g)
-    {
-        RealType agx = incAx[g], agy = incAy[g], agz = incAz[g];
-        int sg_i = incSigma[g];
-        KeyType otherG_node = incOtherNode[g];
-        // Look up row info for other_g if owned.
-        int otherG_dof = -1;
-        int rs_og = 0, re_og = 0;
-        if (ownership[otherG_node] == 1)
-        {
-            otherG_dof = nodeToDof[otherG_node];
-            if (otherG_dof >= 0 && otherG_dof < numOwnedDofs)
-            {
-                rs_og = rowPtr[otherG_dof];
-                re_og = rowPtr[otherG_dof + 1];
-            }
-            else otherG_dof = -1;
-        }
-
-        for (int f = 0; f < incCount; ++f)
-        {
-            RealType dot   = agx * incAx[f] + agy * incAy[f] + agz * incAz[f];
-            RealType scale = RealType(0.25) * dot * invVi;
-            int sf_i = incSigma[f];
-            int otherF_dof = incOtherDof[f];
-            RealType base = RealType(sg_i) * RealType(sf_i) * scale;
-            // (r=i,         c=i):         + base
-            // (r=i,         c=other_f):   - base   (sigma_f(other_f)=-sf_i)
-            // (r=other_g,   c=i):         - base   (sigma_g(other_g)=-sg_i)
-            // (r=other_g,   c=other_f):   + base
-            fem::atomicAddSparseEntry(values, colInd, rs_i, re_i, dofI,  base);
-            if (otherF_dof >= 0)
-                fem::atomicAddSparseEntry(values, colInd, rs_i, re_i, otherF_dof, -base);
-            if (otherG_dof >= 0)
-            {
-                fem::atomicAddSparseEntry(values, colInd, rs_og, re_og, dofI, -base);
-                if (otherF_dof >= 0)
-                    fem::atomicAddSparseEntry(values, colInd, rs_og, re_og, otherF_dof, base);
             }
         }
     }
@@ -3051,14 +2871,17 @@ __global__ void addScsOpeningBoundaryDivergenceKernel(const RealType* vx,
                                                       const RealType* outAz,
                                                       const uint8_t* ownership,
                                                       RealType* divAccNode,
-                                                      size_t numNodes)
+                                                      size_t numNodes,
+                                                      const uint8_t* skipOutlet = nullptr)
 {
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= numNodes) return;
     if (ownership[i] != 1) return;
-    const RealType ax = inAx[i] + outAx[i];
-    const RealType ay = inAy[i] + outAy[i];
-    const RealType az = inAz[i] + outAz[i];
+    // skipOutlet (face flux): the node's outlet flux is the face-flux projection's, added once there.
+    const RealType o  = (skipOutlet && skipOutlet[i]) ? RealType(0) : RealType(1);
+    const RealType ax = inAx[i] + o * outAx[i];
+    const RealType ay = inAy[i] + o * outAy[i];
+    const RealType az = inAz[i] + o * outAz[i];
     divAccNode[i] += vx[i] * ax + vy[i] * ay + vz[i] * az;
 }
 
@@ -3266,6 +3089,14 @@ struct NSStepper
     // it as rhs=target-p^n so the solved pressure clamps to the head. Empty for
     // pumpDp<=0 (cavity/channel/TGV never touch this).
     cstone::DeviceVector<RealType> d_pPhiTargetDof;
+    // Face flux: the outlets' prescribed pressure the stored p was last solved with (p_bar^n, per owned
+    // DOF) and this step's change, p_bar^{n+1} - p_bar^n. The predictor closes its gradient with p_bar^n,
+    // the corrector with the change (faceFluxCloseGradient), so a time-varying target enters through the
+    // projection in the step it changes, the incremental scheme's open boundary condition. Closing the
+    // predictor with p_bar^{n+1} and the increment with 0 lagged the outlets' pressure by about half a
+    // step: Womersley flow (benchmarks/womersley) first order in time, its lag 1.4 deg off at N 32.
+    cstone::DeviceVector<RealType> d_faceFluxTargetPrev;
+    cstone::DeviceVector<RealType> d_faceFluxTargetDelta;
     // Full-strength (unramped) copy of d_pPhiTargetDof. rescalePumpDpTarget
     // writes d_pPhiTargetDof = ramp * base each step so --source-ramp-steps can
     // bring the pressure head 0->full gently (an impulsive full head from rest
@@ -3338,12 +3169,7 @@ struct NSStepper
     cstone::DeviceVector<RealType> d_pressure_tri_area_x, d_pressure_tri_area_y, d_pressure_tri_area_z;
     cstone::DeviceVector<int> d_outlet_invalid_anchor;
     cstone::DeviceVector<RealType> d_valuesPreScaled;  // K scaled by A_fem's D^-1/2 (precond only)
-    // Assembled D M^-1 D^T uses its OWN reduced (7-NNZ) sparsity that exactly
-    // matches the SCS-face graph the assembler writes to. Sharing K's 27-NNZ
-    // sparsity left ~20 explicit-zero entries per row that confused Hypre
-    // BoomerAMG's coarsening (the stored zeros made the graph denser than the
-    // operator). Separate CSR avoids that. Diagnosed via parallel research
-    // agents during Phase E Stage 4 debug.
+    // D M^-1 D^T needs a separate two-hop graph through shared velocity nodes.
     cstone::DeviceVector<int> d_rowPtrDDT;
     cstone::DeviceVector<int> d_colIndDDT;
     cstone::DeviceVector<int> d_diagPtrDDT;
@@ -3473,6 +3299,13 @@ struct NSStepper
     // Built once at setup alongside the BDF1 matrix; used from step 1 on.
     cstone::DeviceVector<RealType> d_valuesVel_bdf2;
     Matrix Avel_bdf2;
+    // Free-slip walls (setupSlipWalls): per axis, whether any rank has slip nodes; the owned DOFs and the
+    // local nodes (halo-complete) whose component a is 0; and the velocity matrix with one axis's slip
+    // rows and columns made identity, refilled before that component's solve.
+    bool slipActive[3] = {false, false, false};
+    cstone::DeviceVector<uint8_t> d_isSlipDof[3];
+    cstone::DeviceVector<uint8_t> d_isSlipNode[3];
+    Matrix AvelSlip;
 
     // dt the velocity-diffusion mass diagonals (M/dt and 3M/(2dt)) were baked
     // with. With adaptive CFL dt changes per step but the matrix is assembled
@@ -3783,6 +3616,11 @@ struct NSStepper
     std::vector<int> inletNodes;    // u = Uinf
     std::vector<int> outletNodes;   // Dirichlet p = 0
     std::vector<int> extraNodes;    // top/bottom/side/sym -- u = Uinf (full Dirichlet shortcut)
+    // Free-slip (symmetry) walls on axis-aligned planes: slipNodes[a], the local nodes (owned or ghost)
+    // on a plane normal to axis a, whose velocity component a is 0; the other components stay free
+    // (zero shear, the natural condition). A node with a full Dirichlet condition (wall, inlet, extra)
+    // keeps it; a node on two such planes (an edge) has both components fixed. Pump BCs only.
+    std::vector<int> slipNodes[3];
 
     // Optional. When bcKind == Periodic, must point to a built PeriodicMap.
     // Owned by the driver; NSStepper does not allocate or free it. The map
@@ -3814,6 +3652,66 @@ struct NSStepper
     // question but don't fit a face-flux discretization.
     bool useRhieChow      = false;
     RealType rhieChowTau  = -1;   // <=0 => auto-pick = dt/rho
+
+    // --face-flux: the projection on a stored face flux F (mars_face_flux.hpp). The pressure
+    // right-hand side is sum F* per control volume, the corrector updates F with the face form of
+    // the assembled K, so sum F = 0 in every control volume with a free pressure row. The nodal
+    // predictor and corrector are MARS's own. PSPG off (inert on K, and K's face form does not
+    // carry it); excludes the other Rhie-Chow, VMS and FEM options.
+    bool useFaceFlux          = false;
+    // The Rhie-Chow bracket on p^n in F* (0: none, the default). Measured 2026-11-14 at 1 bar: at
+    // weight 1 it carried 13-19 % of the delivered volume through the penalised plates in 10 ms;
+    // the projection does not need it (K is compact).
+    RealType faceFluxRcScale  = RealType(0);
+    // Convection on the stored flux (needs --implicit-advection): upwind F+ u_L + F- u_R with the
+    // smoothed switch |F|_eps (eps 0: the hard switch), the outlets' backflow stabilisation
+    // (faceFluxBackflowBeta), and with
+    // faceFluxSecondOrder the deferred correction along G u (limiter 0 none, 1 clip,
+    // 2 Venkatakrishnan with eps2 = faceFluxVenkatC h^3, 3 Darwish-Moukalled). Replaces the
+    // Galerkin convection and its SUPG.
+    bool faceFluxConvection   = false;
+    bool faceFluxSecondOrder  = true;
+    int faceFluxLimiter       = 0;
+    RealType faceFluxUpwindEps = RealType(0);
+    RealType faceFluxVenkatC  = RealType(0);
+    // Face-flux convection at the eligible outlets: the share of the momentum entering through them that is
+    // dropped (faceFluxOutletConvectionKernel). 1, the default: all (backflow stabilisation); 0: none (the
+    // consistent conservative form, for openings the flow is meant to enter).
+    RealType faceFluxBackflowBeta = RealType(1);
+    // The same share per node (nodeCount-sized, e.g. a driver's beta per opening), in place of
+    // faceFluxBackflowBeta where set; empty (the default): faceFluxBackflowBeta on every outlet node.
+    cstone::DeviceVector<RealType> d_faceFluxBackflowBetaNode;
+    // The pressure increment's mean, removed after the solve (af88fd3d: the opening-flux source on the
+    // matrix-free DDT path, where a single pin weakly controls the constant mode; periodic boxes).
+    // Removing it shifts p^{n+1} = p^n + phi by a constant each step, so where the pressure already has
+    // a gauge (Dirichlet rows: prescribed opening pressures, or a pin) the stored pressure drifts off it;
+    // the velocity, which sees grad(phi) only, is unchanged either way.
+    //   Auto (default): on the matrix-free DDT path as before (remove); on the assembled paths (Hypre
+    //                   DDT, K) only when no rank has a Dirichlet pressure row (pressureHasGauge; a pin
+    //                   alone fixes an arbitrary level, so pin-only runs keep the removal).
+    //   Always:         remove whenever the periodic or opening-flux condition holds (before 2026-11).
+    //   Never:          remove only when the pressure has neither Dirichlet rows nor a pin.
+    enum class PressureIncrementMean { Auto, Always, Never };
+    PressureIncrementMean pressureIncrementMean = PressureIncrementMean::Auto;
+    int pressureGauged = -1;  // pressureHasGauge's cached answer (-1: not computed yet)
+    int faceFluxRcBetaPower   = 1;             // ... times (beta_L beta_R)^m on each face
+    // The bracket's smooth half (faceFluxPredictKernel): 0 1/2 (g_L + g_R) . A, weighted (the default);
+    // 1 without g's components that u** does not solve for (Dirichlet and slip nodes); 2 what u** carries,
+    // 1/2 (beta_L g_L + beta_R g_R) . A with the same components zeroed, unweighted.
+    int faceFluxRcSmoothMode  = 0;
+    cstone::DeviceVector<RealType> d_faceFlux;      // [elementCount * NSCS], all local elements
+    cstone::DeviceVector<RealType> d_faceFluxGradW; // G's weights per node, owner-complete
+    bool faceFluxChecked      = false;
+    // The pressure outlets' nodes with free velocity (owned, by node): their control volumes keep the
+    // continuity row, closed by the boundary face's flux (mars_face_flux.hpp); built on first use.
+    cstone::DeviceVector<uint8_t> d_faceFluxOutlet;
+    long long faceFluxOutletCount = 0;                  // eligible outlet nodes over all ranks
+    cstone::DeviceVector<RealType> d_faceFluxOpeningSource;  // what the pressure RHS added at the other
+                                                             // opening nodes (inlet, ineligible outlets)
+    bool faceFluxOutletsBuilt = false;
+    bool faceFluxOperatorBuilt = false;
+    RealType lastFaceFluxDivMax = 0;   // max |sum F| over control volumes with free pressure rows
+    RealType lastFaceFluxDivSum = 0;   // sum of |sum F| over them
 
     // Nalu-Wind-style VMS pressure stabilization (NOT Rhie-Chow). Opt-in,
     // tet-only for now. Uses the residual (projected-nodal-grad - element-ip-grad),
@@ -4197,6 +4095,496 @@ void addBochevDohrmannStab(NSStepper<KeyType, RealType, ElementTag>& s, RealType
 // pressure pin, area vectors. Runs ONCE before the time loop.
 // =============================================================================
 
+// ---- the face-flux projection (s.useFaceFlux, mars_face_flux.hpp): host side ----
+
+template<typename KeyType, typename RealType, typename ElementTag>
+std::array<const KeyType*, 8> faceFluxConn(NSStepper<KeyType, RealType, ElementTag>& s)
+{
+    auto cp = connPtrs<ElementTag, KeyType>(s.domain.getElementToNodeConnectivity());
+    std::array<const KeyType*, 8> c{};
+    for (int i = 0; i < ElemTraits<ElementTag>::NodesPerElem; ++i) c[i] = cp[i];
+    return c;
+}
+
+template<typename RealType>
+void faceFluxZero(cstone::DeviceVector<RealType>& v, size_t n)
+{
+    v.resize(n);
+    if (n > 0) thrust::fill(thrust::device, thrust::device_pointer_cast(v.data()), thrust::device_pointer_cast(v.data() + n), RealType(0));
+}
+
+// G of phi (+grad phi) on every local node: owned-element scatter, reverse-add, divide by the
+// weights, forward exchange (so the halo elements' faces see their owners' values).
+template<typename KeyType, typename RealType, typename ElementTag>
+void faceFluxNodalGradient(NSStepper<KeyType, RealType, ElementTag>& s, const RealType* phi,
+                           cstone::DeviceVector<RealType>& gx, cstone::DeviceVector<RealType>& gy,
+                           cstone::DeviceVector<RealType>& gz)
+{
+    faceFluxZero(gx, s.nodeCount);
+    faceFluxZero(gy, s.nodeCount);
+    faceFluxZero(gz, s.nodeCount);
+    const auto c           = faceFluxConn(s);
+    const size_t startElem = s.domain.startIndex();
+    const size_t numLocal  = s.domain.localElementCount();
+    if (numLocal > 0)
+    {
+        faceFluxNodalGradientKernel<KeyType, RealType, ElementTag><<<int((numLocal + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.domain.getNodeX().data(), s.domain.getNodeY().data(),
+            s.domain.getNodeZ().data(), phi, gx.data(), gy.data(), gz.data(), nullptr, startElem, numLocal);
+        cudaCheckError();
+    }
+    s.domain.reverseExchangeNodeHaloAdd(gx);
+    s.domain.reverseExchangeNodeHaloAdd(gy);
+    s.domain.reverseExchangeNodeHaloAdd(gz);
+    if (s.nodeCount > 0)
+    {
+        faceFluxNormalizeKernel<RealType><<<int((s.nodeCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+            s.ownershipMap().data(), s.d_faceFluxGradW.data(), gx.data(), gy.data(), gz.data(), s.nodeCount);
+        cudaCheckError();
+    }
+    s.domain.exchangeNodeHalo(gx);
+    s.domain.exchangeNodeHalo(gy);
+    s.domain.exchangeNodeHalo(gz);
+}
+
+// Each control volume's net outflow through its interior faces, sum_s sigma_s F_s, owner-complete.
+template<typename KeyType, typename RealType, typename ElementTag>
+void faceFluxDivergence(NSStepper<KeyType, RealType, ElementTag>& s, cstone::DeviceVector<RealType>& acc)
+{
+    faceFluxZero(acc, s.nodeCount);
+    const auto c           = faceFluxConn(s);
+    const size_t numLocal  = s.domain.localElementCount();
+    if (numLocal > 0)
+    {
+        faceFluxScatterKernel<KeyType, ElementTag, RealType><<<int((numLocal + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.d_faceFlux.data(), acc.data(), s.domain.startIndex(),
+            numLocal);
+        cudaCheckError();
+    }
+    s.domain.reverseExchangeNodeHaloAdd(acc);
+}
+
+// max and sum of |acc| over the owned nodes whose pressure row is free (not an outlet's or the pin).
+template<typename KeyType, typename RealType, typename ElementTag>
+void faceFluxFreeRowNorms(NSStepper<KeyType, RealType, ElementTag>& s, const cstone::DeviceVector<RealType>& acc,
+                          RealType& maxOut, RealType& sumOut, bool withOutletRows = false)
+{
+    const uint8_t* own  = s.ownershipMap().data();
+    const int* n2d      = s.d_node_to_dof.data();
+    const uint8_t* pbc  = (!withOutletRows && s.d_isPressureBdryDof.size() == size_t(s.numOwnedDofs))
+                              ? s.d_isPressureBdryDof.data() : nullptr;
+    const int pin       = s.pressurePinDof;
+    const int nOwned    = s.numOwnedDofs;
+    const RealType* a   = acc.data();
+    auto value = [own, n2d, pbc, pin, nOwned, a] __device__ (size_t i) -> RealType {
+        if (own[i] != 1) return RealType(0);
+        const int d = n2d[i];
+        if (d < 0 || d >= nOwned || d == pin || (pbc && pbc[d])) return RealType(0);
+        return a[i] < RealType(0) ? -a[i] : a[i];
+    };
+    RealType loc[2] = {0, 0};
+    if (s.nodeCount > 0)
+    {
+        loc[0] = mars::transformReduce(thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                                       value, RealType(0), thrust::maximum<RealType>());
+        loc[1] = mars::transformReduce(thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                                       value, RealType(0), thrust::plus<RealType>());
+    }
+    const MPI_Datatype t = std::is_same<RealType, double>::value ? MPI_DOUBLE : MPI_FLOAT;
+    MPI_Allreduce(&loc[0], &maxOut, 1, t, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc[1], &sumOut, 1, t, MPI_SUM, MPI_COMM_WORLD);
+}
+
+// The outlet nodes of the face-flux projection: owned, an outlet pressure DOF, free velocity, a
+// nonzero outward opening area. Once.
+template<typename KeyType, typename RealType, typename ElementTag>
+void faceFluxEnsureOutlets(NSStepper<KeyType, RealType, ElementTag>& s)
+{
+    if (s.faceFluxOutletsBuilt) return;
+    s.faceFluxOutletsBuilt = true;
+    s.d_faceFluxOutlet.resize(s.nodeCount);
+    if (s.nodeCount > 0)
+        thrust::fill(thrust::device, thrust::device_pointer_cast(s.d_faceFluxOutlet.data()),
+                     thrust::device_pointer_cast(s.d_faceFluxOutlet.data() + s.nodeCount), uint8_t(0));
+    const bool haveArea = s.d_outletAreaVecX.size() == s.nodeCount;
+    const bool haveMask = s.d_isPressureBdryDof.size() == size_t(s.numOwnedDofs);
+    long long local = 0, global = 0;
+    if (haveArea && haveMask && s.nodeCount > 0)
+    {
+        const uint8_t* own = s.ownershipMap().data();
+        const int* n2d     = s.d_node_to_dof.data();
+        const uint8_t* pbc = s.d_isPressureBdryDof.data();
+        const uint8_t* vbc = s.d_isBdryDof.data();
+        const RealType *ax = s.d_outletAreaVecX.data(), *ay = s.d_outletAreaVecY.data(), *az = s.d_outletAreaVecZ.data();
+        uint8_t* out       = s.d_faceFluxOutlet.data();
+        const int nOwned   = s.numOwnedDofs;
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                         [own, n2d, pbc, vbc, ax, ay, az, out, nOwned] __device__ (size_t i) {
+                             const int d = n2d[i];
+                             if (own[i] != 1 || d < 0 || d >= nOwned || !pbc[d] || vbc[d]) return;
+                             if (ax[i] * ax[i] + ay[i] * ay[i] + az[i] * az[i] > RealType(0)) out[i] = 1;
+                         });
+        local = thrust::count(thrust::device, thrust::device_pointer_cast(out), thrust::device_pointer_cast(out + s.nodeCount),
+                              uint8_t(1));
+    }
+    MPI_Allreduce(&local, &global, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    s.faceFluxOutletCount = global;
+    if (s.rank == 0)
+        std::cout << "face flux: " << global << " outlet nodes with free velocity keep their continuity rows\n";
+}
+
+// The face-flux pressure operator: K_gamma (gamma = beta with the penalised projection), no
+// Dirichlet rows, the outlets' rows closed by their boundary faces (mars_face_flux.hpp), into Apre.
+template<typename KeyType, typename RealType, typename ElementTag>
+void faceFluxPressureOperator(NSStepper<KeyType, RealType, ElementTag>& s, const RealType* gamma)
+{
+    faceFluxEnsureOutlets(s);
+    assembleLaplacian<KeyType, RealType, ElementTag>(s, s.d_node_to_dof, s.d_valuesPre, s.laplacianVariant, gamma);
+    const auto c = faceFluxConn(s);
+    if (s.elementCount > 0)
+    {
+        faceFluxOutletRowsKernel<KeyType, RealType, ElementTag><<<int((s.elementCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.d_faceFluxOutlet.data(), gamma, s.d_massNode.data(),
+            s.d_outletAreaVecX.data(), s.d_outletAreaVecY.data(), s.d_outletAreaVecZ.data(), s.d_areaVec_x.data(),
+            s.d_areaVec_y.data(), s.d_areaVec_z.data(), s.d_node_to_dof.data(), s.d_rowPtr.data(), s.d_colInd.data(),
+            s.d_valuesPre.data(), s.numOwnedDofs, s.elementCount);
+        cudaCheckError();
+    }
+    if (s.nodeCount > 0)
+    {
+        faceFluxOutletDiagonalKernel<RealType><<<int((s.nodeCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+            s.d_faceFluxOutlet.data(), gamma, s.d_massNode.data(), s.d_outletAreaVecX.data(), s.d_outletAreaVecY.data(),
+            s.d_outletAreaVecZ.data(), s.d_node_to_dof.data(), s.d_diagPtr.data(), s.d_valuesPre.data(), s.numOwnedDofs,
+            s.nodeCount);
+        cudaCheckError();
+    }
+    // The gauge without outlets (validateFaceFlux): the pin is a real row here, as its RHS is zeroed.
+    if (s.pressurePinDof >= 0)
+    {
+        enforcePinRowMatrixKernel<RealType><<<1, 1>>>(s.pressurePinDof, s.d_rowPtr.data(), s.d_colInd.data(),
+                                                      s.d_diagPtr.data(), s.d_valuesPre.data());
+        cudaCheckError();
+    }
+    if (s.nnz > 0)
+        cudaCheckCall(cudaMemcpy(s.Apre.valuesPtr(), s.d_valuesPre.data(), size_t(s.nnz) * sizeof(RealType),
+                                 cudaMemcpyDeviceToDevice));
+    cudaCheckCall(cudaStreamSynchronize(0));
+    s.faceFluxOperatorBuilt = true;
+}
+
+// g += (target - phi) A_b / V at the outlet nodes (targetDof null: 0).
+template<typename KeyType, typename RealType, typename ElementTag>
+void faceFluxCloseGradient(NSStepper<KeyType, RealType, ElementTag>& s, const RealType* phi, const RealType* targetDof,
+                           cstone::DeviceVector<RealType>& gx, cstone::DeviceVector<RealType>& gy,
+                           cstone::DeviceVector<RealType>& gz)
+{
+    faceFluxEnsureOutlets(s);
+    if (s.nodeCount == 0 || s.d_outletAreaVecX.size() != s.nodeCount) return;
+    faceFluxOutletGradientKernel<RealType><<<int((s.nodeCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+        s.d_faceFluxOutlet.data(), phi, targetDof, s.d_node_to_dof.data(), s.d_massNode.data(), s.d_outletAreaVecX.data(),
+        s.d_outletAreaVecY.data(), s.d_outletAreaVecZ.data(), gx.data(), gy.data(), gz.data(), s.numOwnedDofs, s.nodeCount);
+    cudaCheckError();
+}
+
+// acc -= scale beta_i |A_b,i|^2 / V_i dp_i at the outlet nodes, dp the target's change this step
+// (d_faceFluxTargetDelta; nothing without one): the known part of the outlet rows' closure.
+template<typename KeyType, typename RealType, typename ElementTag>
+void faceFluxAddOutletTargetChange(NSStepper<KeyType, RealType, ElementTag>& s, const RealType scale,
+                                   cstone::DeviceVector<RealType>& acc)
+{
+    faceFluxEnsureOutlets(s);
+    if (s.nodeCount == 0 || s.d_outletAreaVecX.size() != s.nodeCount || s.d_faceFluxTargetDelta.size() != size_t(s.numOwnedDofs))
+        return;
+    const uint8_t*  outlet = s.d_faceFluxOutlet.data();
+    const RealType* dp     = s.d_faceFluxTargetDelta.data();
+    const RealType* beta   = s.penalisedProjection && s.d_penaltyBeta.size() == s.nodeCount ? s.d_penaltyBeta.data() : nullptr;
+    const RealType* V      = s.d_massNode.data();
+    const RealType *ax = s.d_outletAreaVecX.data(), *ay = s.d_outletAreaVecY.data(), *az = s.d_outletAreaVecZ.data();
+    const int*      n2d    = s.d_node_to_dof.data();
+    const int       nOwned = s.numOwnedDofs;
+    RealType*       a      = acc.data();
+    thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                     [=] __device__(size_t i) {
+                         if (!outlet[i]) return;
+                         const int r = n2d[i];
+                         if (r < 0 || r >= nOwned) return;
+                         const RealType b = beta ? beta[i] : RealType(1);
+                         a[i] -= scale * b * (ax[i] * ax[i] + ay[i] * ay[i] + az[i] * az[i]) / V[i] * dp[r];
+                     });
+    cudaCheckError();
+}
+
+// acc += u . A_b at the outlet nodes.
+template<typename KeyType, typename RealType, typename ElementTag>
+void faceFluxAddOutletFlux(NSStepper<KeyType, RealType, ElementTag>& s, const RealType* u, const RealType* v,
+                           const RealType* w, cstone::DeviceVector<RealType>& acc)
+{
+    faceFluxEnsureOutlets(s);
+    if (s.nodeCount == 0 || s.d_outletAreaVecX.size() != s.nodeCount) return;
+    faceFluxOutletFluxKernel<RealType><<<int((s.nodeCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+        s.d_faceFluxOutlet.data(), u, v, w, s.d_outletAreaVecX.data(), s.d_outletAreaVecY.data(),
+        s.d_outletAreaVecZ.data(), acc.data(), s.nodeCount);
+    cudaCheckError();
+}
+
+template<typename KeyType, typename RealType, typename ElementTag>
+void compute_pressure_increment_gradient(NSStepper<KeyType, RealType, ElementTag>& s, bool report_rms = true);
+
+// Once, before the first face-flux pressure solve: the face form of K_gamma against the assembled
+// pressure matrix on a smooth non-linear field, over every row but the pin. At an outlet node the
+// row is the face form minus beta_i g_i . A_b, g the corrector's own nodal gradient of the field
+// (compute_pressure_increment_gradient and the outlet closure), so the outlet rows check that the
+// operator matches the corrector's boundary flux as well. They must agree to round-off, or the
+// corrected flux is not divergence-free.
+template<typename KeyType, typename RealType, typename ElementTag>
+void faceFluxSelfCheck(NSStepper<KeyType, RealType, ElementTag>& s)
+{
+    const auto& X = s.domain.getNodeX();
+    const auto& Y = s.domain.getNodeY();
+    const auto& Z = s.domain.getNodeZ();
+    // A smooth field on the domain's scale (every rank evaluates the same shared nodes alike).
+    RealType lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
+    if (s.nodeCount > 0)
+    {
+        const RealType* P[3] = {X.data(), Y.data(), Z.data()};
+        for (int a = 0; a < 3; ++a)
+        {
+            auto mm = thrust::minmax_element(thrust::device, thrust::device_pointer_cast(P[a]),
+                                             thrust::device_pointer_cast(P[a] + s.nodeCount));
+            lo[a]   = *mm.first;
+            hi[a]   = *mm.second;
+        }
+    }
+    RealType glo[3], ghi[3];
+    const MPI_Datatype t = std::is_same<RealType, double>::value ? MPI_DOUBLE : MPI_FLOAT;
+    MPI_Allreduce(lo, glo, 3, t, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(hi, ghi, 3, t, MPI_MAX, MPI_COMM_WORLD);
+    const RealType L = std::max({ghi[0] - glo[0], ghi[1] - glo[1], ghi[2] - glo[2], RealType(1e-30)});
+    cstone::DeviceVector<RealType> phi(s.nodeCount);
+    if (s.nodeCount > 0)
+    {
+        const RealType *x = X.data(), *y = Y.data(), *z = Z.data();
+        const RealType k  = RealType(7.3) / L;
+        thrust::transform(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                          thrust::device_pointer_cast(phi.data()), [x, y, z, k] __device__ (size_t i) -> RealType {
+                              return sin(k * x[i] + RealType(0.3)) * cos(RealType(0.7) * k * y[i]) +
+                                     RealType(0.5) * sin(RealType(1.3) * k * z[i] + k * x[i]);
+                          });
+    }
+    // face form, owned elements, reverse-added
+    cstone::DeviceVector<RealType> acc;
+    faceFluxZero(acc, s.nodeCount);
+    const RealType* gamma  = s.penalisedProjection ? s.d_penaltyBeta.data() : nullptr;
+    const auto c           = faceFluxConn(s);
+    const size_t numLocal  = s.domain.localElementCount();
+    if (numLocal > 0)
+    {
+        faceFluxLaplacianKernel<KeyType, RealType, ElementTag><<<int((numLocal + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], X.data(), Y.data(), Z.data(), phi.data(), gamma,
+            s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(), acc.data(), s.domain.startIndex(), numLocal);
+        cudaCheckError();
+    }
+    s.domain.reverseExchangeNodeHaloAdd(acc);
+    // the outlet rows: - beta_i g_i . A_b with the corrector's gradient of phi (owned nodes, after the fold)
+    faceFluxEnsureOutlets(s);
+    if (s.nodeCount > 0 && s.d_outletAreaVecX.size() == s.nodeCount)
+    {
+        std::swap(s.d_phi, phi);
+        compute_pressure_increment_gradient<KeyType, RealType, ElementTag>(s, false);
+        faceFluxCloseGradient<KeyType, RealType, ElementTag>(s, s.d_phi.data(), nullptr, s.d_gradPhix, s.d_gradPhiy,
+                                                             s.d_gradPhiz);
+        std::swap(s.d_phi, phi);
+        const uint8_t* outlet = s.d_faceFluxOutlet.data();
+        const RealType *gx = s.d_gradPhix.data(), *gy = s.d_gradPhiy.data(), *gz = s.d_gradPhiz.data();
+        const RealType *ax = s.d_outletAreaVecX.data(), *ay = s.d_outletAreaVecY.data(), *az = s.d_outletAreaVecZ.data();
+        RealType* a           = acc.data();
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                         [outlet, gamma, gx, gy, gz, ax, ay, az, a] __device__ (size_t i) {
+                             if (!outlet[i]) return;
+                             const RealType b = gamma ? gamma[i] : RealType(1);
+                             a[i] -= b * (gx[i] * ax[i] + gy[i] * ay[i] + gz[i] * az[i]);
+                         });
+    }
+    // the assembled K on the DOF vector of phi
+    cstone::DeviceVector<RealType> xDof, yDof;
+    faceFluxZero(xDof, size_t(s.numTotalDofs));
+    faceFluxZero(yDof, size_t(s.numOwnedDofs));
+    if (s.nodeCount > 0)
+    {
+        const int* n2d   = s.d_node_to_dof.data();
+        const RealType* p = phi.data();
+        RealType* xd      = xDof.data();
+        const int nTot    = s.numTotalDofs;
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                         [n2d, p, xd, nTot] __device__ (size_t i) {
+                             const int d = n2d[i];
+                             if (d >= 0 && d < nTot) xd[d] = p[i];
+                         });
+    }
+    if (s.numOwnedDofs > 0)
+    {
+        faceFluxCsrApplyKernel<RealType><<<(s.numOwnedDofs + s.blockSize - 1) / s.blockSize, s.blockSize>>>(
+            s.d_rowPtr.data(), s.d_colInd.data(), s.Apre.valuesPtr(), xDof.data(), yDof.data(), s.numOwnedDofs);
+        cudaCheckError();
+    }
+    // |face form - K phi| over the free rows, against |K phi|
+    cstone::DeviceVector<RealType> diff, ref;
+    faceFluxZero(diff, s.nodeCount);
+    faceFluxZero(ref, s.nodeCount);
+    if (s.nodeCount > 0)
+    {
+        const int* n2d    = s.d_node_to_dof.data();
+        const uint8_t* own = s.ownershipMap().data();
+        const RealType* a = acc.data();
+        const RealType* yd = yDof.data();
+        RealType *dd = diff.data(), *rr = ref.data();
+        const int nOwned  = s.numOwnedDofs;
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                         [n2d, own, a, yd, dd, rr, nOwned] __device__ (size_t i) {
+                             const int d = n2d[i];
+                             if (own[i] != 1 || d < 0 || d >= nOwned) return;
+                             dd[i] = a[i] - yd[d];
+                             rr[i] = yd[d];
+                         });
+    }
+    RealType dMax, dSum, rMax, rSum;
+    faceFluxFreeRowNorms(s, diff, dMax, dSum, true);
+    faceFluxFreeRowNorms(s, ref, rMax, rSum, true);
+    const RealType rel = rMax > RealType(0) ? dMax / rMax : dMax;
+    if (s.rank == 0)
+        std::cout << "face flux: self-check of K's face form against the assembled K: max |difference| / max |K phi| = "
+                  << std::scientific << rel << std::defaultfloat << (rel < RealType(1e-10) ? " (ok)" : " (MISMATCH)") << "\n";
+    if (!(rel < RealType(1e-10)))
+    {
+        if (s.rank == 0)
+            std::cerr << "ERROR: face flux: the corrector's face form does not reproduce the pressure operator\n";
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+}
+
+// Free-slip walls, at setup (after the velocity matrices are wrapped): per axis, the slip nodes' mask
+// (the union of every rank's list, halo-complete, without the full Dirichlet nodes) and its owned
+// DOFs. Collective. Throws std::invalid_argument on every rank unless the BCs are the pump's.
+template<typename KeyType, typename RealType, typename ElementTag>
+void setupSlipWalls(NSStepper<KeyType, RealType, ElementTag>& s)
+{
+    bool any = false;
+    long long counts[3] = {0, 0, 0};
+    for (int a = 0; a < 3; ++a)
+    {
+        int local = s.slipNodes[a].empty() ? 0 : 1, global = 0;
+        MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        s.slipActive[a] = global != 0;
+        any             = any || s.slipActive[a];
+    }
+    if (!any) return;
+    if (s.bcKind != NSStepper<KeyType, RealType, ElementTag>::BCKind::Pump || s.d_isBdryNode.size() != s.nodeCount)
+        throw std::invalid_argument("slip walls need the pump boundary conditions (BCKind::Pump)");
+    const auto& own = s.ownershipMap();
+    for (int a = 0; a < 3; ++a)
+    {
+        if (!s.slipActive[a]) continue;
+        // The union of the ranks' lists: ghosts add to their owners, owners publish.
+        std::vector<RealType> h(s.nodeCount, RealType(0));
+        for (int li : s.slipNodes[a])
+            if (li >= 0 && size_t(li) < s.nodeCount) h[li] = RealType(1);
+        cstone::DeviceVector<RealType> proxy(s.nodeCount);
+        if (s.nodeCount > 0)
+            cudaCheckCall(cudaMemcpy(proxy.data(), h.data(), s.nodeCount * sizeof(RealType), cudaMemcpyHostToDevice));
+        s.domain.reverseExchangeNodeHaloAdd(proxy);
+        s.domain.exchangeNodeHalo(proxy);
+        s.d_isSlipNode[a].resize(s.nodeCount);
+        s.d_isSlipDof[a].resize(s.numOwnedDofs);
+        if (s.numOwnedDofs > 0)
+            thrust::fill(thrust::device_pointer_cast(s.d_isSlipDof[a].data()),
+                         thrust::device_pointer_cast(s.d_isSlipDof[a].data() + s.numOwnedDofs), uint8_t(0));
+        const RealType* m   = proxy.data();
+        const uint8_t* full = s.d_isBdryNode.data();
+        const uint8_t* o    = own.data();
+        const int* n2d      = s.d_node_to_dof.data();
+        uint8_t* node       = s.d_isSlipNode[a].data();
+        uint8_t* dof        = s.d_isSlipDof[a].data();
+        const int nOwned    = s.numOwnedDofs;
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                         [m, full, o, n2d, node, dof, nOwned] __device__ (size_t i) {
+                             const uint8_t on = (m[i] > RealType(0.5) && !full[i]) ? 1 : 0;
+                             node[i]          = on;
+                             const int d      = n2d[i];
+                             if (on && o[i] == 1 && d >= 0 && d < nOwned) dof[d] = 1;
+                         });
+        cudaCheckError();
+        counts[a] = s.numOwnedDofs > 0
+                        ? thrust::count(thrust::device, thrust::device_pointer_cast(dof),
+                                        thrust::device_pointer_cast(dof + s.numOwnedDofs), uint8_t(1))
+                        : 0;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, counts, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    wrapIntoSparseMatrix<RealType>(s.AvelSlip, s.numOwnedDofs, s.numTotalDofs, s.nnz, s.d_rowPtr.data(),
+                                   s.d_colInd.data(), s.d_valuesVel.data());
+    cudaCheckCall(cudaStreamSynchronize(0));
+    if (s.rank == 0)
+        std::cout << "  slip walls: " << counts[0] << " nodes with u = 0, " << counts[1] << " with v = 0, " << counts[2]
+                  << " with w = 0 (the other components free)\n";
+}
+
+// Free-slip walls: the component normal to each slip plane set to 0 on every local node of it.
+template<typename KeyType, typename RealType, typename ElementTag>
+void applySlipWalls(NSStepper<KeyType, RealType, ElementTag>& s, RealType* u, RealType* v, RealType* w)
+{
+    RealType* q[3] = {u, v, w};
+    for (int a = 0; a < 3; ++a)
+    {
+        if (!s.slipActive[a] || s.nodeCount == 0) continue;
+        const uint8_t* m = s.d_isSlipNode[a].data();
+        RealType* c      = q[a];
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                         [m, c] __device__ (size_t i) {
+                             if (m[i]) c[i] = RealType(0);
+                         });
+        cudaCheckError();
+    }
+}
+
+// Face flux: the stored flux F from the current nodal velocity (u . A per sub-control surface, no
+// Rhie-Chow bracket). Setup leaves F = 0, which is right for a fluid at rest; a caller that sets an
+// initial velocity calls this after it, or the first step's face-flux convection sees no flow.
+template<typename KeyType, typename RealType, typename ElementTag>
+void initFaceFluxFromVelocity(NSStepper<KeyType, RealType, ElementTag>& s)
+{
+    if (!s.useFaceFlux || s.elementCount == 0) return;
+    const auto c = faceFluxConn(s);
+    // coefRC = 0: the pressure and its gradient are not used (any valid node arrays).
+    faceFluxPredictKernel<KeyType, RealType, ElementTag><<<int((s.elementCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.domain.getNodeX().data(), s.domain.getNodeY().data(),
+        s.domain.getNodeZ().data(), s.d_u.data(), s.d_v.data(), s.d_w.data(), s.d_u.data(), s.d_u.data(), s.d_v.data(),
+        s.d_w.data(), nullptr, s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(), RealType(0), 1, 0,
+        nullptr, nullptr, nullptr, nullptr, s.d_faceFlux.data(), s.elementCount);
+    cudaCheckError();
+    cudaCheckCall(cudaStreamSynchronize(0));
+}
+
+// Whether the pressure has a prescribed level: a Dirichlet pressure row (a prescribed opening pressure,
+// a masked outlet) on some rank. Collective; cached after the first call (the mask is set at setup).
+// A pin is not counted: it fixes an arbitrary level (pressureIncrementMean).
+template<typename KeyType, typename RealType, typename ElementTag>
+bool pressureHasGauge(NSStepper<KeyType, RealType, ElementTag>& s)
+{
+    if (s.pressureGauged < 0)
+    {
+        int local = 0;
+        if (s.numOwnedDofs > 0 && s.d_isPressureBdryDof.size() == size_t(s.numOwnedDofs))
+            local = thrust::count(thrust::device, thrust::device_pointer_cast(s.d_isPressureBdryDof.data()),
+                                  thrust::device_pointer_cast(s.d_isPressureBdryDof.data() + s.numOwnedDofs),
+                                  uint8_t(1)) > 0
+                        ? 1
+                        : 0;
+        int global = 0;
+        MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        s.pressureGauged = global;
+    }
+    return s.pressureGauged != 0;
+}
+
 template<typename KeyType, typename RealType, typename ElementTag = HexTag>
 void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
                     RealType nu,
@@ -4513,6 +4901,49 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
     }
     pt.lap("area vectors");
 
+    if (s.useFaceFlux)
+    {
+        if (s.useRhieChow || s.useVMSStab || s.useRcImplicit || s.useRcOnly || s.useRcBlend || s.useFemProjection
+            || s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Periodic || s.outletBeta >= RealType(0))
+        {
+            if (s.rank == 0)
+                std::cerr << "ERROR: --face-flux excludes the other Rhie-Chow, VMS and FEM projection options, periodic "
+                             "boundaries and the outlet beta\n";
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        // Its Rhie-Chow bracket is the pressure stabilisation; PSPG would put tau L into K, which the
+        // corrector's face form does not carry.
+        if (s.usePSPG && s.rank == 0) std::cout << "face flux: PSPG off (the face flux carries the Rhie-Chow term)\n";
+        s.usePSPG = false;
+        faceFluxZero(s.d_faceFlux, s.elementCount * ElemTraits<ElementTag>::ScsPerElem);
+        // G's weights: sum over the owned elements of each node's share, reverse-added.
+        faceFluxZero(s.d_faceFluxGradW, s.nodeCount);
+        cstone::DeviceVector<RealType> zx, zy, zz, zphi;
+        faceFluxZero(zx, s.nodeCount);
+        faceFluxZero(zy, s.nodeCount);
+        faceFluxZero(zz, s.nodeCount);
+        faceFluxZero(zphi, s.nodeCount);
+        const auto c          = faceFluxConn(s);
+        const size_t numLocal = s.domain.localElementCount();
+        if (numLocal > 0)
+        {
+            faceFluxNodalGradientKernel<KeyType, RealType, ElementTag><<<int((numLocal + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], d_x.data(), d_y.data(), d_z.data(), zphi.data(), zx.data(),
+                zy.data(), zz.data(), s.d_faceFluxGradW.data(), s.domain.startIndex(), numLocal);
+            cudaCheckError();
+        }
+        s.domain.reverseExchangeNodeHaloAdd(s.d_faceFluxGradW);
+        if (s.rank == 0)
+            std::cout << "face flux: the projection on a stored face flux (" << ElemTraits<ElementTag>::ScsPerElem
+                      << " per element), Rhie-Chow scale " << s.faceFluxRcScale << " times (beta_L beta_R)^"
+                      << s.faceFluxRcBetaPower
+                      << (s.faceFluxRcSmoothMode == 1   ? ", smooth half without the fixed velocity components"
+                          : s.faceFluxRcSmoothMode == 2 ? ", smooth half as u** carries it"
+                                                        : "")
+                      << "\n";
+        pt.lap("face flux");
+    }
+
     // PSPG (tau L added to the pressure operator) is implemented for tets only. With Hypre the
     // pressure operator is the compact CVFEM K, on which PSPG is inert (tau ~ h^2); the hex
     // runs without it.
@@ -4698,166 +5129,12 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
         }
     }
 
-    // Assemble the matrix-free DDT operator into a CSR matrix with the
-    // DEDICATED two-hop-through-shared-node sparsity. The operator
-    // A = D M^-1 D^T couples pairs (r,c) of nodes that share ANY face-endpoint
-    // i, INCLUDING the case where r and c live in different hex elements
-    // that share only the corner i. buildFullSparsity only emits intra-element
-    // pairs, so cross-element pairs that the assembler kernel writes get
-    // silently dropped by atomicAddSparseEntry's binary search. The dedicated
-    // buildDDTSparsity uses the same node->element CSR the assembler uses
-    // and emits exactly the pairs the assembler writes; verified bit-exact
-    // against applyDDTPerNode via MARS_DDT_PROBE_DIFF=1.
-    //
-    // Hex branch: buildDDTSparsity / assembleDDTPerNodeKernel spell std::get<7>
-    // and the fixed hex 8-corner / nodeFaces[8][3] incidence. The TET branch
-    // (else if constexpr below) is the parallel path: buildDDTSparsityTet /
-    // assembleDDTPerNodeKernelTet with the 4-corner / nodeFaces[4][3] / 6-SCS
-    // incidence. if constexpr keeps each block's std::get<>/table out of the
-    // other element's compile. Both produce the same assembled A = D M^-1 D^T;
-    // the matrix-free applyDDTPerNode path is independent and untouched.
     if constexpr (std::is_same_v<ElementTag, HexTag>)
     {
-    const auto& d_n2eOff_sparsity  = s.domain.getNodeToElementOffsets();
-    const auto& d_n2eList_sparsity = s.domain.getNodeToElementList();
-    s.d_rowPtrDDT.resize(s.numTotalDofs + 1);
-    s.d_diagPtrDDT.resize(s.numTotalDofs);
-    s.nnzDDT = CvfemSparsityBuilder<KeyType>::buildDDTSparsity(
-        std::get<0>(d_conn).data(), std::get<1>(d_conn).data(), std::get<2>(d_conn).data(),
-        std::get<3>(d_conn).data(), std::get<4>(d_conn).data(), std::get<5>(d_conn).data(),
-        std::get<6>(d_conn).data(), std::get<7>(d_conn).data(),
-        s.elementCount, s.nodeCount,
-        d_n2eOff_sparsity.data(), d_n2eList_sparsity.data(),
-        s.d_node_to_dof.data(), s.numTotalDofs,
-        s.d_rowPtrDDT.data(), nullptr, nullptr, 0);
-    s.d_colIndDDT.resize(s.nnzDDT);
-    CvfemSparsityBuilder<KeyType>::buildDDTSparsity(
-        std::get<0>(d_conn).data(), std::get<1>(d_conn).data(), std::get<2>(d_conn).data(),
-        std::get<3>(d_conn).data(), std::get<4>(d_conn).data(), std::get<5>(d_conn).data(),
-        std::get<6>(d_conn).data(), std::get<7>(d_conn).data(),
-        s.elementCount, s.nodeCount,
-        d_n2eOff_sparsity.data(), d_n2eList_sparsity.data(),
-        s.d_node_to_dof.data(), s.numTotalDofs,
-        s.d_rowPtrDDT.data(), s.d_colIndDDT.data(), s.d_diagPtrDDT.data(), 0);
-    s.d_valuesDDT.resize(s.nnzDDT);
-    thrust::fill(thrust::device_pointer_cast(s.d_valuesDDT.data()),
-                 thrust::device_pointer_cast(s.d_valuesDDT.data() + s.nnzDDT),
-                 RealType(0));
-    {
-        // Node-driven assembly: one thread per OWNED node i, gather all
-        // SCS faces incident to i via the node->element CSR (which spans
-        // local + halo elements), enumerate all face pairs (g, f), and
-        // contribute analytically. Captures cross-element face pairs that
-        // a per-element kernel would miss because of the per-node M^-1
-        // step in applyDDTPerNode (root cause documented above the kernel).
-        const auto& d_n2eOff  = s.domain.getNodeToElementOffsets();
-        const auto& d_n2eList = s.domain.getNodeToElementList();
-        if (s.nodeCount > 0)
-        {
-            cstone::DeviceVector<int> d_overflow(1, 0);
-            int nBlocks = int((s.nodeCount + s.blockSize - 1) / s.blockSize);
-            assembleDDTPerNodeKernel<KeyType, RealType><<<nBlocks, s.blockSize>>>(
-                std::get<0>(d_conn).data(), std::get<1>(d_conn).data(),
-                std::get<2>(d_conn).data(), std::get<3>(d_conn).data(),
-                std::get<4>(d_conn).data(), std::get<5>(d_conn).data(),
-                std::get<6>(d_conn).data(), std::get<7>(d_conn).data(),
-                s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(),
-                d_n2eOff.data(), d_n2eList.data(),
-                s.d_node_to_dof.data(), d_nodeOwnership.data(),
-                s.d_massNode.data(),
-                s.d_rowPtrDDT.data(), s.d_colIndDDT.data(), s.numOwnedDofs,
-                s.d_valuesDDT.data(), s.nodeCount, d_overflow.data());
-            cudaDeviceSynchronize();
-            int overflow = 0;
-            cudaMemcpy(&overflow, d_overflow.data(), sizeof(int), cudaMemcpyDeviceToHost);
-            if (overflow > 0)
-            {
-                std::cerr << "ERROR: rank " << s.rank << ": " << overflow
-                          << " nodes have more SCS faces than the hex D M^-1 D^T assembly holds ("
-                          << ElemTraits<HexTag>::MaxFacesPerNode << ", mars_element_traits.hpp)\n";
-                MPI_Abort(MPI_COMM_WORLD, 1);
-            }
-        }
-        // Post-assembly health check: every owned row must have a non-zero
-        // diagonal entry (Hypre BoomerAMG strength-of-connection asserts on
-        // |A[i,i]| > 0; missing or zero diag is a documented cause of
-        // HYPRE_ERROR_GENERIC on setup). Run on rank 0 only since this is
-        // a structural property -- all ranks should see the same answer for
-        // their own owned rows. (Print only if a defect is found.)
-        if (s.rank == 0)
-        {
-            std::vector<int> hRowPtr(s.numOwnedDofs + 1);
-            cudaMemcpy(hRowPtr.data(), s.d_rowPtrDDT.data(),
-                       (s.numOwnedDofs + 1) * sizeof(int), cudaMemcpyDeviceToHost);
-            std::vector<int> hColInd(hRowPtr[s.numOwnedDofs]);
-            std::vector<RealType> hVals(hRowPtr[s.numOwnedDofs]);
-            cudaMemcpy(hColInd.data(), s.d_colIndDDT.data(),
-                       hRowPtr[s.numOwnedDofs] * sizeof(int), cudaMemcpyDeviceToHost);
-            cudaMemcpy(hVals.data(), s.d_valuesDDT.data(),
-                       hRowPtr[s.numOwnedDofs] * sizeof(RealType), cudaMemcpyDeviceToHost);
-            int emptyRows = 0, missingDiag = 0, zeroDiag = 0, negDiag = 0;
-            int firstEmpty = -1, firstMissingDiag = -1;
-            RealType minDiag = 1e30, maxDiag = -1e30;
-            for (int r = 0; r < s.numOwnedDofs; ++r)
-            {
-                int rs = hRowPtr[r], re = hRowPtr[r + 1];
-                if (re == rs) { emptyRows++; if (firstEmpty<0) firstEmpty=r; continue; }
-                int diagIdx = -1;
-                for (int k = rs; k < re; ++k) if (hColInd[k] == r) { diagIdx = k; break; }
-                if (diagIdx < 0) {
-                    missingDiag++;
-                    if (firstMissingDiag<0) firstMissingDiag=r;
-                    continue;
-                }
-                RealType d = hVals[diagIdx];
-                if (d == RealType(0)) zeroDiag++;
-                else if (d < RealType(0)) negDiag++;
-                if (d < minDiag) minDiag = d;
-                if (d > maxDiag) maxDiag = d;
-            }
-            std::cout << "  [DDT-health] emptyRows=" << emptyRows
-                      << " missingDiag=" << missingDiag
-                      << " zeroDiag=" << zeroDiag
-                      << " negDiag=" << negDiag
-                      << " diag range=[" << minDiag << ", " << maxDiag << "]\n";
-            if (emptyRows > 0)
-                std::cout << "    first empty row: " << firstEmpty << "\n";
-            if (missingDiag > 0)
-                std::cout << "    first missing-diag row: " << firstMissingDiag << "\n";
-        }
+        // The pressure mask can use the DDT diagonal even with the K solve.
+        setupHexDDT<KeyType, RealType>(s, d_conn, d_nodeOwnership.data());
+        pt.lap("Hex8 pressure operator setup");
     }
-    pt.lap("assembly D M^-1 D^T (node-driven, 27-NNZ)");
-
-    // Optional diagonal shift on the DDT matrix: A := A + eps * I. Hypre PCG
-    // strictly requires SPD. D M^-1 D^T is SPSD (constant mode in nullspace);
-    // even with the pin BC, near-null modes survive in finite precision and
-    // trigger PCG's pAp <= 0 check, returning error 1. A small diagonal shift
-    // breaks the null mode (operator becomes A + eps*I with smallest eigenvalue
-    // >= eps > 0) at the cost of perturbing the projection slightly. Default
-    // 0 (no shift); set env MARS_DDT_DIAG_SHIFT=1e-10 to enable.
-    {
-        const char* shiftEnv = std::getenv("MARS_DDT_DIAG_SHIFT");
-        RealType eps = (shiftEnv) ? RealType(std::atof(shiftEnv)) : RealType(0);
-        if (eps > RealType(0))
-        {
-            int dofBlocks = (s.numOwnedDofs + s.blockSize - 1) / s.blockSize;
-            const int* dpDdt = s.d_diagPtrDDT.data();
-            RealType* vDdt   = s.d_valuesDDT.data();
-            int n            = s.numOwnedDofs;
-            thrust::for_each(thrust::device,
-                thrust::counting_iterator<int>(0),
-                thrust::counting_iterator<int>(n),
-                [dpDdt, vDdt, eps] __device__ (int r) {
-                    vDdt[dpDdt[r]] += eps;
-                });
-            cudaDeviceSynchronize();
-            if (s.rank == 0)
-                std::cout << "  [DDT] diagonal shift A := A + "
-                          << std::scientific << eps << " * I (Hypre SPD regularization)\n"
-                          << std::defaultfloat;
-        }
-    }
-    } // end if constexpr hex (DDT operator block)
 
     // Tet DDT operator: same assembled A = D M^-1 D^T path as hex above, but
     // tet has 4 corners / 6 SCS edges so it goes through buildDDTSparsityTet
@@ -5738,13 +6015,13 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
     // line ~3429-3460 (d_isPressureBdryNode). Re-uses the generic
     // buildPressureBdryNodeMaskKernel: it takes any per-DOF mask + optional
     // pin and writes the per-NODE result.
-    if (s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Channel
-        || s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Pump)
+    // The masked face gradient also needs the prescribed velocities on cavity walls.
+    using VelocityBC = typename NSStepper<KeyType, RealType, ElementTag>::BCKind;
+    if (s.bcKind == VelocityBC::Channel || s.bcKind == VelocityBC::Pump ||
+        (s.bcKind == VelocityBC::Cavity && s.useFaceFlux && s.faceFluxRcSmoothMode != 0))
     {
         s.d_isBdryNode.resize(s.nodeCount);
-        thrust::fill(thrust::device_pointer_cast(s.d_isBdryNode.data()),
-                     thrust::device_pointer_cast(s.d_isBdryNode.data() + s.nodeCount),
-                     uint8_t(0));
+        if (s.nodeCount > 0)
         {
             int nodeBlocks = int((s.nodeCount + s.blockSize - 1) / s.blockSize);
             const uint8_t* maskPtr = (s.d_isBdryDof.size() > 0)
@@ -5753,7 +6030,7 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
                 s.d_node_to_dof.data(), d_nodeOwnership.data(),
                 maskPtr, /*pinDof=*/-1,
                 s.d_isBdryNode.data(), s.nodeCount, s.numOwnedDofs);
-            cudaDeviceSynchronize();
+            cudaCheckError();
         }
         // Forward halo via RealType proxy (cstone exchangeNodeHalo is locked
         // to the domain's RealType). Proxy values are 0.0/1.0; cast back via
@@ -6907,45 +7184,10 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
         pt.lap("BD pressure stabilization");
     }
 
-    // Cache the DDT diagonal (BC-modified, post-shift) for use as the Jacobi
-    // preconditioner in solvePressureDDT. Single O(numOwnedDofs) kernel; the
-    // diagonal stays valid for the whole run because BC enforcement and the
-    // optional shift are setup-time-only modifications of s.d_valuesDDT.
-    // Note: BD-periodic adds matrix-free terms inside applyDDTPerNode that are
-    // NOT reflected in s.d_valuesDDT, so this cached diagonal will be slightly
-    // off the actual operator diagonal on periodic runs. Acceptable: Jacobi
-    // is a preconditioner, not the exact inverse; a small mismatch only slows
-    // convergence, not correctness.
     if (s.numOwnedDofs > 0 && s.nnzDDT > 0)
     {
-        s.d_diagDDT.resize(s.numOwnedDofs);
-        int dofBlocks = (s.numOwnedDofs + s.blockSize - 1) / s.blockSize;
-        extractDiagByDiagPtrKernel<RealType><<<dofBlocks, s.blockSize>>>(
-            s.d_diagPtrDDT.data(), s.d_valuesDDT.data(),
-            s.d_diagDDT.data(), s.numOwnedDofs);
-        cudaDeviceSynchronize();
-        // Cavity-only override: the cavity pin is enforced in the matrix-free
-        // applyDDTPerNode as an identity row (out[pin]=phi[pin], effective
-        // diag=1.0), but the assembled s.d_valuesDDT keeps the pin's native
-        // diagonal (~0.04-0.14) via enforcePinRowKeepDiagKernel. Without this
-        // override the Jacobi step would compute z[pin] = r[pin]/0.04 = ~25x
-        // amplification at the pin DOF every iter -- biasing the global
-        // search direction and producing the |gphi|~5x divergence injection
-        // observed earlier in this session before the loop-bound fix landed.
-        // Whole-FACE Dirichlet (channel, pumpDp>0) gets diag=1 from
-        // enforceBcMatrixKernel so it needs no override. The pump SINGLE-PIN now
-        // keeps its native diagonal in s.d_valuesDDT (the AMG-spike fix above), so
-        // it ALSO needs the diag=1 override here -- the matrix-free applyDDTPerNode
-        // treats the pin as an identity row (effective diag=1), and an un-overridden
-        // ~0.04 would amplify r[pin] by ~25x in the Jacobi step. Both the cavity
-        // pin and the pump single-pin are flagged by pressurePinDof>=0.
-        // Predicted Jacobi-PCG pump iter count: ~400-700 to 1e-8.
-        if (s.pressurePinDof >= 0)
-        {
-            RealType one = RealType(1);
-            cudaMemcpy(s.d_diagDDT.data() + s.pressurePinDof, &one,
-                       sizeof(RealType), cudaMemcpyHostToDevice);
-        }
+        const int pin = s.pressurePinDof;
+        cacheDdtDiagonal<KeyType, RealType, ElementTag>(s, d_conn, d_nodeOwnership.data(), pin);
     }
     else if (s.numOwnedDofs > 0 && s.pressureSolve == PressureSolveKind::DDT
              && std::is_same_v<ElementTag, TetTag>)
@@ -7035,12 +7277,15 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
     // ~1/diag, biasing the CG search direction. The floor caps amplification
     // at 1/eps. 1e-3 fraction is the PETSc/Hypre default; env override
     // MARS_DDT_JACOBI_CLIP_FRAC=F sets eps = F * max(diag).
-    if (s.d_diagDDT.size() == static_cast<size_t>(s.numOwnedDofs) && s.numOwnedDofs > 0)
+    // Ranks without owned rows still participate in the Hex8 maximum.
+    const bool hasDiagonal = s.numOwnedDofs > 0 && s.d_diagDDT.size() == size_t(s.numOwnedDofs);
+    if (hasDiagonal || std::is_same_v<ElementTag, HexTag>)
     {
-        RealType localMax = mars::reduce(
-            thrust::device_pointer_cast(s.d_diagDDT.data()),
-            thrust::device_pointer_cast(s.d_diagDDT.data() + s.numOwnedDofs),
-            RealType(0), thrust::maximum<RealType>());
+        RealType localMax = 0;
+        if (hasDiagonal)
+            localMax = mars::reduce(thrust::device_pointer_cast(s.d_diagDDT.data()),
+                                    thrust::device_pointer_cast(s.d_diagDDT.data() + s.numOwnedDofs),
+                                    RealType(0), thrust::maximum<RealType>());
         RealType globalMax = localMax;
         if (s.numRanks > 1)
         {
@@ -7112,7 +7357,7 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
     pt.lap("DDT diagonal cache (for Jacobi PCG)");
 
     // Wrap into SparseMatrix for the solvers. Avel and Apre share K's 27-NNZ
-    // layout; AddT uses its own reduced 7-NNZ layout (rowPtrDDT/colIndDDT).
+    // layout; AddT uses its own two-hop layout (rowPtrDDT/colIndDDT).
     // Avel_bdf2 (when present) uses the SAME row layout as Avel but with the
     // 3M/(2 dt) mass coefficient instead of M/dt; used from step 1 of BDF2.
     wrapIntoSparseMatrix<RealType>(s.Avel, s.numOwnedDofs, s.numTotalDofs, s.nnz,
@@ -7122,6 +7367,7 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
         wrapIntoSparseMatrix<RealType>(s.Avel_bdf2, s.numOwnedDofs, s.numTotalDofs, s.nnz,
                                        s.d_rowPtr.data(), s.d_colInd.data(), s.d_valuesVel_bdf2.data());
     }
+    setupSlipWalls(s);
     // Semi-implicit advection snapshots the WRAPPED values, not d_valuesVel:
     // wrapIntoSparseMatrix copies into the matrix's own storage, so Avel is the
     // buffer the solver actually reads and the only one worth restoring.
@@ -7738,7 +7984,8 @@ int solveOneComponent(NSStepper<KeyType, RealType, ElementTag>& s,
         // forceGmres wins over the env knob: PCG on a non-symmetric matrix is
         // wrong, not just slow, so it must not be reachable by mistake.
         // Retained boundary columns make a nonzero Dirichlet row system nonsymmetric.
-        const bool outletPressure = (s.outletBeta >= RealType(0) || s.outletPressureLift) && &A == &s.Apre;
+        // So do the face-flux projection's outlet rows (Robin rows: row-only).
+        const bool outletPressure = (s.outletBeta >= RealType(0) || s.outletPressureLift || s.useFaceFlux) && &A == &s.Apre;
         KrylovHint krylovEff = (forceGmres || outletPressure) ? KrylovHint::GMRES : krylov;
         // Both outlet variants require GMRES regardless of the debug override.
         if (!forceGmres && !outletPressure)
@@ -8350,7 +8597,7 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
                       << (useJacobi
                           ? (std::is_same_v<ElementTag, TetTag>
                              ? "Jacobi (diag from s.d_diagDDT; matrix-free area+mass)"
-                             : "Jacobi (diag from s.d_diagDDT; extracted from assembled s.d_valuesDDT)")
+                             : "Jacobi (cached Hex8 pressure diagonal)")
                           : "NONE (un-precond)")
                       << "\n";
             if (useJacobi)
@@ -9006,6 +9253,25 @@ void runPredictorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
             s, s.d_p,
             (s.d_pTraceOutlet.size() == s.nodeCount ? s.d_pTraceOutlet.data() : nullptr),
             s.d_gradPx, s.d_gradPy, s.d_gradPz);
+        // Face flux: the outlets' pressure enters through the closure (p_bar - p_i) A_b / V_i, not a
+        // Dirichlet row (mars_face_flux.hpp).
+        if (s.useFaceFlux)
+        {
+            const bool target = s.d_pPhiTargetDof.size() == size_t(s.numOwnedDofs);
+            if (target)
+            {
+                // p_bar^n: the target of the last step (the first step: this one's, no change).
+                if (s.d_faceFluxTargetPrev.size() != s.d_pPhiTargetDof.size()) s.d_faceFluxTargetPrev = s.d_pPhiTargetDof;
+                s.d_faceFluxTargetDelta.resize(s.d_pPhiTargetDof.size());
+                if (s.numOwnedDofs > 0)
+                    thrust::transform(thrust::device, thrust::device_pointer_cast(s.d_pPhiTargetDof.data()),
+                                      thrust::device_pointer_cast(s.d_pPhiTargetDof.data() + s.numOwnedDofs),
+                                      thrust::device_pointer_cast(s.d_faceFluxTargetPrev.data()),
+                                      thrust::device_pointer_cast(s.d_faceFluxTargetDelta.data()), thrust::minus<RealType>());
+            }
+            faceFluxCloseGradient<KeyType, RealType, ElementTag>(s, s.d_p.data(), target ? s.d_faceFluxTargetPrev.data() : nullptr,
+                                                                 s.d_gradPx, s.d_gradPy, s.d_gradPz);
+        }
         s.lastGradPRms = rmsOwnedInterior3<KeyType, RealType, ElementTag>(
             s, s.d_gradPx, s.d_gradPy, s.d_gradPz);
     }
@@ -9420,7 +9686,25 @@ void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealT
                     cNew - cOld, velVals, s.numOwnedDofs);
             }
 
-            if (s.elementCount > 0)
+            if (s.elementCount > 0 && s.useFaceFlux && s.faceFluxConvection)
+            {
+                // Upwind on the stored flux F^n (mars_face_flux.hpp), all local elements, owned rows;
+                // the outlets' boundary faces on the diagonal.
+                const auto c = faceFluxConn(s);
+                int eB       = int((s.elementCount + s.blockSize - 1) / s.blockSize);
+                faceFluxConvectionKernel<KeyType, RealType, ElementTag><<<eB, s.blockSize>>>(
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.d_faceFlux.data(), s.faceFluxUpwindEps,
+                    s.d_node_to_dof.data(), s.d_isBdryDof.data(), s.d_rowPtr.data(), s.d_colInd.data(), velVals,
+                    s.numOwnedDofs, s.elementCount);
+                faceFluxEnsureOutlets(s);
+                if (s.nodeCount > 0 && s.d_outletAreaVecX.size() == s.nodeCount)
+                    faceFluxOutletConvectionKernel<RealType><<<int((s.nodeCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+                        s.d_faceFluxOutlet.data(), s.d_u.data(), s.d_v.data(), s.d_w.data(), s.d_outletAreaVecX.data(),
+                        s.d_outletAreaVecY.data(), s.d_outletAreaVecZ.data(), s.d_node_to_dof.data(), s.d_isBdryDof.data(),
+                        s.d_diagPtr.data(), velVals, s.numOwnedDofs, s.nodeCount, s.faceFluxBackflowBeta,
+                        s.d_faceFluxBackflowBetaNode.size() == s.nodeCount ? s.d_faceFluxBackflowBetaNode.data() : nullptr);
+            }
+            else if (s.elementCount > 0)
             {
                 // All local elements (owned + halo), owned rows only -- the same
                 // pattern the PSPG stiffness scatter uses. No reverse fold is
@@ -9460,10 +9744,39 @@ void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealT
     cstone::DeviceVector<RealType> b(s.numOwnedDofs);
     cstone::DeviceVector<RealType> xVec(s.numTotalDofs);
 
+    // Face-flux convection, second order: per component the deferred correction's net outflow per
+    // control volume, from u^n and G u^n (lagged; mars_face_flux.hpp), subtracted from the RHS.
+    cstone::DeviceVector<RealType> hoSrc[3];
+    const bool faceFluxHO = s.useFaceFlux && s.faceFluxConvection && s.faceFluxSecondOrder && s.implicitAdvection;
+    if (faceFluxHO)
+    {
+        const cstone::DeviceVector<RealType>* comp[3] = {&s.d_u, &s.d_v, &s.d_w};
+        const auto c          = faceFluxConn(s);
+        const size_t numLocal = s.domain.localElementCount();
+        cstone::DeviceVector<RealType> gx, gy, gz;
+        for (int k = 0; k < 3; ++k)
+        {
+            faceFluxNodalGradient<KeyType, RealType, ElementTag>(s, comp[k]->data(), gx, gy, gz);
+            faceFluxZero(hoSrc[k], s.nodeCount);
+            if (numLocal > 0)
+            {
+                faceFluxDeferredCorrectionKernel<KeyType, RealType, ElementTag><<<int((numLocal + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.domain.getNodeX().data(), s.domain.getNodeY().data(),
+                    s.domain.getNodeZ().data(), s.d_faceFlux.data(), s.faceFluxUpwindEps, comp[k]->data(), gx.data(),
+                    gy.data(), gz.data(), s.faceFluxLimiter, s.faceFluxVenkatC, hoSrc[k].data(), s.domain.startIndex(),
+                    numLocal);
+                cudaCheckError();
+            }
+            s.domain.reverseExchangeNodeHaloAdd(hoSrc[k]);
+        }
+    }
+
     auto runImplicit = [&] (cstone::DeviceVector<RealType>& qStar,
                              cstone::DeviceVector<RealType>& qStarStar,
                              cstone::DeviceVector<RealType>& qTarget,
-                             const cstone::DeviceVector<RealType>& qLift) -> int
+                             const cstone::DeviceVector<RealType>& qLift,
+                             const cstone::DeviceVector<RealType>& qHO,
+                             int axis) -> int
     {
         // RHS = (mass coef) * mass * qStar; coef = 1/dt for BDF1, 3/(2dt) for BDF2.
         thrust::fill(thrust::device_pointer_cast(b.data()),
@@ -9484,6 +9797,20 @@ void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealT
                               thrust::device_pointer_cast(qLift.data()), bp,
                               thrust::minus<RealType>());
             cudaDeviceSynchronize();
+        }
+        // Face-flux convection's deferred correction (owned rows; Dirichlet rows are overwritten below).
+        if (qHO.size() == s.nodeCount && s.nodeCount > 0)
+        {
+            const int* n2d    = s.d_node_to_dof.data();
+            const uint8_t* own = d_nodeOwnership.data();
+            const RealType* h = qHO.data();
+            RealType* bb      = b.data();
+            const int nOwned  = s.numOwnedDofs;
+            thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(s.nodeCount),
+                             [n2d, own, h, bb, nOwned] __device__ (size_t i) {
+                                 const int d = n2d[i];
+                                 if (own[i] == 1 && d >= 0 && d < nOwned) bb[d] -= h[i];
+                             });
         }
 
         enforceBcRhsFromTargetKernel<RealType><<<nodeBlocks, s.blockSize>>>(
@@ -9541,17 +9868,47 @@ void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealT
         // operator, BoomerAMG is not.
         const bool nonSym = s.implicitAdvection
                             && (std::is_same_v<ElementTag, TetTag> || std::is_same_v<ElementTag, HexTag>);
+        // Free-slip walls: this component is 0 at the slip nodes of its axis. Their rows (and columns,
+        // which keeps a symmetric matrix symmetric for CG; the value is 0, so no lift) become identity
+        // rows of a copy of the step's matrix, and their RHS 0.
+        auto& Astep = bdf2Active ? s.Avel_bdf2 : s.Avel;
+        const bool slip = s.slipActive[axis];
+        if (slip)
+        {
+            const int dofBlocks = (s.numOwnedDofs + s.blockSize - 1) / s.blockSize;
+            if (s.nnz > 0)
+                cudaCheckCall(cudaMemcpy(s.AvelSlip.valuesPtr(), Astep.valuesPtr(), size_t(s.nnz) * sizeof(RealType),
+                                         cudaMemcpyDeviceToDevice));
+            if (s.numOwnedDofs > 0)
+            {
+                enforceBcMatrixKernel<RealType><<<dofBlocks, s.blockSize>>>(
+                    s.d_isSlipDof[axis].data(), s.d_rowPtr.data(), s.d_colInd.data(), s.d_diagPtr.data(),
+                    s.AvelSlip.valuesPtr(), s.numOwnedDofs);
+                enforceBcColMatrixKernelByNode<RealType><<<dofBlocks, s.blockSize>>>(
+                    s.d_isSlipNode[axis].data(), s.d_node_to_dof.data(), s.d_dofToNode.data(), s.numTotalDofs,
+                    s.d_rowPtr.data(), s.d_colInd.data(), s.AvelSlip.valuesPtr(), s.numOwnedDofs);
+                const uint8_t* m = s.d_isSlipDof[axis].data();
+                RealType* bb     = b.data();
+                RealType* xx     = xVec.data();
+                thrust::for_each(thrust::device, thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(s.numOwnedDofs),
+                                 [m, bb, xx] __device__ (int d) {
+                                     if (m[d]) bb[d] = xx[d] = RealType(0);
+                                 });
+            }
+            cudaCheckError();
+            cudaCheckCall(cudaStreamSynchronize(0));
+        }
         return solveOneComponent<KeyType, RealType, ElementTag>(
             s, b, xVec, qStarStar,
-            bdf2Active ? s.Avel_bdf2 : s.Avel,
+            slip ? s.AvelSlip : Astep,
             nonSym ? KrylovHint::GMRES : KrylovHint::PCG,
             /*forceCG=*/!nonSym, /*unscaleInvSqrt=*/nullptr,
             /*precondMat=*/nullptr, /*forceGmres=*/nonSym);
     };
 
-    s.lastUIters = runImplicit(s.d_uStar, s.d_uStarStar, s.d_uTarget, s.d_velLiftU);
-    s.lastVIters = runImplicit(s.d_vStar, s.d_vStarStar, s.d_vTarget, s.d_velLiftV);
-    s.lastWIters = runImplicit(s.d_wStar, s.d_wStarStar, s.d_wTarget, s.d_velLiftW);
+    s.lastUIters = runImplicit(s.d_uStar, s.d_uStarStar, s.d_uTarget, s.d_velLiftU, hoSrc[0], 0);
+    s.lastVIters = runImplicit(s.d_vStar, s.d_vStarStar, s.d_vTarget, s.d_velLiftV, hoSrc[1], 1);
+    s.lastWIters = runImplicit(s.d_wStar, s.d_wStarStar, s.d_wTarget, s.d_velLiftW, hoSrc[2], 2);
 
     // Sync ghosts of q** for the divergence scatter (face donors read q** at
     // ghost corners on rank boundaries).
@@ -9658,11 +10015,15 @@ void addFemOpeningSurfaceTerm(NSStepper<KeyType, RealType, ElementTag>& s,
 template<typename KeyType, typename RealType, typename ElementTag>
 bool scsOpeningBoundaryActive(const NSStepper<KeyType, RealType, ElementTag>& s)
 {
+    // Assembled DDT; or the face-flux projection on K (divT gradient, validateFaceFlux), whose RHS is
+    // built from the same divAccNode and which would otherwise miss the inlet's flux. The eligible
+    // outlets are skipped inside (their flux is the face flux's).
+    const bool operatorTakesIt = (s.pressureSolve == PressureSolveKind::DDT && s.nnzDDT > 0) ||
+                                 (s.useFaceFlux && s.pressureSolve == PressureSolveKind::K);
     return !s.useFemProjection
         && !s.useOpeningFluxSource
-        && s.pressureSolve == PressureSolveKind::DDT
+        && operatorTakesIt
         && s.solverKind == SolverKind::Hypre
-        && s.nnzDDT > 0
         && std::getenv("MARS_HYPRE_USE_DDT") == nullptr;
 }
 
@@ -9681,8 +10042,9 @@ void addScsOpeningBoundaryTerm(NSStepper<KeyType, RealType, ElementTag>& s,
         vx, vy, vz,
         s.d_inletAreaVecX.data(),  s.d_inletAreaVecY.data(),  s.d_inletAreaVecZ.data(),
         s.d_outletAreaVecX.data(), s.d_outletAreaVecY.data(), s.d_outletAreaVecZ.data(),
-        ownership, divAccNode.data(), s.nodeCount);
-    cudaDeviceSynchronize();
+        ownership, divAccNode.data(), s.nodeCount,
+        s.useFaceFlux && s.d_faceFluxOutlet.size() == s.nodeCount ? s.d_faceFluxOutlet.data() : nullptr);
+    cudaCheckError();
 }
 
 // -------------------------------------------------------------------------
@@ -9743,7 +10105,53 @@ void runPressureSolveStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType 
     cstone::DeviceVector<RealType> xVec(s.numTotalDofs);
 
     cstone::DeviceVector<RealType> d_divAccNode(s.nodeCount, RealType(0));
-    if (eBlocks > 0)
+    // Face-flux projection: F* on every local element (halo included: the formula is element-local
+    // on halo-complete nodal fields, so every rank gets the same values), from u** and, when its
+    // scale is not 0, the Rhie-Chow bracket on p^n. The bracket's smooth term is the gradient the
+    // predictor used (d_gradP*, which holds zeros on ghosts: copied and exchanged here), so it swaps
+    // exactly what u** carries.
+    if (s.useFaceFlux)
+    {
+        if (!s.penalisedProjection && !s.faceFluxOperatorBuilt)
+            faceFluxPressureOperator<KeyType, RealType, ElementTag>(s, nullptr);
+        if (!s.faceFluxChecked)
+        {
+            faceFluxSelfCheck<KeyType, RealType, ElementTag>(s);
+            s.faceFluxChecked = true;
+        }
+        cstone::DeviceVector<RealType> gpx, gpy, gpz;
+        if (s.faceFluxRcScale != RealType(0))
+        {
+            gpx = s.d_gradPx;
+            gpy = s.d_gradPy;
+            gpz = s.d_gradPz;
+            s.domain.exchangeNodeHalo(gpx);
+            s.domain.exchangeNodeHalo(gpy);
+            s.domain.exchangeNodeHalo(gpz);
+        }
+        if (s.elementCount > 0)
+        {
+            faceFluxPredictKernel<KeyType, RealType, ElementTag><<<int((s.elementCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+                c0, c1, c2, c3, c4, c5, c6, c7, s.domain.getNodeX().data(), s.domain.getNodeY().data(),
+                s.domain.getNodeZ().data(), uIter ? uIter : s.d_uStarStar.data(), vIter ? vIter : s.d_vStarStar.data(),
+                wIter ? wIter : s.d_wStarStar.data(), s.d_p.data(), gpx.data(), gpy.data(), gpz.data(),
+                s.penalisedProjection ? s.d_penaltyBeta.data() : nullptr, s.d_areaVec_x.data(),
+                s.d_areaVec_y.data(), s.d_areaVec_z.data(), s.faceFluxRcScale / (invDt * rho), s.faceFluxRcBetaPower,
+                s.faceFluxRcSmoothMode, s.d_isBdryNode.size() == s.nodeCount ? s.d_isBdryNode.data() : nullptr,
+                s.d_isSlipNode[0].size() == s.nodeCount ? s.d_isSlipNode[0].data() : nullptr,
+                s.d_isSlipNode[1].size() == s.nodeCount ? s.d_isSlipNode[1].data() : nullptr,
+                s.d_isSlipNode[2].size() == s.nodeCount ? s.d_isSlipNode[2].data() : nullptr, s.d_faceFlux.data(),
+                s.elementCount);
+            cudaCheckError();
+        }
+    }
+    if (eBlocks > 0 && s.useFaceFlux)
+    {
+        faceFluxScatterKernel<KeyType, ElementTag, RealType><<<eBlocks, s.blockSize>>>(
+            c0, c1, c2, c3, c4, c5, c6, c7, s.d_faceFlux.data(), d_divAccNode.data(), startElem, numLocal);
+        cudaCheckError();
+    }
+    else if (eBlocks > 0)
     {
         // Rhie-Chow corrected divergence: adds the compact pressure-velocity
         // coupling term that suppresses the checkerboard pressure mode on
@@ -9961,6 +10369,21 @@ void runPressureSolveStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType 
     }
     s.domain.reverseExchangeNodeHaloAdd(d_divAccNode);
     maybePeriodicSum<KeyType, RealType, ElementTag>(s, d_divAccNode);
+    // Face flux: the outlet control volumes' boundary faces, u** . A_b (owned, so after the fold).
+    if (s.useFaceFlux)
+    {
+        faceFluxAddOutletFlux<KeyType, RealType, ElementTag>(s, uIter ? uIter : s.d_uStarStar.data(),
+                                                             vIter ? vIter : s.d_vStarStar.data(),
+                                                             wIter ? wIter : s.d_wStarStar.data(), d_divAccNode);
+        // The target's change: phi_b = p_bar^{n+1} - p_bar^n in the outlet rows' closure is known, so its
+        // part of the row moves to the right: the outflow it removes, (dtEff/rho) beta_i |A_b|^2 / V_i dp.
+        faceFluxAddOutletTargetChange<KeyType, RealType, ElementTag>(s, RealType(1) / (invDt * rho), d_divAccNode);
+    }
+    // Face flux: what the other openings add below (the SCS term at the inlet and the ineligible outlet
+    // nodes, or the prescribed source), kept for the final balance (runCorrectorStep): each opening
+    // flux enters the RHS and the balance exactly once.
+    cstone::DeviceVector<RealType> faceFluxBefore;
+    if (s.useFaceFlux) faceFluxBefore = d_divAccNode;
 
     // Closing term for the CVFEM control volumes at the openings, on the SOLVED
     // velocity. divAccNode and the per-node area-vectors are both owner-complete
@@ -10168,6 +10591,15 @@ void runPressureSolveStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType 
                       << " coef=rho/dt" << std::defaultfloat << "\n";
         }
     }
+    if (s.useFaceFlux)
+    {
+        s.d_faceFluxOpeningSource.resize(s.nodeCount);
+        if (s.nodeCount > 0)
+            thrust::transform(thrust::device, thrust::device_pointer_cast(d_divAccNode.data()),
+                              thrust::device_pointer_cast(d_divAccNode.data() + s.nodeCount),
+                              thrust::device_pointer_cast(faceFluxBefore.data()),
+                              thrust::device_pointer_cast(s.d_faceFluxOpeningSource.data()), thrust::minus<RealType>());
+    }
 
     // Source-of-NaN trace: count non-finite divAccNode over ALL owned nodes and
     // over the owned-BOUNDARY subset separately. The interior diagnostic below
@@ -10238,7 +10670,7 @@ void runPressureSolveStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType 
             enforcePinRhsKernel<RealType><<<1, 1>>>(s.pressurePinDof, b.data());
             cudaDeviceSynchronize();
         }
-        if (s.d_isPressureBdryDof.size() > 0)
+        if (s.d_isPressureBdryDof.size() > 0 && !s.useFaceFlux)
         {
             int dofBlocks = (s.numOwnedDofs + s.blockSize - 1) / s.blockSize;
             // FIX B clamps p^{n+1} to the head (rhs=target-p^n); the rhs=0 path
@@ -10380,7 +10812,7 @@ void runPressureSolveStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType 
                 enforcePinRhsKernel<RealType><<<1, 1>>>(s.pressurePinDof, b.data());
                 cudaDeviceSynchronize();
             }
-            if (s.d_isPressureBdryDof.size() > 0)
+            if (s.d_isPressureBdryDof.size() > 0 && !s.useFaceFlux)
             {
                 int dofBlocks = (s.numOwnedDofs + s.blockSize - 1) / s.blockSize;
                 // FIX B lift (assembled-CG diagnostic path): clamp p^{n+1} to the
@@ -10567,11 +10999,26 @@ void runPressureSolveStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType 
     }
 
     // Periodic / opening-flux pump: subtract the global mean so phi is uniquely
-    // defined and the constant mode doesn't drift step over step.
+    // defined and the constant mode doesn't drift step over step -- where the
+    // pressure has no gauge, or (Auto) on the matrix-free DDT path the opening-flux
+    // fix (af88fd3d) was made for. With a gauge (prescribed opening pressures, a
+    // pin) the shift would move the stored pressure off it (pressureIncrementMean).
     if (s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Periodic
-        || s.useOpeningFluxSource)
+        || (s.useOpeningFluxSource && !s.useFaceFlux))
     {
-        mars::fem::removeMean<RealType>(s.domain, s.d_phi, MPI_COMM_WORLD);
+        using Mode = typename NSStepper<KeyType, RealType, ElementTag>::PressureIncrementMean;
+        const bool matrixFree = s.pressureSolve == PressureSolveKind::DDT
+                                && !(s.solverKind == SolverKind::Hypre && s.nnzDDT > 0);
+        const bool gauged = pressureHasGauge(s);
+        bool remove       = true;
+        if (s.pressureIncrementMean == Mode::Auto) remove = matrixFree || !gauged;
+        if (s.pressureIncrementMean == Mode::Never)
+        {
+            int pinned = s.pressurePinDof >= 0 ? 1 : 0;
+            MPI_Allreduce(MPI_IN_PLACE, &pinned, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            remove = !gauged && !pinned;
+        }
+        if (remove) mars::fem::removeMean<RealType>(s.domain, s.d_phi, MPI_COMM_WORLD);
     }
 
     // Sync ghosts of phi -- needed by both the gradient (face donors) and the
@@ -10732,7 +11179,7 @@ inline void divMaxRhieChowOwned(NSStepper<KeyType, RealType, ElementTag>& s,
 // Writes s.lastDivMax for monitoring.
 // -------------------------------------------------------------------------
 template<typename KeyType, typename RealType, typename ElementTag>
-void compute_pressure_increment_gradient(NSStepper<KeyType, RealType, ElementTag>& s, bool report_rms = true)
+void compute_pressure_increment_gradient(NSStepper<KeyType, RealType, ElementTag>& s, bool report_rms)
 {
     auto finish_launch = [&] {
         if (s.outletBeta < RealType(0)) { cudaDeviceSynchronize(); return; }
@@ -10993,6 +11440,13 @@ void refreshPenalisedPressureOperator(NSStepper<KeyType, RealType, ElementTag>& 
             cudaCheckCall(cudaDeviceSynchronize());
         }
 
+        if (s.useFaceFlux)
+        {
+            faceFluxPressureOperator<KeyType, RealType, ElementTag>(s, s.d_penaltyBeta.data());
+            s.penaltyBetaDtEff = dtEff;
+            s.penaltyBetaDirty = false;
+            return;
+        }
         assembleLaplacian<KeyType, RealType, ElementTag>(s, s.d_node_to_dof, s.d_valuesPre, s.laplacianVariant,
                                                          s.d_penaltyBeta.data());
 
@@ -11082,6 +11536,11 @@ void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
     auto computeGradPhi = [&] ()
     {
         compute_pressure_increment_gradient<KeyType, RealType, ElementTag>(s);
+        if (s.useFaceFlux)
+            faceFluxCloseGradient<KeyType, RealType, ElementTag>(
+                s, s.d_phi.data(),
+                s.d_faceFluxTargetDelta.size() == size_t(s.numOwnedDofs) && s.nCorrectors <= 1 ? s.d_faceFluxTargetDelta.data() : nullptr,
+                s.d_gradPhix, s.d_gradPhiy, s.d_gradPhiz);
         if (s.penalisedProjection && s.nodeCount > 0)
         {
             scaleGradientByBetaKernel<RealType><<<nodeBlocks, s.blockSize>>>(
@@ -11110,6 +11569,33 @@ void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
     runCorrector(s.d_u, s.d_uStarStar, s.d_gradPhix, s.d_uTarget);
     runCorrector(s.d_v, s.d_vStarStar, s.d_gradPhiy, s.d_vTarget);
     runCorrector(s.d_w, s.d_wStarStar, s.d_gradPhiz, s.d_wTarget);
+
+    // Face-flux projection: F = F* - (dtEff/rho) beta_f (grad phi)^K_f . A on every local element
+    // (phi is halo-complete after the pressure solve), then each control volume's balance.
+    if (s.useFaceFlux)
+    {
+        const auto c = faceFluxConn(s);
+        if (s.elementCount > 0)
+        {
+            faceFluxCorrectKernel<KeyType, RealType, ElementTag><<<int((s.elementCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.domain.getNodeX().data(), s.domain.getNodeY().data(),
+                s.domain.getNodeZ().data(), s.d_phi.data(), s.penalisedProjection ? s.d_penaltyBeta.data() : nullptr,
+                s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(), dtEff * invRho, s.d_faceFlux.data(),
+                s.elementCount);
+            cudaCheckError();
+        }
+        cstone::DeviceVector<RealType> balance;
+        faceFluxDivergence<KeyType, RealType, ElementTag>(s, balance);
+        faceFluxAddOutletFlux<KeyType, RealType, ElementTag>(s, s.d_u.data(), s.d_v.data(), s.d_w.data(), balance);
+        // ... and the other openings' flux, as the pressure RHS took it (inlet included).
+        if (s.d_faceFluxOpeningSource.size() == s.nodeCount && s.nodeCount > 0)
+            thrust::transform(thrust::device, thrust::device_pointer_cast(balance.data()),
+                              thrust::device_pointer_cast(balance.data() + s.nodeCount),
+                              thrust::device_pointer_cast(s.d_faceFluxOpeningSource.data()),
+                              thrust::device_pointer_cast(balance.data()), thrust::plus<RealType>());
+        faceFluxFreeRowNorms<KeyType, RealType, ElementTag>(s, balance, s.lastFaceFluxDivMax, s.lastFaceFluxDivSum, true);
+        if (s.d_pPhiTargetDof.size() == size_t(s.numOwnedDofs)) s.d_faceFluxTargetPrev = s.d_pPhiTargetDof;
+    }
 
     // ---- PISO inner pressure corrections (--correctors=N, FEM path only) ----
     // One K-solve contracts the weak divergence only ~0.5-0.6x; iterating
@@ -11339,6 +11825,8 @@ void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
             s.d_isOpenFaceNode.data(), s.nodeCount);
         cudaDeviceSynchronize();
     }
+    // Free-slip walls: the corrector's gradient re-adds a normal component at the slip nodes.
+    applySlipWalls(s, s.d_u.data(), s.d_v.data(), s.d_w.data());
 
     s.domain.exchangeNodeHalo(s.d_u);
     s.domain.exchangeNodeHalo(s.d_v);
@@ -12712,11 +13200,60 @@ void validateOutletPressureLift(const NSStepper<KeyType, RealType, ElementTag>& 
                                     "Pump/do-nothing DDT/Hypre K/GMRES path");
 }
 
+// The face-flux projection's configuration, collectively, before a step changes anything:
+//   - Hypre's assembled operator (DDT assembled into Apre, or K), solved with GMRES (forced: the outlet
+//     rows are row-only), without MARS_HYPRE_USE_DDT;
+//   - the corrector's gradient the outlet rows assume: the difference (divT) form. DDT always uses it;
+//     K needs useLegacyGradient = false (the legacy gradient carries its own boundary closure, which
+//     doubles the outlet correction against the operator);
+//   - none of the options setup refuses (Rhie-Chow/VMS, FEM projection, periodic, outlet beta);
+//   - a pressure gauge: eligible outlets (their rows fix the level) and no pin, or no eligible outlet
+//     and a pin (a real row of the operator).
+// Throws std::invalid_argument on every rank.
+template<typename KeyType, typename RealType, typename ElementTag>
+void validateFaceFlux(NSStepper<KeyType, RealType, ElementTag>& s)
+{
+    if (!s.useFaceFlux) return;
+    using Stepper = NSStepper<KeyType, RealType, ElementTag>;
+    // The implicit matrix is the only place the transport flux is consumed.
+    // An empty backflow array selects the scalar. A partial array loses opening data.
+    const bool invalidTransport = s.faceFluxConvection && !s.implicitAdvection;
+    const bool invalidBackflow = s.d_faceFluxBackflowBetaNode.size() != 0 &&
+                                 s.d_faceFluxBackflowBetaNode.size() != s.nodeCount;
+    const bool missingWallMask = s.faceFluxRcSmoothMode != 0 && s.d_isBdryNode.size() != s.nodeCount;
+    int bad = s.solverKind != SolverKind::Hypre || (s.pressureSolve == PressureSolveKind::DDT && s.nnzDDT == 0) ||
+              (s.pressureSolve == PressureSolveKind::K && s.useLegacyGradient) ||
+              std::getenv("MARS_HYPRE_USE_DDT") != nullptr || s.useRhieChow || s.useVMSStab || s.useRcImplicit ||
+              s.useRcOnly || s.useRcBlend || s.useFemProjection || s.bcKind == Stepper::BCKind::Periodic ||
+              s.outletBeta >= RealType(0);
+#ifndef MARS_ENABLE_HYPRE
+    bad = 1;
+#endif
+    faceFluxEnsureOutlets(s);  // collective: the eligible outlets over all ranks
+    int pin = s.pressurePinDof >= 0 ? 1 : 0, anyPin = 0;
+    MPI_Allreduce(&pin, &anyPin, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if ((s.faceFluxOutletCount == 0) == (anyPin == 0)) bad = 1;
+    if (invalidTransport) bad = 2;
+    if (invalidBackflow) bad = 3;
+    if (missingWallMask) bad = 4;
+    int global = 0;
+    MPI_Allreduce(&bad, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (global == 4) throw std::invalid_argument("Masked face gradients require a velocity boundary mask at setup");
+    if (global == 3) throw std::invalid_argument("Backflow data must be empty or cover all local nodes including ghosts");
+    if (global == 2) throw std::invalid_argument("Face convection requires implicit advection");
+    if (global)
+        throw std::invalid_argument("useFaceFlux requires Hypre's assembled pressure operator (assembled DDT, or K with "
+                                    "the divT gradient: useLegacyGradient = false), no MARS_HYPRE_USE_DDT, none of the "
+                                    "Rhie-Chow/VMS/FEM-projection/periodic/outlet-beta options, and a pressure gauge: "
+                                    "eligible pressure outlets, or a pin when there is none");
+}
+
 template<typename KeyType, typename RealType, typename ElementTag = HexTag>
 void runNsStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, RealType nu, RealType rho)
 {
     validateOutletPressureLift(s);
     validatePenalisedProjection(s, dt);
+    validateFaceFlux(s);
     s.nuCached = nu;
     bool dbg = (g_nsDebugStepsLeft > 0);
 
