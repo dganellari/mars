@@ -7,7 +7,8 @@
 // distorted hexes, so GMRES with BoomerAMG solves it.
 //
 //   --problem=linear  u = 1 + 2x + 3y - z, f = 0: the discrete solution is exact at every node, hanging ones
-//                     included. Without the face pieces (--no-interface) it is not on a distorted mesh.
+//                     included. Check the maximum error against 1e-10 except in the hex control
+//                     without the split-face fluxes (--no-interface).
 //   --problem=sine    u = sin(pi x) sin(pi y) sin(pi z), f = 3 pi^2 u: the nodal error.
 // Each level refines the elements whose centroid lies in (lo, hi)^3 (--box=lo,hi, default 0.25,0.75).
 // --check-scs compares the sub-control surfaces with the production CVFEM kernels' (hex: the 12 fluxes of
@@ -274,7 +275,10 @@ struct NodalError
     Problem p;
     __host__ __device__ double operator()(size_t s) const
     {
-        return synced[s] ? fabs(uh[s] - p.u(x[s], y[s], z[s])) : 0.0;
+        if (!synced[s]) return 0.0;
+        const double error = fabs(uh[s] - p.u(x[s], y[s], z[s]));
+        // A maximum reduction can discard a NaN.
+        return isfinite(error) ? error : HUGE_VAL;
     }
 };
 
@@ -310,6 +314,7 @@ int run(const Options& opt, int rank)
         const double *x = domain.getNodeX().data(), *y = domain.getNodeY().data(), *z = domain.getNodeZ().data();
         const Corners<N> c = cornersOf<N>(domain.getElementToNodeConnectivity());
 
+        double worst = 0.0;
         if (opt.checkScs && own > 0)
         {
             Vector rel(own);
@@ -327,8 +332,11 @@ int run(const Options& opt, int rank)
                                                                      area[1].data(), area[2].data(), rel.data());
             }
             cudaCheckError();
-            double worst = mars::reduce(thrust::device_pointer_cast(rel.data()),
-                                        thrust::device_pointer_cast(rel.data()) + own, 0.0, thrust::maximum<double>());
+            worst = mars::reduce(thrust::device_pointer_cast(rel.data()), thrust::device_pointer_cast(rel.data()) + own,
+                                 0.0, thrust::maximum<double>());
+        }
+        if (opt.checkScs)
+        {
             MPI_Allreduce(MPI_IN_PLACE, &worst, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             if (rank == 0) std::printf("[cvfem-scs-check] level=%d max_rel_diff=%.3e\n", level, worst);
             if (!(worst < 1e-12)) pass = false;
@@ -377,8 +385,9 @@ int run(const Options& opt, int rank)
         // Slot CSR over the own elements. The split-face pieces stay inside the coarse element's rows and columns.
         const size_t numKeys = own * N * N + n;
         thrust::device_vector<unsigned long long> keys(numKeys);
-        patternKernel<N><<<unsigned((own + n + 255) / 256), 256>>>(c, first, own, n,
-                                                                   thrust::raw_pointer_cast(keys.data()));
+        if (own + n > 0)
+            patternKernel<N>
+                <<<unsigned((own + n + 255) / 256), 256>>>(c, first, own, n, thrust::raw_pointer_cast(keys.data()));
         cudaCheckError();
         thrust::sort(thrust::device, keys.begin(), keys.end());
         const size_t nnz = thrust::unique(thrust::device, keys.begin(), keys.end()) - keys.begin();
@@ -470,13 +479,20 @@ int run(const Options& opt, int rank)
         long long elements = (long long)own;
         MPI_Allreduce(MPI_IN_PLACE, &maxErr, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(MPI_IN_PLACE, &elements, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        if (iterations < 0 || !std::isfinite(maxErr) || solver.lastRelativeResidual() > 1.01 * opt.tol) pass = false;
+        const double relres = solver.lastRelativeResidual();
+        if (iterations < 0 || !std::isfinite(maxErr) || !std::isfinite(relres) || relres > 1.01 * opt.tol) pass = false;
+        if (p.linear && (pieces || numSplit == 0) && maxErr > 1e-10)
+        {
+            if (rank == 0)
+                std::fprintf(stderr, "[amr-cvfem] level=%d linear patch error %.6e exceeds 1e-10\n", level, maxErr);
+            pass = false;
+        }
         if (rank == 0)
         {
             std::printf("[amr-cvfem] level=%d elements=%lld dofs=%lld hanging=%lld split_faces=%lld interface=%d "
                         "iterations=%d relres=%.3e max=%.6e\n",
-                        level, elements, space.numDofs(), hanging->globalCount(), numSplit,
-                        int(pieces), iterations, solver.lastRelativeResidual(), maxErr);
+                        level, elements, space.numDofs(), hanging->globalCount(), numSplit, int(pieces), iterations,
+                        relres, maxErr);
             std::fflush(stdout);
         }
 
