@@ -35,7 +35,7 @@ void setupNSStepper(Fields&, double nu, double dt, int kernel)
 void applyInitialCondition(Fields& s) { s.d_u = 4; }
 void initFaceFluxFromVelocity(Transport& s) { s.flux = s.d_u; }
 
-void runNsStep(Fields& s, double dt, double nu, double rho)
+void runNsStep(Fields& s, double dt, double nu, double rho, mars::fem::ProjectionOperators&)
 {
     check(dt == .02 && nu == .1 && rho == 2.);
     ++s.history;

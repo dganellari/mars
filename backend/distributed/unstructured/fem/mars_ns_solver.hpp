@@ -2,20 +2,14 @@
 //
 // Incompressible Navier-Stokes Chorin projection solver, header-only.
 //
-// Extracted from mars_amr_ns_projection.cu so multiple drivers (cavity,
-// channel, TGV with periodic BCs) can share one solver. This is a verbatim
-// lossless extraction: the cavity/channel driver behavior is preserved
-// bit-for-bit. The Periodic BCKind, runNsStep split into sub-steps, and
-// removeMean integration land in follow-up commits.
+// ProjectionFlow coordinates the common step in mars_projection_step.hpp.
+// This header provides the numerical operations and the iteration policy.
 //
-// Per timestep (current monolithic runNsStep):
 //   1) PREDICTOR        (explicit advection + grad p, halo exchange)
 //   2) IMPLICIT DIFFUSION (3 CG/Hypre solves for u,v,w)
 //   3) PRESSURE POISSON   (K-path or DDT-path; pin removes constant mode)
 //   4) CORRECTOR        (project velocity, update pressure)
 //   5) DIVERGENCE DIAG  (per-step max |div u| for monitoring)
-//
-// BCKind: Cavity | Channel (the Periodic mode lands in a follow-up).
 //
 // Note on namespacing: kernels and helpers live at file scope (no enclosing
 // namespace) to preserve the original symbol names. Drivers that include
@@ -23,6 +17,8 @@
 //
 
 #include "mars.hpp"
+#include "mars_projection_flow.hpp"
+#include "mars_projection_boundary.hpp"
 #include "backend/distributed/unstructured/domain.hpp"
 #include "backend/distributed/unstructured/fem/mars_fem.hpp"
 #include "backend/distributed/unstructured/fem/mars_cvfem_assembler.hpp"
@@ -2058,6 +2054,9 @@ struct NSStepper
     // Promoted from step-local scratch to persistent so EXT2 can reuse.
     // Sized lazily by setupNSStepper.
     cstone::DeviceVector<RealType> d_advU_n,   d_advV_n,   d_advW_n;
+    // Pressure RHS, face balance and nodal divergence use this storage in sequence.
+    cstone::DeviceVector<RealType> d_projectionSum, d_projectionNorm;
+
     cstone::DeviceVector<RealType> d_advU_nm1, d_advV_nm1, d_advW_nm1;
     // Second velocity matrix for BDF2 (coefficient 3M/(2dt) + nu K).
     // Built once at setup alongside the BDF1 matrix; used from step 1 on.
@@ -3339,6 +3338,7 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
     pt.lap("global bbox");
 
     // BC mask + cavity target velocity.
+    mars::fem::ProjectionBoundary boundary;
     s.d_isBdryDof.resize(s.numOwnedDofs);
     thrust::fill(thrust::device_pointer_cast(s.d_isBdryDof.data()),
                  thrust::device_pointer_cast(s.d_isBdryDof.data() + s.numOwnedDofs),
@@ -3371,64 +3371,7 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
         }
         else if (s.bcKind == BCK::Pump)
         {
-            // BC: per-side-set Dirichlet driven by the local-node lists
-            // populated by the driver. Build host arrays then copy to device:
-            //   - isBdryDof[dof] = 1 for nodes on walls/inlet/extra.
-            //   - uTarget/vTarget/wTarget per side-set.
-            // Pressure BC (outlet) is handled in the pressure-BC block below.
-            std::vector<uint8_t> hostIsBdry(s.numOwnedDofs, 0);
-            std::vector<RealType> hostUTgt(s.nodeCount, RealType(0));
-            std::vector<RealType> hostVTgt(s.nodeCount, RealType(0));
-            std::vector<RealType> hostWTgt(s.nodeCount, RealType(0));
-            // Mirror node_to_dof + ownership to host so we can resolve DOF IDs.
-            std::vector<int> hostNodeToDof(s.nodeCount, -1);
-            std::vector<uint8_t> hostOwn(s.nodeCount, 0);
-            thrust::copy(thrust::device_pointer_cast(s.d_node_to_dof.data()),
-                         thrust::device_pointer_cast(s.d_node_to_dof.data() + s.nodeCount),
-                         hostNodeToDof.begin());
-            thrust::copy(thrust::device_pointer_cast(d_nodeOwnership.data()),
-                         thrust::device_pointer_cast(d_nodeOwnership.data() + s.nodeCount),
-                         hostOwn.begin());
-
-            auto tag = [&] (const std::vector<int>& nodes, RealType u, RealType v, RealType w) {
-                for (int li : nodes)
-                {
-                    if (li < 0 || (size_t)li >= s.nodeCount) continue;
-                    // Target velocity is set on EVERY local copy (owned or ghost)
-                    // so predictor/corrector see consistent values across rank
-                    // boundaries.
-                    hostUTgt[li] = u;
-                    hostVTgt[li] = v;
-                    hostWTgt[li] = w;
-                    // Dirichlet mask is per OWNED DOF only.
-                    if (hostOwn[li] != 1) continue;
-                    int dof = hostNodeToDof[li];
-                    if (dof < 0 || dof >= s.numOwnedDofs) continue;
-                    hostIsBdry[dof] = 1;
-                }
-            };
-            tag(s.wallNodes,    RealType(0),     RealType(0), RealType(0));
-            tag(s.inletNodes,   RealType(s.Uinf * s.inletDirX),
-                                RealType(s.Uinf * s.inletDirY),
-                                RealType(s.Uinf * s.inletDirZ));
-            tag(s.extraNodes,   RealType(s.Uinf), RealType(0), RealType(0));
-            // Mass-conserving outlet: velocity-Dirichlet outflow along the
-            // outward normal, sized to remove the inlet flux. Only when the
-            // driver set outletU > 0; otherwise the outlet stays natural-Neumann
-            // (legacy) and only gets the p=0 pressure Dirichlet below.
-            if (s.outletU > RealType(0))
-                tag(s.outletNodes, RealType(s.outletU * s.outletDirX),
-                                       RealType(s.outletU * s.outletDirY),
-                                       RealType(s.outletU * s.outletDirZ));
-
-            thrust::copy(hostIsBdry.begin(), hostIsBdry.end(),
-                         thrust::device_pointer_cast(s.d_isBdryDof.data()));
-            thrust::copy(hostUTgt.begin(), hostUTgt.end(),
-                         thrust::device_pointer_cast(s.d_uTarget.data()));
-            thrust::copy(hostVTgt.begin(), hostVTgt.end(),
-                         thrust::device_pointer_cast(s.d_vTarget.data()));
-            thrust::copy(hostWTgt.begin(), hostWTgt.end(),
-                         thrust::device_pointer_cast(s.d_wTarget.data()));
+            boundary.velocity(s, d_nodeOwnership.data(), false);
             if (s.rank == 0)
             {
                 std::cout << "  BC: " << s.wallNodes.size()  << " wall nodes (no-slip), "
@@ -3927,64 +3870,19 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
         thrust::fill(thrust::device_pointer_cast(s.d_isPressureBdryDof.data()),
                      thrust::device_pointer_cast(s.d_isPressureBdryDof.data() + s.numOwnedDofs),
                      uint8_t(0));
-        // Host-side scatter from the outlet local-node list. Owned DOFs only.
-        std::vector<uint8_t> hostMask(s.numOwnedDofs, 0);
-        std::vector<int> hostNodeToDof(s.nodeCount, -1);
-        std::vector<uint8_t> hostOwn(s.nodeCount, 0);
-        thrust::copy(thrust::device_pointer_cast(s.d_node_to_dof.data()),
-                     thrust::device_pointer_cast(s.d_node_to_dof.data() + s.nodeCount),
-                     hostNodeToDof.begin());
-        thrust::copy(thrust::device_pointer_cast(d_nodeOwnership.data()),
-                     thrust::device_pointer_cast(d_nodeOwnership.data() + s.nodeCount),
-                     hostOwn.begin());
-        // When the outlet is a VELOCITY-Dirichlet outflow (mass-conserving pump,
-        // outletU>0), prescribing p over the WHOLE outlet face too would
-        // over-constrain it. The pressure then needs only ONE reference DOF, so
-        // mask a single outlet DOF (the first owned one, on the lowest rank that
-        // has one). When outletU<=0 (legacy pressure-outlet), mask the whole
-        // outlet face as before (natural-Neumann velocity there).
-        bool singlePin = (s.outletU > RealType(0));
-        int  pinRankLocal = singlePin ? s.numRanks : -1;  // for the global argmin
-        size_t ownedOutletCount = 0;
-        int firstOutletDof = -1;
-        for (int li : s.outletNodes)
+        s.pressurePinDof = s.pressurePinRank = -1;
+        const bool singlePin = s.outletU > 0;
+        boundary.pressure(s, d_nodeOwnership.data(), singlePin, false, false);
+        if (s.numOwnedDofs)
         {
-            if (li < 0 || (size_t)li >= s.nodeCount) continue;
-            if (hostOwn[li] != 1) continue;
-            int dof = hostNodeToDof[li];
-            if (dof < 0 || dof >= s.numOwnedDofs) continue;
-            if (firstOutletDof < 0) firstOutletDof = dof;
-            if (!singlePin) { hostMask[dof] = 1; ++ownedOutletCount; }
+            int blocks = (s.numOwnedDofs + s.blockSize - 1) / s.blockSize;
+            enforceBcMatrixKernel<RealType><<<blocks, s.blockSize>>>(
+                s.d_isPressureBdryDof.data(), s.d_rowPtr.data(), s.d_colInd.data(),
+                s.d_diagPtr.data(), s.d_valuesPre.data(), s.numOwnedDofs);
+            cudaCheckError();
         }
-        if (singlePin)
-        {
-            // Pick the single global pin: lowest rank that owns an outlet DOF.
-            int haveOutlet = (firstOutletDof >= 0) ? s.rank : s.numRanks;
-            int pinRank = s.numRanks;
-            MPI_Allreduce(&haveOutlet, &pinRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-            if (s.rank == pinRank && firstOutletDof >= 0)
-            {
-                hostMask[firstOutletDof] = 1;
-                ownedOutletCount = 1;
-            }
-            (void)pinRankLocal;
-        }
-        thrust::copy(hostMask.begin(), hostMask.end(),
-                     thrust::device_pointer_cast(s.d_isPressureBdryDof.data()));
-
-        int dofBlocks = (s.numOwnedDofs + s.blockSize - 1) / s.blockSize;
-        enforceBcMatrixKernel<RealType><<<dofBlocks, s.blockSize>>>(
-            s.d_isPressureBdryDof.data(), s.d_rowPtr.data(), s.d_colInd.data(),
-            s.d_diagPtr.data(), s.d_valuesPre.data(), s.numOwnedDofs);
-        cudaDeviceSynchronize();
-
-        s.pressurePinDof  = -1;
-        s.pressurePinRank = -1;
         if (s.rank == 0)
-            std::cout << "  pressure BC: " << (singlePin
-                         ? "single p=0 pin (mass-conserving velocity outlet)"
-                         : "Dirichlet p=0 on whole outlet side-set")
-                      << " (" << ownedOutletCount << " masked DOFs on rank 0)\n";
+            std::cout << "  pressure BC: " << (singlePin ? "single outlet pin" : "prescribed outlet pressure") << "\n";
     }
     else  // Cavity
     {
@@ -7340,7 +7238,9 @@ void runPressureSolveStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType 
     cstone::DeviceVector<RealType> b(s.numOwnedDofs);
     cstone::DeviceVector<RealType> xVec(s.numTotalDofs);
 
-    cstone::DeviceVector<RealType> d_divAccNode(s.nodeCount, RealType(0));
+    auto& d_divAccNode = s.d_projectionSum;
+    d_divAccNode.resize(s.nodeCount);
+    if (s.nodeCount) cudaCheckCall(cudaMemsetAsync(d_divAccNode.data(), 0, s.nodeCount * sizeof(RealType), 0));
     if (eBlocks > 0)
     {
         // Rhie-Chow corrected divergence: adds the compact pressure-velocity
@@ -8029,8 +7929,8 @@ inline void divMaxRhieChowOwned(NSStepper<KeyType, RealType, ElementTag>& s,
 // grad(phi) computed once via the same B.4 kernel, applied per-component.
 // Writes s.lastDivMax for monitoring.
 // -------------------------------------------------------------------------
-template<typename KeyType, typename RealType, typename ElementTag = HexTag>
-void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, RealType rho)
+template<typename KeyType, typename RealType, typename ElementTag, class Operators>
+void updateProjectionFields(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, RealType rho, Operators& ops)
 {
     const auto& d_nodeOwnership = s.ownershipMap();
     const auto& d_conn          = s.domain.getElementToNodeConnectivity();
@@ -8507,12 +8407,11 @@ void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
             qOut.data(), qStarStar.data(), gradPhiq.data(), qTarget.data(),
             s.d_isBdryDof.data(), s.d_node_to_dof.data(),
             d_nodeOwnership.data(), dtEff, invRho, s.nodeCount, s.numOwnedDofs);
-        cudaDeviceSynchronize();
+        cudaCheckError();
     };
 
-    runCorrector(s.d_u, s.d_uStarStar, s.d_gradPhix, s.d_uTarget);
-    runCorrector(s.d_v, s.d_vStarStar, s.d_gradPhiy, s.d_vTarget);
-    runCorrector(s.d_w, s.d_wStarStar, s.d_gradPhiz, s.d_wTarget);
+    ops.correct(s, runCorrector, false);
+    cudaCheckCall(cudaStreamSynchronize(0));
 
     // NOTE: the master->slave broadcast on s.d_u/v/w is DEFERRED to AFTER the
     // PROJ-P3 probe below (see end of this branch). The corrector's slot-wise
@@ -8879,14 +8778,44 @@ void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
         s.domain.exchangeNodeHalo(s.d_w);
         s.domain.exchangeNodeHalo(s.d_p);
     }
+}
 
+template<typename KeyType, typename RealType, typename ElementTag = HexTag>
+void measureVelocityDivergence(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, RealType rho)
+{
+    const auto& d_nodeOwnership = s.ownershipMap();
+    const auto& d_conn          = s.domain.getElementToNodeConnectivity();
+    // connPtrs gives NodesPerElem pointers; c4..c7 stay nullptr for tet (the
+    // templated Phase-1 kernels read c0..c3 only when ElementTag==TetTag).
+    auto cp = connPtrs<ElementTag, KeyType>(d_conn);
+    const KeyType* c0 = cp[0]; const KeyType* c1 = cp[1];
+    const KeyType* c2 = cp[2]; const KeyType* c3 = cp[3];
+    const KeyType* c4 = nullptr; const KeyType* c5 = nullptr;
+    const KeyType* c6 = nullptr; const KeyType* c7 = nullptr;
+    if constexpr (std::is_same_v<ElementTag, HexTag>) { c4 = cp[4]; c5 = cp[5]; c6 = cp[6]; c7 = cp[7]; }
+    // OWNED-only per-element scatter (proven-green pattern, commit 5da5d6a).
+    // Looping owned+halo here would DOUBLE-COUNT shared rank-boundary faces
+    // because the halo element on this rank is the same physical element the
+    // owning rank already scatters; reverseExchangeNodeHaloAdd then folds the
+    // ghost-side contribution back to owner, giving 2x at shared faces and 4x
+    // at shared corners.
+    const size_t startElem = s.domain.startIndex();
+    const size_t numLocal  = s.domain.localElementCount();
+    const int nodeBlocks   = (s.nodeCount + s.blockSize - 1) / s.blockSize;
+    const int eBlocks      = numLocal > 0 ? int((numLocal + s.blockSize - 1) / s.blockSize) : 0;
     // -------------------------------------------------------------------------
-    // div_max diagnostic over interior OWNED DOFs. Computes div(u^{n+1}); the
-    // projection step's algebraic guarantee is div_max ~ roundoff every step.
+    // The nodal velocity divergence can differ from the corrected face balance.
     // -------------------------------------------------------------------------
     {
-        cstone::DeviceVector<RealType> d_divAccPost(s.nodeCount, RealType(0));
-        cstone::DeviceVector<RealType> d_divNorm(s.nodeCount, RealType(0));
+        auto& d_divAccPost = s.d_projectionSum;
+        auto& d_divNorm = s.d_projectionNorm;
+        d_divAccPost.resize(s.nodeCount);
+        d_divNorm.resize(s.nodeCount);
+        if (s.nodeCount)
+        {
+            cudaCheckCall(cudaMemsetAsync(d_divAccPost.data(), 0, s.nodeCount * sizeof(RealType), 0));
+            cudaCheckCall(cudaMemsetAsync(d_divNorm.data(), 0, s.nodeCount * sizeof(RealType), 0));
+        }
         if (eBlocks > 0)
         {
             computeDivergencePerNodeKernel<KeyType, RealType, ElementTag><<<eBlocks, s.blockSize>>>(
@@ -8894,7 +8823,8 @@ void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
                 s.d_u.data(), s.d_v.data(), s.d_w.data(),
                 s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(),
                 d_divAccPost.data(), startElem, numLocal);
-            cudaDeviceSynchronize();
+            cudaCheckError();
+            cudaCheckCall(cudaStreamSynchronize(0));
         }
         s.domain.reverseExchangeNodeHaloAdd(d_divAccPost);
         maybePeriodicSum<KeyType, RealType, ElementTag>(s, d_divAccPost);
@@ -8902,7 +8832,7 @@ void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
             d_divAccPost.data(), s.d_massNode.data(),
             s.d_node_to_dof.data(), d_nodeOwnership.data(),
             d_divNorm.data(), s.nodeCount);
-        cudaDeviceSynchronize();
+        cudaCheckError();
 
         // Take max |div| over interior owned DOFs (skip boundary -- the boundary
         // divergence picks up the non-zero through-flux of u_lid and is not
@@ -9051,6 +8981,20 @@ void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
         divMaxRhieChowOwned<KeyType, RealType, ElementTag>(s, dt, rho, rcMax, rcRms);
         s.lastDivRC = rcMax;
     }
+}
+
+template<typename KeyType, typename RealType, typename ElementTag, class Operators>
+void applyProjectionCorrection(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, RealType rho, Operators& ops)
+{
+    updateProjectionFields(s, dt, rho, ops);
+    ops.continuity(s, dt, rho);
+}
+
+template<typename KeyType, typename RealType, typename ElementTag = HexTag>
+void runCorrectorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, RealType rho)
+{
+    mars::fem::ProjectionOperators ops;
+    applyProjectionCorrection(s, dt, rho, ops);
 }
 
 // =============================================================================
@@ -9269,110 +9213,20 @@ void computeVorticityMagnitudePerNode(NSStepper<KeyType, RealType, ElementTag>& 
     cudaDeviceSynchronize();
 }
 
-template<typename KeyType, typename RealType, typename ElementTag = HexTag>
-void runNsStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, RealType nu, RealType rho)
+template<typename KeyType, typename RealType, typename ElementTag, class Advance>
+void momentumSweeps(NSStepper<KeyType, RealType, ElementTag>&, Advance advance)
 {
-    s.nuCached = nu;
-    bool dbg = (g_nsDebugStepsLeft > 0);
-
-    // ENTRY: state of u^n, p^n before the step.
-    // IMPORTANT: keOwned / divMaxAndRmsOwned / computeWeightedL2Norm all do an
-    // MPI_Allreduce internally. They MUST be called on EVERY rank or the
-    // collective deadlocks. Compute on all ranks; print only on rank 0.
-    // (maxAbsOwned is a local thrust reduce -- no collective -- so it can stay
-    // inside the rank-0 print.)
-    if (dbg)
-    {
-        RealType KE_n      = keOwned<KeyType, RealType, ElementTag>(s, s.d_u, s.d_v, s.d_w);
-        RealType div_n_max = 0, div_n_rms = 0;
-        divMaxAndRmsOwned<KeyType, RealType, ElementTag>(s, s.d_u, s.d_v, s.d_w, div_n_max, div_n_rms);
-        if (s.rank == 0)
-            std::cout << "    [ns-dbg ENTRY] KE_n=" << std::scientific << std::setprecision(6) << KE_n
-                      << " |u_n|max=" << maxAbsOwned(s.d_u, s.nodeCount)
-                      << " |p_n|max=" << maxAbsOwned(s.d_p, s.nodeCount)
-                      << " div(u_n)max=" << div_n_max
-                      << " div(u_n)rms=" << div_n_rms << "\n";
-    }
-
-    runPredictorStep<KeyType, RealType, ElementTag>(s, dt, rho);
-    if (dbg)
-    {
-        RealType KE_star      = keOwned<KeyType, RealType, ElementTag>(s, s.d_uStar, s.d_vStar, s.d_wStar);
-        RealType div_star_max = 0, div_star_rms = 0;
-        divMaxAndRmsOwned<KeyType, RealType, ElementTag>(s, s.d_uStar, s.d_vStar, s.d_wStar, div_star_max, div_star_rms);
-        if (s.rank == 0)
-            std::cout << "    [ns-dbg PRED ] KE*=" << KE_star
-                      << " |u*|max="    << maxAbsOwned(s.d_uStar, s.nodeCount)
-                      << " |gP|max="    << maxAbsOwned(s.d_gradPx, s.nodeCount)
-                      << " div(u*)max=" << div_star_max
-                      << " div(u*)rms=" << div_star_rms << "\n";
-    }
-
-    runImplicitDiffusionStep<KeyType, RealType, ElementTag>(s, dt);
-    if (dbg)
-    {
-        RealType KE_ss      = keOwned<KeyType, RealType, ElementTag>(s, s.d_uStarStar, s.d_vStarStar, s.d_wStarStar);
-        RealType div_ss_max = 0, div_ss_rms = 0;
-        divMaxAndRmsOwned<KeyType, RealType, ElementTag>(s, s.d_uStarStar, s.d_vStarStar, s.d_wStarStar, div_ss_max, div_ss_rms);
-        if (s.rank == 0)
-            std::cout << "    [ns-dbg DIFF ] KE**=" << KE_ss
-                      << " |u**|max="    << maxAbsOwned(s.d_uStarStar, s.nodeCount)
-                      << " div(u**)max=" << div_ss_max
-                      << " div(u**)rms=" << div_ss_rms
-                      << " cg_uvw="      << s.lastUIters << "/" << s.lastVIters << "/" << s.lastWIters << "\n";
-    }
-
-    runPressureSolveStep<KeyType, RealType, ElementTag>(s, dt, rho);
-    if (dbg && s.rank == 0)
-    {
-        std::cout << "    [ns-dbg POIS ] |phi|max=" << maxAbsOwned(s.d_phi, s.nodeCount)
-                  << " cg_p=" << s.lastPressureIters << "\n";
-    }
-
-    // BDF2 velocity-history shuffle: snapshot u^n into u_{n-1} BEFORE the
-    // corrector overwrites s.d_u with u^{n+1}. The advection-history copy
-    // (advN -> advNm1) happens after the corrector since the advection slots
-    // are only consumed by next step's predictor.
-    if (s.useBdf2
-        && s.d_u_nm1.size() == s.d_u.size()
-        && s.d_v_nm1.size() == s.d_v.size()
-        && s.d_w_nm1.size() == s.d_w.size())
-    {
-        thrust::copy(thrust::device, s.d_u.begin(), s.d_u.end(), s.d_u_nm1.begin());
-        thrust::copy(thrust::device, s.d_v.begin(), s.d_v.end(), s.d_v_nm1.begin());
-        thrust::copy(thrust::device, s.d_w.begin(), s.d_w.end(), s.d_w_nm1.begin());
-    }
-
-    runCorrectorStep<KeyType, RealType, ElementTag>(s, dt, rho);
-    if (dbg)
-    {
-        RealType KE_np1 = keOwned<KeyType, RealType, ElementTag>(s, s.d_u, s.d_v, s.d_w);   // collective: all ranks
-        if (s.rank == 0)
-        {
-            std::cout << "    [ns-dbg CORR ] KE_(n+1)=" << KE_np1
-                      << " |u_(n+1)|max=" << maxAbsOwned(s.d_u, s.nodeCount)
-                      << " |p_(n+1)|max=" << maxAbsOwned(s.d_p, s.nodeCount)
-                      << " div_max=" << s.lastDivMax << "\n";
-            std::cout << std::defaultfloat;
-        }
-    }
-
-    // BDF2 advection-history shuffle + bootstrap promotion.
-    //   step 0  (BDF1): produces N(u^0) in advN. Save -> advNm1 for step 1.
-    //   step >=1 (BDF2): produces N(u^n) in advN. Save -> advNm1 for step n+1.
-    // After the shuffle advance bdfStep so the NEXT runNsStep call uses BDF2.
-    if (s.useBdf2
-        && s.d_advU_n.size() == s.nodeCount
-        && s.d_advU_nm1.size() == s.nodeCount)
-    {
-        thrust::copy(thrust::device, s.d_advU_n.begin(), s.d_advU_n.end(), s.d_advU_nm1.begin());
-        thrust::copy(thrust::device, s.d_advV_n.begin(), s.d_advV_n.end(), s.d_advV_nm1.begin());
-        thrust::copy(thrust::device, s.d_advW_n.begin(), s.d_advW_n.end(), s.d_advW_nm1.begin());
-        if (s.bdfStep < 1) s.bdfStep = 1;
-    }
-
-    if (g_nsDebugStepsLeft > 0) --g_nsDebugStepsLeft;
+    advance();
 }
+
+template<typename KeyType, typename RealType, typename ElementTag, class Operators>
+bool projectPressure(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, RealType rho, Operators& ops)
+{
+    ops.pressure(s, dt, rho);
+    return true;
+}
+
+#include "mars_projection_step.hpp"
 
 // =============================================================================
 // L2 norm over owned interior+boundary DOFs (volume-weighted by lumped mass).

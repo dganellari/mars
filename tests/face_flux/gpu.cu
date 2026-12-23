@@ -269,6 +269,101 @@ double duct_reference(double gradient, double nu, double time)
     return 64 * gradient * sum / (nu * std::pow(pi, 6));
 }
 
+struct BoundaryFields
+{
+    int rank, numRanks, numOwnedDofs = 5;
+    size_t nodeCount = 6;
+    int pressurePinRank = -1, pressurePinDof = -1, pressurePinInteriorDof = -1;
+    Real Uinf = 2, outletU = 3, pumpDp = 0;
+    Real inletDirX = 1, inletDirY = 0, inletDirZ = 0;
+    Real outletDirX = 0, outletDirY = 0, outletDirZ = 1;
+    std::vector<int> wallNodes{0, 1}, inletNodes{1, 2, 2, 5, -1, 9}, extraNodes{3}, outletNodes;
+    std::vector<Real> inletDirXPerNode{1, 1, 0, 1, 0, 0}, inletDirYPerNode{0, 0, 1, 0, 0, 0};
+    std::vector<Real> inletDirZPerNode = std::vector<Real>(6, 0);
+    cstone::DeviceVector<int> d_node_to_dof;
+    cstone::DeviceVector<uint8_t> d_isBdryDof, d_isPressureBdryDof, d_isOpenFaceNode;
+    cstone::DeviceVector<Real> d_uTarget, d_vTarget, d_wTarget, d_pPhiTargetDof, d_pPhiTargetDofBase;
+};
+
+// Deliberately permute the DOFs. Only the last rank has an outlet and the
+// first valid entry in its list has a higher DOF than the next entry.
+void check_boundary(int rank, int ranks)
+{
+    BoundaryFields s;
+    s.rank = rank;
+    s.numRanks = ranks;
+    const bool last = rank == ranks - 1;
+    if (last) s.outletNodes = {-1, 5, 3, 4};
+    cstone::DeviceVector<uint8_t> owned;
+    upload({1, 1, 1, 1, 1, 0}, owned);
+    upload({4, 3, 2, 1, 0, 5}, s.d_node_to_dof);
+    s.d_uTarget.resize(6);
+    s.d_vTarget.resize(6);
+    s.d_wTarget.resize(6);
+    const std::vector<uint8_t> clear(5, 0);
+    upload(clear, s.d_isBdryDof);
+    upload(clear, s.d_isPressureBdryDof);
+    mars::fem::ProjectionBoundary boundary;
+    boundary.velocity(s, owned.data(), false);
+    boundary.pressure(s, owned.data(), true, false, false);
+    auto mask = clear;
+    if (last) mask[1] = 1;
+    require(host(s.d_isPressureBdryDof) == mask && s.pressurePinRank == ranks - 1 &&
+            s.pressurePinDof == (last ? 1 : -1), "Outlet reference changed");
+    require(host(s.d_isBdryDof) == std::vector<uint8_t>({uint8_t(last), 1, 1, 1, 1}) &&
+            host(s.d_uTarget) == std::vector<Real>({0, 2, 0, last ? 0. : 2., 0, last ? 0. : 2.}) &&
+            host(s.d_vTarget)[2] == 2 && host(s.d_wTarget)[3] == (last ? 3. : 0.) &&
+            host(s.d_wTarget)[5] == (last ? 3. : 0.),
+            "Wrong duplicate, corner or ghost velocity target");
+
+    upload(clear, s.d_isPressureBdryDof);
+    boundary.pressure(s, owned.data(), false, true, false);
+    require(s.pressurePinRank == 0 && s.pressurePinInteriorDof == (rank == 0 ? 4 : -1) &&
+            host(s.d_isPressureBdryDof) == clear, "Wrong Neumann reference or constrained opening");
+    boundary.pressure(s, owned.data(), false, false, true);
+    require(host(s.d_isPressureBdryDof) == clear, "Average pressure constrained an outlet");
+
+    s.pumpDp = 8;
+    upload(clear, s.d_isBdryDof);
+    boundary.velocity(s, owned.data(), true);
+    boundary.pressure(s, owned.data(), false, false, false);
+    cstone::DeviceVector<Real> pressure(6);
+    boundary.seedPressure(pressure.data(), owned.data(), Real(4));
+    require(host(s.d_isBdryDof) == std::vector<uint8_t>({0, 1, 0, 1, 1}) &&
+            host(s.d_isPressureBdryDof) == std::vector<uint8_t>({uint8_t(last), uint8_t(last), 1, 1, 0}) &&
+            host(s.d_pPhiTargetDofBase) == std::vector<Real>({0, 0, 8, 8, 0}) &&
+            host(s.d_isOpenFaceNode) == std::vector<uint8_t>({0, 1, 1, uint8_t(last), uint8_t(last), 1}) &&
+            host(pressure) == std::vector<Real>({0, 4, 4, 0, 0, 0}), "Wrong pressure-driven boundary");
+}
+
+// Exercise all seven hooks on the real solve, then restart with the default policy.
+struct DuctOperators : mars::fem::ProjectionOperators
+{
+    std::string order;
+    template<class S, class R>
+    void predict(S& s, R dt, R rho) { order += 'P'; ProjectionOperators::predict(s, dt, rho); }
+    template<class S, class R>
+    void diffuse(S& s, R dt) { order += 'D'; ProjectionOperators::diffuse(s, dt); }
+    template<class S, class R, class... Args>
+    void pressure(S& s, R dt, R rho, Args... args)
+    {
+        order += 'S';
+        ProjectionOperators::pressure(s, dt, rho, args...);
+    }
+    template<class S, class Correct>
+    void correct(S& s, Correct& component, bool inPlace)
+    {
+        order += 'C';
+        ProjectionOperators::correct(s, component, inPlace);
+    }
+    template<class S, class R>
+    void correctFlux(S& s, R scale) { order += 'F'; ProjectionOperators::correctFlux(s, scale); }
+    template<class S>
+    void fluxBalance(S& s) { order += 'B'; ProjectionOperators::fluxBalance(s); }
+    template<class S, class R>
+    void continuity(S& s, R dt, R rho) { order += 'V'; ProjectionOperators::continuity(s, dt, rho); }
+};
+
 void check_duct(int rank, int ranks, double direction)
 {
     using Stepper = NSStepper<Key, Real, mars::HexTag>;
@@ -328,9 +423,12 @@ void check_duct(int rank, int ranks, double direction)
     upload(p, s.d_p);
     flow->startFromFields();
     const auto own = host(s.ownershipMap());
+    DuctOperators ops;
     for (int step = 1; step <= steps; ++step)
     {
-        require(flow->step() && pressure_solve_succeeded(s), "Square duct solve failed");
+        ops.order.clear();
+        require(flow->step(ops) && pressure_solve_succeeded(s), "Square duct solve failed");
+        require(ops.order == "PDSCFBV", "Incorrect order of projection operations");
         require(s.lastFaceFluxDivMax < 1e-8, "Square duct continuity failed");
     }
     const auto u = host(s.d_u);
@@ -621,7 +719,8 @@ int main(int argc, char** argv)
         unsetenv("MARS_HYPRE_USE_DDT");
         const std::string mode(argv[1]);
         const auto DDT = PressureSolveKind::DDT, K = PressureSolveKind::K;
-        if (mode == "tet_ddt_scs")
+        if (mode == "boundary") check_boundary(rank, ranks);
+        else if (mode == "tet_ddt_scs")
             check_conservation<mars::TetTag>(rank, ranks, DDT, false);
         else if (mode == "tet_ddt_source")
             check_conservation<mars::TetTag>(rank, ranks, DDT, true);

@@ -59,3 +59,17 @@ Run all these calls collectively. A failed linear solve stops all ranks.
 See `../face_flux/gpu.cu` for the pressure-driven duct and `../slip_walls/gpu.cu`
 for a nonzero initial field. The existing `NavierStokes` class also supports
 `start()` and `step()`. It retains its own stabilisation and boundary treatment.
+
+To replace one operation, derive a policy from `mars::fem::ProjectionOperators`
+and pass an instance to `flow.step(ops)`. See `DuctOperators` in the duct test.
+Prediction and diffusion run once per momentum sweep. Pressure and velocity
+correction may repeat for additional correctors. The face-flux path then
+updates transport with the pressure equation's effective time step divided by
+density. Check its balance separately from the nodal velocity divergence.
+The average-outlet solver retains its own coupled pressure correction.
+
+Both projection steppers use the same step order and keep fields, masks and
+time history on the GPU. The host supplies sparse boundary lists, launches
+operations and coordinates MPI and convergence checks. The policy assumes
+the existing nodal fields. A different pressure space also needs its own
+DOF maps, boundary treatment and compatible pressure and flux operators.
