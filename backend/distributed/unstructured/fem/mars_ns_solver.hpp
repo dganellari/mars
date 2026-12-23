@@ -34,6 +34,7 @@
 #include "backend/distributed/unstructured/fem/mars_periodic_bc.hpp"
 #include "backend/distributed/unstructured/solvers/mars_cg_solver.hpp"
 #include "backend/distributed/unstructured/utils/mars_gpu_reduce.hpp"
+#include "backend/distributed/unstructured/fem/mars_projection_dots.hpp"
 #ifdef MARS_ENABLE_HYPRE
 #include "backend/distributed/unstructured/solvers/mars_hypre_pcg_solver.hpp"
 #include "backend/distributed/unstructured/solvers/mars_hypre_gmres_solver.hpp"
@@ -4913,13 +4914,11 @@ void applyDDTPerNode(NSStepper<KeyType, RealType, ElementTag>& s,
             c0, c1, c2, c3, c4, c5, c6, c7, phi.data(),
             s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(),
             gxAcc.data(), gyAcc.data(), gzAcc.data(), startElem, numLocal);
-        cudaDeviceSynchronize();
+        cudaCheckError();
     }
     // Reverse-halo each component so the owner sees contributions from neighbor
     // ranks' local elements at corner-only-neighbor nodes.
-    s.domain.reverseExchangeNodeHaloAdd(gxAcc);
-    s.domain.reverseExchangeNodeHaloAdd(gyAcc);
-    s.domain.reverseExchangeNodeHaloAdd(gzAcc);
+    s.domain.reverseExchangeNodeHaloAdd3(gxAcc, gyAcc, gzAcc);
     // Periodic P^T on the intermediate gradient. Off on the reduced path: there
     // the single restriction P^T is applied once on the final output (in the
     // caller, sum-only), and folding the slave g onto the master here too would
@@ -4936,11 +4935,9 @@ void applyDDTPerNode(NSStepper<KeyType, RealType, ElementTag>& s,
         gxAcc.data(), gyAcc.data(), gzAcc.data(), s.d_massNode.data(),
         s.d_node_to_dof.data(), d_nodeOwnership.data(),
         gxAcc.data(), gyAcc.data(), gzAcc.data(), s.nodeCount);
-    cudaDeviceSynchronize();
+    cudaCheckError();
     // Forward halo: D-scatter in step c reads g[iL], g[iR] at ghost slots too.
-    s.domain.exchangeNodeHalo(gxAcc);
-    s.domain.exchangeNodeHalo(gyAcc);
-    s.domain.exchangeNodeHalo(gzAcc);
+    s.domain.exchangeNodeHalo3(gxAcc, gyAcc, gzAcc);
 
     // MARS_OP_GRADDUMP=1 (one-shot, first matvec): dump g[M] and g[S] inside
     // the operator at the first owned cross-rank periodic pair. Tells us whether
@@ -5058,7 +5055,7 @@ void applyDDTPerNode(NSStepper<KeyType, RealType, ElementTag>& s,
             gxAcc.data(), gyAcc.data(), gzAcc.data(),
             s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(),
             outAcc.data(), startElem, numLocal);
-        cudaDeviceSynchronize();
+        cudaCheckError();
     }
     // Reduced-DOF P^T: fold the periodic slave's contribution onto its partner
     // (master, possibly a GHOST) BEFORE the reverse-halo. This is the exact
@@ -6139,7 +6136,7 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
             r.data(), s.d_diagDDT.data(),
             s.d_node_to_dof.data(), d_nodeOwnership.data(),
             s.diagDDTEpsClip, z.data(), s.nodeCount);
-        cudaDeviceSynchronize();
+        cudaCheckError();
     }
     else
     {
@@ -6154,10 +6151,10 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
     // rho = (r, z): preconditioned inner product drives alpha/beta.
     // Convergence check still uses the Euclidean residual |r| so the tolerance
     // semantics match the un-preconditioned baseline and the K-path numbers.
-    RealType rho_old = ownedDot<RealType>(r, z, s.d_node_to_dof,
-                                          d_nodeOwnership.data(), s.nodeCount, partnerPtr);
-    RealType rr0     = ownedDot<RealType>(r, r, s.d_node_to_dof,
-                                          d_nodeOwnership.data(), s.nodeCount, partnerPtr);
+    const auto initial = mars::fem::ownedResidualDots(
+        r.data(), z.data(), s.d_node_to_dof.data(), d_nodeOwnership.data(), s.nodeCount, partnerPtr);
+    RealType rho_old = initial.rz;
+    RealType rr0     = initial.rr;
     RealType r0_norm = std::sqrt(rr0);
     // Diagnostic capture (every step, regardless of the gated per-iter print):
     // |r0| is the pressure RHS magnitude; lastPressResid starts at the not-yet-
@@ -6264,7 +6261,7 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
         axpyOwnedKernel<RealType><<<nodeBlocks, s.blockSize>>>(
             r.data(), r.data(), Ap.data(), -alpha,
             s.d_node_to_dof.data(), d_nodeOwnership.data(), s.nodeCount);
-        cudaDeviceSynchronize();
+        cudaCheckError();
         // No iterate re-broadcast: r[slave] (and phi[slave]) ride along inert.
         // The slave is excluded from every ownedDot, and each matvec re-applies
         // P (phi[slave]:=phi[master]) inside applyDDTPerNode, so the stale slave
@@ -6275,8 +6272,24 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
         // Convergence on the Euclidean residual; alpha/beta on the
         // preconditioned (r,z) inner product. Equivalent to un-precond CG when
         // z == r (the useJacobi=false fallback path).
-        RealType rr_new  = ownedDot<RealType>(r, r, s.d_node_to_dof,
-                                              d_nodeOwnership.data(), s.nodeCount, partnerPtr);
+        // z = M^-1 r (or z := r if no preconditioner).
+        if (useJacobi)
+        {
+            jacobiPrecondNodeKernel<RealType><<<nodeBlocks, s.blockSize>>>(
+                r.data(), s.d_diagDDT.data(),
+                s.d_node_to_dof.data(), d_nodeOwnership.data(),
+                s.diagDDTEpsClip, z.data(), s.nodeCount);
+            cudaCheckError();
+        }
+        else
+        {
+            thrust::copy(thrust::device_pointer_cast(r.data()),
+                         thrust::device_pointer_cast(r.data() + s.nodeCount),
+                         thrust::device_pointer_cast(z.data()));
+        }
+        const auto residual = mars::fem::ownedResidualDots(
+            r.data(), z.data(), s.d_node_to_dof.data(), d_nodeOwnership.data(), s.nodeCount, partnerPtr);
+        RealType rr_new = residual.rr;
         // Keep the diagnostic resid current on every iter (the print below is
         // gated; this store is not, so lastPressResid is the true exit ratio).
         s.lastPressResid = std::sqrt(rr_new) / std::max(r0_norm, std::numeric_limits<RealType>::min());
@@ -6288,29 +6301,13 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
                       << std::defaultfloat << "\n" << std::flush;
         }
         if (std::sqrt(rr_new) < absTol) { iters = it + 1; break; }
-        // z = M^-1 r (or z := r if no preconditioner).
-        if (useJacobi)
-        {
-            jacobiPrecondNodeKernel<RealType><<<nodeBlocks, s.blockSize>>>(
-                r.data(), s.d_diagDDT.data(),
-                s.d_node_to_dof.data(), d_nodeOwnership.data(),
-                s.diagDDTEpsClip, z.data(), s.nodeCount);
-            cudaDeviceSynchronize();
-        }
-        else
-        {
-            thrust::copy(thrust::device_pointer_cast(r.data()),
-                         thrust::device_pointer_cast(r.data() + s.nodeCount),
-                         thrust::device_pointer_cast(z.data()));
-        }
-        RealType rho_new = ownedDot<RealType>(r, z, s.d_node_to_dof,
-                                              d_nodeOwnership.data(), s.nodeCount, partnerPtr);
+        RealType rho_new = residual.rz;
         RealType beta    = rho_new / rho_old;
         // p = z + beta * p   (un-precond reduces to p = r + beta*p when z=r).
         axpyOwnedKernel<RealType><<<nodeBlocks, s.blockSize>>>(
             p.data(), z.data(), p.data(), beta,
             s.d_node_to_dof.data(), d_nodeOwnership.data(), s.nodeCount);
-        cudaDeviceSynchronize();
+        cudaCheckError();
         // The next matvec fills periodic slaves and ghost copies from owners.
         rho_old = rho_new;
     }
@@ -6325,6 +6322,7 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
                   << " without converging: final |r|/|r0|=" << s.lastPressResid
                   << "  absTol/|r0|=" << s.tolerance << "\n";
     }
+    cudaCheckCall(cudaStreamSynchronize(0));
     s.domain.exchangeNodeHalo(phi_node);
     return iters;
 }

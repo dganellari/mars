@@ -624,6 +624,46 @@ void check_boundary_terms()
     }
 }
 
+void check_projection_exchange(int rank, int ranks)
+{
+    auto domain = make_domain<mars::HexTag>(Box(6), rank, ranks);
+    const size_t n = domain->getNodeX().size();
+    cstone::DeviceVector<Real> scalar[3], packed[3];
+    // Small integers make sums exact regardless of the order of the atomic additions.
+    for (int c = 0; c < 3; ++c)
+    {
+        std::vector<Real> values(n);
+        for (size_t i = 0; i < n; ++i) values[i] = 10000 * (rank + 1) + 1000 * c + i;
+        upload(values, scalar[c]);
+        upload(values, packed[c]);
+    }
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (auto& v : scalar) domain->reverseExchangeNodeHaloAdd(v);
+        domain->reverseExchangeNodeHaloAdd3(packed[0], packed[1], packed[2]);
+        for (int c = 0; c < 3; ++c) require(host(scalar[c]) == host(packed[c]), "Gradient owner sum changed");
+
+        for (auto& v : scalar) domain->exchangeNodeHalo(v);
+        domain->exchangeNodeHalo3(packed[0], packed[1], packed[2]);
+        for (int c = 0; c < 3; ++c) require(host(scalar[c]) == host(packed[c]), "Gradient ghost copy changed");
+    }
+
+    // Exclude a constrained node, a ghost and a periodic copy. Only rank zero contributes.
+    cstone::DeviceVector<Real> r, z;
+    cstone::DeviceVector<int> dof, partner;
+    cstone::DeviceVector<uint8_t> owner;
+    upload<Real>({2, -3, 8, 9, 10}, r);
+    upload<Real>({3, 4, 2, 2, 2}, z);
+    upload<int>({0, 1, -1, 2, 3}, dof);
+    upload<int>({-1, -1, -1, -1, 0}, partner);
+    upload<uint8_t>({1, 1, 1, 0, 1}, owner);
+    const size_t count = rank == 0 ? 5 : 0;
+    const auto dots = mars::fem::ownedResidualDots(r.data(), z.data(), dof.data(), owner.data(), count, partner.data());
+    require(dots.rr == 13 && dots.rz == -6, "Masked pressure products changed");
+    const auto free = mars::fem::ownedResidualDots(r.data(), z.data(), dof.data(), owner.data(), count);
+    require(free.rr == 113 && free.rz == 14, "Nonperiodic pressure products changed");
+}
+
 // Every copy of a prescribed node must suppress its smooth pressure gradient,
 // including ghost copies used by a face on a neighbouring rank.
 void check_cavity_mask(int rank, int ranks)
@@ -742,6 +782,8 @@ int main(int argc, char** argv)
             check_failed_solve(rank, ranks);
         else if (mode == "tet_graph" || mode == "tet_graph_diag")
             check_tet_sparsity(rank, ranks, mode == "tet_graph_diag");
+        else if (mode == "projection_exchange")
+            check_projection_exchange(rank, ranks);
         else if (mode == "cavity_mask")
         {
             check_cavity_mask(rank, ranks);

@@ -36,6 +36,7 @@
 #include "backend/distributed/unstructured/solvers/mars_cg_solver.hpp"
 #include "backend/distributed/unstructured/solvers/mars_solver_profile.hpp"
 #include "backend/distributed/unstructured/utils/mars_gpu_reduce.hpp"
+#include "backend/distributed/unstructured/fem/mars_projection_dots.hpp"
 #ifdef MARS_ENABLE_HYPRE
 #include "backend/distributed/unstructured/solvers/mars_hypre_pcg_solver.hpp"
 #include "backend/distributed/unstructured/solvers/mars_hypre_gmres_solver.hpp"
@@ -4132,18 +4133,14 @@ void faceFluxNodalGradient(NSStepper<KeyType, RealType, ElementTag>& s, const Re
             s.domain.getNodeZ().data(), phi, gx.data(), gy.data(), gz.data(), nullptr, startElem, numLocal);
         cudaCheckError();
     }
-    s.domain.reverseExchangeNodeHaloAdd(gx);
-    s.domain.reverseExchangeNodeHaloAdd(gy);
-    s.domain.reverseExchangeNodeHaloAdd(gz);
+    s.domain.reverseExchangeNodeHaloAdd3(gx, gy, gz);
     if (s.nodeCount > 0)
     {
         faceFluxNormalizeKernel<RealType><<<int((s.nodeCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
             s.ownershipMap().data(), s.d_faceFluxGradW.data(), gx.data(), gy.data(), gz.data(), s.nodeCount);
         cudaCheckError();
     }
-    s.domain.exchangeNodeHalo(gx);
-    s.domain.exchangeNodeHalo(gy);
-    s.domain.exchangeNodeHalo(gz);
+    s.domain.exchangeNodeHalo3(gx, gy, gz);
 }
 
 // Each control volume's net outflow through its interior faces, sum_s sigma_s F_s, owner-complete.
@@ -7939,13 +7936,11 @@ void applyDDTPerNode(NSStepper<KeyType, RealType, ElementTag>& s,
             c0, c1, c2, c3, c4, c5, c6, c7, phi.data(),
             s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(),
             gxAcc.data(), gyAcc.data(), gzAcc.data(), startElem, numLocal);
-        cudaDeviceSynchronize();
+        cudaCheckError();
     }
     // Reverse-halo each component so the owner sees contributions from neighbor
     // ranks' local elements at corner-only-neighbor nodes.
-    s.domain.reverseExchangeNodeHaloAdd(gxAcc);
-    s.domain.reverseExchangeNodeHaloAdd(gyAcc);
-    s.domain.reverseExchangeNodeHaloAdd(gzAcc);
+    s.domain.reverseExchangeNodeHaloAdd3(gxAcc, gyAcc, gzAcc);
     maybePeriodicSum<KeyType, RealType, ElementTag>(s, gxAcc);
     maybePeriodicSum<KeyType, RealType, ElementTag>(s, gyAcc);
     maybePeriodicSum<KeyType, RealType, ElementTag>(s, gzAcc);
@@ -7955,11 +7950,9 @@ void applyDDTPerNode(NSStepper<KeyType, RealType, ElementTag>& s,
         gxAcc.data(), gyAcc.data(), gzAcc.data(), s.d_massNode.data(),
         s.d_node_to_dof.data(), d_nodeOwnership.data(),
         gxAcc.data(), gyAcc.data(), gzAcc.data(), s.nodeCount);
-    cudaDeviceSynchronize();
+    cudaCheckError();
     // Forward halo: D-scatter in step c reads g[iL], g[iR] at ghost slots too.
-    s.domain.exchangeNodeHalo(gxAcc);
-    s.domain.exchangeNodeHalo(gyAcc);
-    s.domain.exchangeNodeHalo(gzAcc);
+    s.domain.exchangeNodeHalo3(gxAcc, gyAcc, gzAcc);
 
     // Step c: out = D g (un-normalized per-node divergence accumulator).
     zeroVec(outAcc);
@@ -7970,7 +7963,7 @@ void applyDDTPerNode(NSStepper<KeyType, RealType, ElementTag>& s,
             gxAcc.data(), gyAcc.data(), gzAcc.data(),
             s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(),
             outAcc.data(), startElem, numLocal);
-        cudaDeviceSynchronize();
+        cudaCheckError();
     }
     s.domain.reverseExchangeNodeHaloAdd(outAcc);
     // Diagnostic gate: MARS_DDT_NO_PERIODIC_SUM=1 disables the cross-rank
@@ -8317,7 +8310,7 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
             r.data(), s.d_diagDDT.data(),
             s.d_node_to_dof.data(), d_nodeOwnership.data(),
             s.diagDDTEpsClip, z.data(), s.nodeCount);
-        cudaDeviceSynchronize();
+        cudaCheckError();
     }
     else
     {
@@ -8332,10 +8325,10 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
     // rho = (r, z): preconditioned inner product drives alpha/beta.
     // Convergence check still uses the Euclidean residual |r| so the tolerance
     // semantics match the un-preconditioned baseline and the K-path numbers.
-    RealType rho_old = ownedDot<RealType>(r, z, s.d_node_to_dof,
-                                          d_nodeOwnership.data(), s.nodeCount);
-    RealType rr0     = ownedDot<RealType>(r, r, s.d_node_to_dof,
-                                          d_nodeOwnership.data(), s.nodeCount);
+    const auto initial = mars::fem::ownedResidualDots(
+        r.data(), z.data(), s.d_node_to_dof.data(), d_nodeOwnership.data(), s.nodeCount);
+    RealType rho_old = initial.rz;
+    RealType rr0     = initial.rr;
     RealType r0_norm = std::sqrt(rr0);
     // Diagnostic capture (every step, regardless of the gated per-iter print):
     // |r0| is the pressure RHS magnitude; lastPressResid starts at the not-yet-
@@ -8380,13 +8373,29 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
         axpyOwnedKernel<RealType><<<nodeBlocks, s.blockSize>>>(
             r.data(), r.data(), Ap.data(), -alpha,
             s.d_node_to_dof.data(), d_nodeOwnership.data(), s.nodeCount);
-        cudaDeviceSynchronize();
+        cudaCheckError();
 
         // Convergence on the Euclidean residual; alpha/beta on the
         // preconditioned (r,z) inner product. Equivalent to un-precond CG when
         // z == r (the useJacobi=false fallback path).
-        RealType rr_new  = ownedDot<RealType>(r, r, s.d_node_to_dof,
-                                              d_nodeOwnership.data(), s.nodeCount);
+        // z = M^-1 r (or z := r if no preconditioner).
+        if (useJacobi)
+        {
+            jacobiPrecondNodeKernel<RealType><<<nodeBlocks, s.blockSize>>>(
+                r.data(), s.d_diagDDT.data(),
+                s.d_node_to_dof.data(), d_nodeOwnership.data(),
+                s.diagDDTEpsClip, z.data(), s.nodeCount);
+            cudaCheckError();
+        }
+        else
+        {
+            thrust::copy(thrust::device_pointer_cast(r.data()),
+                         thrust::device_pointer_cast(r.data() + s.nodeCount),
+                         thrust::device_pointer_cast(z.data()));
+        }
+        const auto residual = mars::fem::ownedResidualDots(
+            r.data(), z.data(), s.d_node_to_dof.data(), d_nodeOwnership.data(), s.nodeCount);
+        RealType rr_new = residual.rr;
         // Keep the diagnostic resid current on every iter (the print below is
         // gated; this store is not, so lastPressResid is the true exit ratio).
         s.lastPressResid = std::sqrt(rr_new) / std::max(r0_norm, std::numeric_limits<RealType>::min());
@@ -8398,29 +8407,13 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
                       << std::defaultfloat << "\n" << std::flush;
         }
         if (std::sqrt(rr_new) < absTol) { iters = it + 1; break; }
-        // z = M^-1 r (or z := r if no preconditioner).
-        if (useJacobi)
-        {
-            jacobiPrecondNodeKernel<RealType><<<nodeBlocks, s.blockSize>>>(
-                r.data(), s.d_diagDDT.data(),
-                s.d_node_to_dof.data(), d_nodeOwnership.data(),
-                s.diagDDTEpsClip, z.data(), s.nodeCount);
-            cudaDeviceSynchronize();
-        }
-        else
-        {
-            thrust::copy(thrust::device_pointer_cast(r.data()),
-                         thrust::device_pointer_cast(r.data() + s.nodeCount),
-                         thrust::device_pointer_cast(z.data()));
-        }
-        RealType rho_new = ownedDot<RealType>(r, z, s.d_node_to_dof,
-                                              d_nodeOwnership.data(), s.nodeCount);
+        RealType rho_new = residual.rz;
         RealType beta    = rho_new / rho_old;
         // p = z + beta * p   (un-precond reduces to p = r + beta*p when z=r).
         axpyOwnedKernel<RealType><<<nodeBlocks, s.blockSize>>>(
             p.data(), z.data(), p.data(), beta,
             s.d_node_to_dof.data(), d_nodeOwnership.data(), s.nodeCount);
-        cudaDeviceSynchronize();
+        cudaCheckError();
 
         // (Inner-loop ortho-projection was tried here based on the
         // Nek5000/MFEM/PETSc pattern but caused immediate divergence in
@@ -8434,6 +8427,7 @@ int solvePressureDDT(NSStepper<KeyType, RealType, ElementTag>& s,
         rho_old = rho_new;
     }
 
+    cudaCheckCall(cudaStreamSynchronize(0));
     s.domain.exchangeNodeHalo(phi_node);
     return iters;
 }

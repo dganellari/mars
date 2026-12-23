@@ -636,6 +636,96 @@ struct NodeHaloTopology
     static bool validateAgainstHost(const ElementDomain<ElementTag, RealType, KeyType, AcceleratorTag>& domain);
 };
 
+namespace detail
+{
+// Pack three nodal arrays together. Reverse traffic follows the same lists
+// backwards and may deliver several contributions to one owner.
+template<bool Reverse, class Topology, class VectorType, class Buffer>
+void exchangeNodeTriplet(const Topology& topo, VectorType& vx, VectorType& vy, VectorType& vz,
+                         Buffer& ownerBuffer, Buffer& ghostBuffer, std::vector<MPI_Request>& requests)
+{
+    using T = typename VectorType::value_type;
+    static_assert(std::is_same_v<T, typename Buffer::value_type>);
+    static_assert(std::is_same_v<T, double> || std::is_same_v<T, float>);
+    const auto& send = Reverse ? topo.recvOffsets_ : topo.sendOffsets_;
+    const auto& recv = Reverse ? topo.sendOffsets_ : topo.recvOffsets_;
+    const size_t ns = send.empty() ? 0 : size_t(send.back());
+    const size_t nr = recv.empty() ? 0 : size_t(recv.back());
+    auto& outgoing = Reverse ? ghostBuffer : ownerBuffer;
+    auto& incoming = Reverse ? ownerBuffer : ghostBuffer;
+    if (outgoing.size() < 3 * ns) outgoing.resize(3 * ns);
+    if (incoming.size() < 3 * nr) incoming.resize(3 * nr);
+
+    T* x = thrust::raw_pointer_cast(vx.data());
+    T* y = thrust::raw_pointer_cast(vy.data());
+    T* z = thrust::raw_pointer_cast(vz.data());
+    T* out = thrust::raw_pointer_cast(outgoing.data());
+    T* in  = thrust::raw_pointer_cast(incoming.data());
+    const int* owners = thrust::raw_pointer_cast(topo.sendNodeIds_.data());
+    const int* ghosts = thrust::raw_pointer_cast(topo.recvNodeIds_.data());
+    const int* src = Reverse ? ghosts : owners;
+    const int* dst = Reverse ? owners : ghosts;
+    const int tag = (Reverse ? 0x4d53 : 0x4d52) + topo.epoch_;
+    auto type = std::is_same_v<T, double> ? MPI_DOUBLE : MPI_FLOAT;
+    auto check = [](int rc) { if (rc != MPI_SUCCESS) MPI_Abort(MPI_COMM_WORLD, rc); };
+    requests.clear();
+    requests.reserve(2 * topo.peers_.size());
+    // MPI counts are signed ints. Consecutive chunks with the same tag arrive in order.
+    auto post = [&](bool receive, T* buf, const std::vector<int>& offsets) {
+        for (size_t p = 0; p < topo.peers_.size(); ++p)
+        {
+            const size_t end = 3 * size_t(offsets[p + 1]);
+            for (size_t i = 3 * size_t(offsets[p]); i < end;)
+            {
+                int count = int(std::min(end - i, size_t(std::numeric_limits<int>::max())));
+                MPI_Request request;
+                if (receive) check(MPI_Irecv(buf + i, count, type, topo.peers_[p], tag, MPI_COMM_WORLD, &request));
+                else check(MPI_Isend(buf + i, count, type, topo.peers_[p], tag, MPI_COMM_WORLD, &request));
+                requests.push_back(request);
+                i += count;
+            }
+        }
+    };
+
+    post(true, in, recv);
+    if (ns)
+    {
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(ns),
+                         [src, out, x, y, z] __device__ (size_t i) {
+                             int n = src[i];
+                             out[3 * i]     = x[n];
+                             out[3 * i + 1] = y[n];
+                             out[3 * i + 2] = z[n];
+                         });
+        cudaCheckCall(cudaStreamSynchronize(0));
+    }
+    post(false, out, send);
+    if (!requests.empty()) check(MPI_Waitall(int(requests.size()), requests.data(), MPI_STATUSES_IGNORE));
+    topo.epoch_ = nextHaloEpoch(topo.epoch_);
+    if (nr)
+    {
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(nr),
+                         [dst, in, x, y, z] __device__ (size_t i) {
+                             int n = dst[i];
+                             if constexpr (Reverse)
+                             {
+                                 atomicAdd(&x[n], in[3 * i]);
+                                 atomicAdd(&y[n], in[3 * i + 1]);
+                                 atomicAdd(&z[n], in[3 * i + 2]);
+                             }
+                             else
+                             {
+                                 x[n] = in[3 * i];
+                                 y[n] = in[3 * i + 1];
+                                 z[n] = in[3 * i + 2];
+                             }
+                         });
+        // A subsequent exchange can immediately reuse this buffer for MPI.
+        cudaCheckCall(cudaStreamSynchronize(0));
+    }
+}
+} // namespace detail
+
 // ============================================================================
 // CoordinateCache: Pre-decoded node coordinates from SFC keys
 // Optional caching to avoid repeated SFC decoding (trading memory for speed)
@@ -1317,6 +1407,22 @@ public:
                              });
             cudaCheckCall(cudaDeviceSynchronize());
         }
+    }
+
+    template<class VectorType>
+    void exchangeNodeHalo3(VectorType& x, VectorType& y, VectorType& z) const
+    {
+        if (numRanks_ == 1) return;
+        ensureNodeHaloTopo();
+        detail::exchangeNodeTriplet<false>(*nodeHaloTopo_, x, y, z, blockSendBuf_, blockRecvBuf_, blockRequests_);
+    }
+
+    template<class VectorType>
+    void reverseExchangeNodeHaloAdd3(VectorType& x, VectorType& y, VectorType& z) const
+    {
+        if (numRanks_ == 1) return;
+        ensureNodeHaloTopo();
+        detail::exchangeNodeTriplet<true>(*nodeHaloTopo_, x, y, z, blockSendBuf_, blockRecvBuf_, blockRequests_);
     }
 
     // Reverse of exchangeNodeHalo: ghost-side contributions are SUMMED into the
@@ -2007,8 +2113,9 @@ private:
     mutable std::unique_ptr<AdjacencyData<ElementTag, RealType, KeyType, AcceleratorTag>> adjacency_;
     mutable std::unique_ptr<HaloData<ElementTag, RealType, KeyType, AcceleratorTag>> halo_;
     mutable std::unique_ptr<NodeHaloTopology<ElementTag, RealType, KeyType, AcceleratorTag>> nodeHaloTopo_;
-    // staging for exchangeNodeHaloBlock (ncomp-interleaved vectors); grown on demand, topo buffers untouched
+    // Interleaved and three-array exchanges reuse the same staging buffers.
     mutable DeviceVector<RealType> blockSendBuf_, blockRecvBuf_;
+    mutable std::vector<MPI_Request> blockRequests_;
     mutable std::unique_ptr<CoordinateCache<ElementTag, RealType, KeyType, AcceleratorTag>> coordCache_;
     mutable std::unique_ptr<OriginalCoordinates<ElementTag, RealType, KeyType, AcceleratorTag>> originalCoords_;
 
