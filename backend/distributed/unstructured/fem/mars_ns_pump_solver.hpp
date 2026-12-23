@@ -55,6 +55,7 @@
 #include <thrust/system/cuda/execution_policy.h>
 
 #include <memory>
+#include <optional>
 #include <array>
 #include <mpi.h>
 #include <iomanip>
@@ -7481,6 +7482,16 @@ void applyInitialCondition(NSStepper<KeyType, RealType, ElementTag>& s)
 // as the (n+1)-state. All halo exchanges between substeps are explicit.
 // =============================================================================
 
+// The velocity matrix is fixed only until the next advection or penalty update.
+// Keep this state on the stack of one implicit sweep.
+template<typename RealType>
+struct VelocitySweep
+{
+#ifdef MARS_ENABLE_HYPRE
+    std::optional<mars::fem::HypreGMRESSolver<RealType, int, cstone::execution::Gpu>> solver;
+#endif
+};
+
 // Helper: per-component velocity solve. b is built by the caller into b_rhs;
 // the solve writes the per-DOF solution into x, which we then scatter back to
 // the per-node array qOut. Returns iteration count.
@@ -7499,7 +7510,8 @@ int solveOneComponent(NSStepper<KeyType, RealType, ElementTag>& s,
                       // (3M/2dt + nu*K + C) is NON-SYMMETRIC -- CG is not valid on it,
                       // and the in-house GMRES cannot take the rectangular owned-row /
                       // ghost-column CSR these matrices use.
-                      bool forceGmres = false)
+                      bool forceGmres = false,
+                      VelocitySweep<RealType>* sweep = nullptr)
 {
     bool converged = false;
     int iters = 0;
@@ -7672,8 +7684,16 @@ int solveOneComponent(NSStepper<KeyType, RealType, ElementTag>& s,
                 const char* p = std::getenv("MARS_HYPRE_PRECOND");
                 if (p && std::string(p) == "jacobi") precond = HSol::JACOBI;
             }
-            HSol hypreSolver(MPI_COMM_WORLD, s.maxIter, s.tolerance, precond);
-            hypreSolver.setVerbose(false);
+            std::optional<HSol> fresh;
+            const bool reuse = sweep && forceGmres && !precondMat && (&A == &s.Avel || &A == &s.Avel_bdf2);
+            auto& solver = reuse ? sweep->solver : fresh;
+            if (!solver)
+            {
+                solver.emplace(MPI_COMM_WORLD, s.maxIter, s.tolerance, precond);
+                solver->setVerbose(false);
+                if (reuse) solver->enable_reuse();
+            }
+            auto& hypreSolver = *solver;
             // Hypre also needs coarse-level l1 norms when no coarsening occurs.
             if (s.outletPressureLift && outletPressure && precond == HSol::BOOMERAMG)
                 hypreSolver.setAMGCoarseRelaxType(18);
@@ -9238,7 +9258,8 @@ void runPredictorStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt, 
 // for each component using its own qTarget array.
 // -------------------------------------------------------------------------
 template<typename KeyType, typename RealType, typename ElementTag = HexTag>
-void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt)
+void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt,
+                              bool reuse_velocity_setup = true)
 {
     const auto& d_nodeOwnership = s.ownershipMap();
     const int nodeBlocks  = (s.nodeCount + s.blockSize - 1) / s.blockSize;
@@ -9402,6 +9423,11 @@ void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealT
         }
     }
 
+    // A slip axis changes rows of AvelSlip in place. Only components using the
+    // unmodified matrix can share the Jacobi-GMRES setup, even if pointers match.
+    VelocitySweep<RealType> sweep;
+    const int slip_axes = int(s.slipActive[0]) + int(s.slipActive[1]) + int(s.slipActive[2]);
+    const bool share = reuse_velocity_setup && slip_axes < 2;
     auto runImplicit = [&] (cstone::DeviceVector<RealType>& qStar,
                              cstone::DeviceVector<RealType>& qStarStar,
                              cstone::DeviceVector<RealType>& qTarget,
@@ -9494,9 +9520,7 @@ void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealT
         // --solver=hypre (Hypre/AMG is reserved for the DDT pressure operator).
         // EXCEPT with --implicit-advection: C(u^n) makes the matrix
         // non-symmetric and CG is then invalid (not merely slow), so that path
-        // goes to Hypre GMRES. Preconditioner still comes from
-        // MARS_HYPRE_PRECOND; jacobi is the sane default for a mass-dominated
-        // operator, BoomerAMG is not.
+        // uses Hypre GMRES with Jacobi, independently of the pressure preconditioner.
         const bool nonSym = s.implicitAdvection
                             && (std::is_same_v<ElementTag, TetTag> || std::is_same_v<ElementTag, HexTag>);
         // Free-slip walls: this component is 0 at the slip nodes of its axis. Their rows (and columns,
@@ -9534,7 +9558,8 @@ void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealT
             slip ? s.AvelSlip : Astep,
             nonSym ? KrylovHint::GMRES : KrylovHint::PCG,
             /*forceCG=*/!nonSym, /*unscaleInvSqrt=*/nullptr,
-            /*precondMat=*/nullptr, /*forceGmres=*/nonSym);
+            /*precondMat=*/nullptr, /*forceGmres=*/nonSym,
+            nonSym && share && !slip ? &sweep : nullptr);
     };
 
     s.lastUIters = runImplicit(s.d_uStar, s.d_uStarStar, s.d_uTarget, s.d_velLiftU, hoSrc[0], 0);

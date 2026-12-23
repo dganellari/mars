@@ -141,7 +141,7 @@ std::unique_ptr<mars::ElementDomain<Tag, Real, Key, cstone::execution::Gpu>> mak
 // Boundaries, and the openings' outward area per node (owner-complete): the rectangular dual of the
 // face grid, a quarter cell per adjacent cell, so each opening's areas sum to its area.
 template<class Stepper, class Domain>
-void openings(Stepper& s, const Domain& domain, const Box& box, bool outlet_area)
+void openings(Stepper& s, const Domain& domain, const Box& box, bool outlet_area, bool slip_z = false)
 {
     // The domain rebuilds node coordinates from the SFC keys (quantized to ~1e-6): planes within 1e-5.
     const auto x = host(domain.getNodeX());
@@ -153,6 +153,8 @@ void openings(Stepper& s, const Domain& domain, const Box& box, bool outlet_area
     {
         const int j = int(std::lround((y[i] - Box::y0) / hy)), k = int(std::lround((z[i] - Box::z0) / hz));
         const double w = (j == 0 || j == box.cells ? .5 : 1.) * (k == 0 || k == box.cells ? .5 : 1.) * hy * hz;
+        const bool z_plane = std::abs(z[i] - Box::z0) < 1e-5 || std::abs(z[i] - (Box::z0 + Box::lz)) < 1e-5;
+        if (slip_z && z_plane) s.slipNodes[2].push_back(int(i));
         if (std::abs(x[i] - Box::x0) < 1e-5)
         {
             s.inletNodes.push_back(int(i));
@@ -164,7 +166,7 @@ void openings(Stepper& s, const Domain& domain, const Box& box, bool outlet_area
             bx[i] = outlet_area ? w : 0;
         }
         else if (std::abs(y[i] - Box::y0) < 1e-5 || std::abs(y[i] - (Box::y0 + Box::ly)) < 1e-5 ||
-                 std::abs(z[i] - Box::z0) < 1e-5 || std::abs(z[i] - (Box::z0 + Box::lz)) < 1e-5)
+                 (!slip_z && z_plane))
             s.wallNodes.push_back(int(i));
     }
     upload(ax, s.d_inletAreaVecX);
@@ -500,6 +502,84 @@ void check_conservation(int rank, int ranks, PressureSolveKind solve, bool sourc
     }
 }
 
+struct FreshVelocitySetup : mars::fem::ProjectionOperators
+{
+    template<class S, class R>
+    void diffuse(S& s, R dt) const { runImplicitDiffusionStep(s, dt, /*reuse_velocity_setup=*/false); }
+};
+
+void check_velocity_sweep(int rank, int ranks)
+{
+    using Stepper = NSStepper<Key, Real, mars::HexTag>;
+    using Flow = mars::fem::ProjectionFlow<Stepper, Real>;
+    Box box{6};
+    auto domain = make_domain<mars::HexTag>(box, rank, ranks);
+    auto configure = [&](Stepper& s) {
+        s.Uinf = s.uinfBase = 1.;
+        s.pumpZeroIC = true;
+        s.bcKind = Stepper::BCKind::Pump;
+        s.pressureSolve = PressureSolveKind::DDT;
+        s.useLegacyGradient = false;
+        s.outletDoNothing = s.useDirichletLift = s.useOpeningFluxSource = true;
+        s.useBdf2 = s.useFaceFlux = s.implicitAdvection = s.faceFluxConvection = s.useSupg = true;
+        openings(s, *domain, box, true, /*slip_z=*/true);
+        auto flow = std::make_unique<Flow>(s, .001, .01, 1., CvfemKernelVariant::Tensor);
+        flow->startFromFields();
+        return flow;
+    };
+    Stepper shared(*domain, SolverKind::Hypre, 256, 2000, 1e-10, rank, ranks);
+    Stepper fresh(*domain, SolverKind::Hypre, 256, 2000, 1e-10, rank, ranks);
+    auto flow = configure(shared);
+    auto reference = configure(fresh);
+    FreshVelocitySetup independent;
+    const auto slip = host(shared.d_isSlipNode[2]);
+    require(shared.slipActive[2] && !shared.slipActive[0] && !shared.slipActive[1] &&
+            slip.size() == shared.nodeCount, "Expected z slip only");
+    int count = int(std::count(slip.begin(), slip.end(), uint8_t(1)));
+    MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    require(count > 0, "Missing slip nodes");
+    auto compare = [](const auto& a, const auto& b) {
+        const auto x = host(a), y = host(b);
+        bool same = x.size() == y.size();
+        for (size_t i = 0; same && i < x.size(); ++i)
+            same = std::isfinite(y[i]) && std::abs(x[i] - y[i]) <= 1e-7 * std::max(1., std::abs(y[i]));
+        require(same, "Velocity setup reuse changed the projection");
+    };
+    // Cross the BDF1 to BDF2 transition and rebuild convection from each updated flux.
+    for (int step = 0; step < 4; ++step)
+    {
+        require(reference->step(independent), "Fresh velocity solve failed");
+        require(flow->step(), "Shared velocity solve failed");
+        compare(shared.d_uStarStar, fresh.d_uStarStar);
+        compare(shared.d_vStarStar, fresh.d_vStarStar);
+        compare(shared.d_wStarStar, fresh.d_wStarStar);
+        compare(shared.d_u, fresh.d_u);
+        compare(shared.d_v, fresh.d_v);
+        compare(shared.d_w, fresh.d_w);
+        compare(shared.d_p, fresh.d_p);
+        compare(shared.d_faceFlux, fresh.d_faceFlux);
+        const auto w = host(shared.d_w);
+        bool normal_zero = true;
+        for (size_t i = 0; i < slip.size(); ++i)
+            if (slip[i] && w[i] != 0.) normal_zero = false;
+        require(normal_zero && shared.lastFaceFluxDivMax < 1e-7 * Box::ly * Box::lz,
+                "Velocity setup reuse broke slip or flux balance");
+    }
+
+    // Hypre can return early on a zero component after a nonzero solve.
+    VelocitySweep<Real> sweep;
+    auto solve = [&](Real rhs) {
+        cstone::DeviceVector<Real> b(shared.numOwnedDofs, rhs), x(shared.numTotalDofs, 0.), q(shared.nodeCount, 0.);
+        return solveOneComponent<Key, Real, mars::HexTag>(shared, b, x, q, shared.Avel, KrylovHint::GMRES,
+                                                         false, nullptr, nullptr, true, &sweep);
+    };
+    require(solve(1.) > 0, "Nonzero velocity solve failed");
+    require(solve(0.) == 0, "Zero velocity component did not converge immediately");
+    require(sweep.solver && sweep.solver->get_setup_count() == 1 &&
+            sweep.solver->getLastSolutionMax() == 0. && sweep.solver->getLastFinalResidual() == 0.,
+            "Expected one setup and an exact zero solution and residual");
+}
+
 void rejected_without_mutation(NSStepper<Key, Real, mars::TetTag>& s)
 {
     const auto p = host(s.d_p);
@@ -778,6 +858,8 @@ int main(int argc, char** argv)
             check_conservation<mars::HexTag>(rank, ranks, K, true);
         else if (mode == "duct_forward" || mode == "duct_reverse")
             check_duct(rank, ranks, mode == "duct_reverse" ? -1. : 1.);
+        else if (mode == "velocity_sweep")
+            check_velocity_sweep(rank, ranks);
         else if (mode == "failed")
             check_failed_solve(rank, ranks);
         else if (mode == "tet_graph" || mode == "tet_graph_diag")

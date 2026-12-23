@@ -44,6 +44,7 @@ walls, with the openings' areas given per node as the rectangular dual of the fa
 | `{tet,hex}_{ddt,k}_scs` | assembled DDT or K, `useOpeningFluxSource = false`: the configuration where the outlet flux entered twice on DDT, and the inlet's not at all on K |
 | `{tet,hex}_{ddt,k}_source` | `useOpeningFluxSource = true`, as ldp_fsi runs |
 | `duct_forward`, `duct_reverse` | pressure-driven flow in a straight square duct, including a restart |
+| `velocity_sweep` | compare shared and fresh velocity setups on Hex8 with z slip, then solve a zero component after a nonzero one |
 | `cavity_mask` | prescribed velocities on shared nodes, opening backflow coefficients and wall gradients |
 | `tet_graph`, `tet_graph_diag` | pressure sparsity on a non-default stream, including a rank with no elements |
 | `failed` | a deliberately failed pressure solve (one GMRES iteration, an unreachable acceptance residual) returns -2, and the convergence check rejects it |
