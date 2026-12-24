@@ -22,14 +22,17 @@
 //            stored flux, run to steady state at 8 and 16 cells across: its flow rate against the exact
 //            series (White). faceFluxBackflowBeta = 0 keeps the momentum entering upstream and converges;
 //            1 (the default, for outlets) drops it and stays short at both meshes;
+//   duct_beta_node
+//            the duct with a beta per node, 0 upstream and 1 downstream (where nothing enters), against
+//            beta 0 everywhere: the same flow rate;
 //   first_step_{tet,hex}
 //            the first step's convection from a nonzero initial velocity: u = (1, a (x - x0), 0) has
 //            u . grad v = a, so v falls at the rate a. With initFaceFluxFromVelocity it does; without
 //            (F = 0, as setup leaves it) the first step convects nothing;
 //   failed   a deliberately failed pressure solve returns -2, and the convergence check rejects it;
 //   reject   K with the legacy gradient, CG, MARS_HYPRE_USE_DDT, the face-flux convection without
-//            implicit advection, and no outlet without a pin: std::invalid_argument on every rank,
-//            nothing changed.
+//            implicit advection, a beta per node of the wrong size or missing on one rank, and no
+//            outlet without a pin: std::invalid_argument on every rank, nothing changed.
 
 using Key  = uint64_t;
 using Real = double;
@@ -351,16 +354,25 @@ double duct_flow_rate(double G, double mu)
 
 // The duct 1 x 1 x 1 from rest to t = 3, twelve decay times 1 / (2 pi^2 nu): the flow rate over the
 // exact one, less 1. Mean velocity 1, Re 5.
+// beta_per_node: beta at the plane x0 and 1 elsewhere, per node, over a scalar beta of 1.
 template<class Tag>
-double duct_error(int rank, int ranks, int cells, double beta)
+double duct_error(int rank, int ranks, int cells, double beta, bool beta_per_node = false)
 {
     Flow flow;
     flow.convection = true;
-    flow.beta       = beta;
+    flow.beta       = beta_per_node ? 1 : beta;
     flow.nu         = .2;
     flow.dt         = .25 / cells;
     flow.pressure   = flow.nu / duct_flow_rate(1, 1);
     Case<Tag> c(rank, ranks, PressureSolveKind::DDT, true, true, Box(cells, 1, 1), flow);
+    if (beta_per_node)
+    {
+        const auto x = host(c.domain->getNodeX());
+        std::vector<double> b(x.size(), 1);
+        for (size_t i = 0; i < x.size(); ++i)
+            if (std::abs(x[i] - Box::x0) < 1e-5) b[i] = beta;
+        upload(b, c.s->d_faceFluxBackflowBetaNode);
+    }
     const double exact = duct_flow_rate(flow.pressure, flow.nu);
     const int steps    = 12 * cells;
     double before      = 0;
@@ -396,6 +408,13 @@ void check_duct(int rank, int ranks)
     // The control: with the entering momentum dropped the flow rate is short, and refining does not help.
     const double dropped8 = duct_error<Tag>(rank, ranks, 8, 1), dropped16 = duct_error<Tag>(rank, ranks, 16, 1);
     require(dropped8 < -.15 && dropped16 < -.15, "Dropping the entering momentum (beta 1) did not cost flow rate");
+}
+
+void check_duct_beta_node(int rank, int ranks)
+{
+    const double scalar = duct_error<mars::HexTag>(rank, ranks, 8, 0), node = duct_error<mars::HexTag>(rank, ranks, 8, 0, true);
+    if (rank == 0) std::cout << std::scientific << "duct: beta per node against the scalar: " << node - scalar << std::defaultfloat << "\n";
+    require(std::abs(node - scalar) <= 1e-7, "The beta per node does not reproduce the scalar one");
 }
 
 // v's rate of fall over the first step, over a, from u = (1, a (x - x0), 0): {min, max} over the owned
@@ -520,6 +539,16 @@ void check_rejections(int rank, int ranks)
         s.faceFluxConvection = inject;
         rejected_without_mutation(s);
         s.faceFluxConvection = false;
+        // The beta per node: one node short on one rank (as an owned-only array), then missing there.
+        const std::vector<double> beta(s.nodeCount, 0.);
+        upload(inject ? std::vector<double>(beta.begin() + 1, beta.end()) : beta, s.d_faceFluxBackflowBetaNode);
+        rejected_without_mutation(s);
+        if (ranks > 1)
+        {
+            upload(inject ? std::vector<double>() : beta, s.d_faceFluxBackflowBetaNode);
+            rejected_without_mutation(s);
+        }
+        upload(std::vector<double>(), s.d_faceFluxBackflowBetaNode);
         // The restored configuration steps.
         runNsStep(s, .001, .01, 1.);
         require(pressure_solve_succeeded(s), "The pressure solve did not converge");
@@ -569,6 +598,8 @@ int main(int argc, char** argv)
             check_duct<mars::TetTag>(rank, ranks);
         else if (mode == "duct_hex")
             check_duct<mars::HexTag>(rank, ranks);
+        else if (mode == "duct_beta_node")
+            check_duct_beta_node(rank, ranks);
         else if (mode == "first_step_tet")
             check_first_step<mars::TetTag>(rank, ranks);
         else if (mode == "first_step_hex")

@@ -24,7 +24,9 @@ step's convection sees no flow.
 
 **Flow entering through a pressure opening:** `faceFluxBackflowBeta` is the share of the entering
 momentum that the convection drops. 1, the default, damps backflow at an outlet; 0 keeps it all, for an
-opening the flow is meant to enter.
+opening the flow is meant to enter. `d_faceFluxBackflowBetaNode` sets it per node instead: every local
+node, ghosts included, on every rank, or empty on all of them; anything else raises
+`std::invalid_argument` on every rank.
 
 **Each opening flux enters once.** The eligible outlets' `u · A_b` comes from the face flux. The
 inlet and ineligible outlet nodes take theirs from the SCS term (`useOpeningFluxSource = false`) or
@@ -45,7 +47,7 @@ ctest --test-dir build-face-flux --output-on-failure
 Use a CUDA or HIP installation of this candidate with Hypre enabled. Configure the `MPIEXEC_*`
 CMake variables for the system's launcher.
 
-The 42 tests run fourteen modes at 1, 2 and 4 ranks. The boxes are 6³ bricks (8³ and 16³ for the
+The 45 tests run fifteen modes at 1, 2 and 4 ranks. The boxes are 6³ bricks (8³ and 16³ for the
 duct): five Tet4 each, or one Hex8 with warped interior nodes. Each has inflow at x0, a do-nothing outlet at x1 and no-slip
 walls, with the openings' areas given per node as the rectangular dual of the face grid.
 
@@ -54,9 +56,10 @@ walls, with the openings' areas given per node as the rectangular dual of the fa
 | `{tet,hex}_{ddt,k}_scs` | assembled DDT or K, `useOpeningFluxSource = false`: the configuration where the outlet flux entered twice on DDT, and the inlet's not at all on K |
 | `{tet,hex}_{ddt,k}_source` | `useOpeningFluxSource = true`, as ldp_fsi runs |
 | `duct_{tet,hex}` | a square duct driven by the pressure between two openings, against the exact flow rate |
+| `duct_beta_node` | the duct with a beta per node, 0 upstream and 1 downstream: the flow rate of beta 0 everywhere |
 | `first_step_{tet,hex}` | the first step's convection from a nonzero initial velocity |
 | `failed` | a deliberately failed pressure solve (one GMRES iteration, an unreachable acceptance residual) returns -2, and the convergence check rejects it |
-| `reject` | K with the legacy gradient, CG, `MARS_HYPRE_USE_DDT`, the face-flux convection without implicit advection, each set on one rank only; and no outlet without a pin |
+| `reject` | K with the legacy gradient, CG, `MARS_HYPRE_USE_DDT`, the face-flux convection without implicit advection, a beta per node one short or missing, each set on one rank only; and no outlet without a pin |
 
 In the eight conservation modes, every step checks:
 - the pressure solve succeeds: a nonnegative return below the cap (`solveOneComponent` returns -2 on

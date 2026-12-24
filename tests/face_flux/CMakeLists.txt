@@ -20,7 +20,7 @@ endif()
 foreach(ranks IN ITEMS 1 2 4)
     foreach(mode IN ITEMS tet_ddt_scs tet_ddt_source tet_k_scs tet_k_source
                           hex_ddt_scs hex_ddt_source hex_k_scs hex_k_source
-                          duct_tet duct_hex first_step_tet first_step_hex failed reject)
+                          duct_tet duct_hex duct_beta_node first_step_tet first_step_hex failed reject)
         add_test(NAME face_flux_${mode}_${ranks}
             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
             $<TARGET_FILE:face_flux_gpu> ${MPIEXEC_POSTFLAGS} ${mode})
