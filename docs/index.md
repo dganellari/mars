@@ -1,5 +1,9 @@
 # MARS Documentation
 
+<img src="assets/logo/mars-planet.png" align="right" width="110" style="margin: 0 0 1em 1.5em" alt="MARS logo: an adaptive octree planet">
+
+*GPU-native adaptive meshes, finite-element assembly and compiler-generated high-order operators.*
+
 MARS (Mesh Adaptive Refinement for Supercomputing) is an open-source, GPU-native mesh and assembly library for finite-element codes on tetrahedral
 and hexahedral meshes, running on NVIDIA and AMD GPUs. It provides the distributed mesh and the
 building blocks to assemble and solve any finite-element discretization: DOF numbering, sparsity,

@@ -7,6 +7,8 @@ repo_name: mars
 # Theme and plugins
 theme:
   name: material
+  logo: assets/logo/mars-planet.png
+  favicon: assets/logo/mars-planet-64.png
   palette:
     primary: blue
     accent: blue

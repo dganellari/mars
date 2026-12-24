@@ -1,10 +1,22 @@
-[![License](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause) [![Documentation](https://readthedocs.org/projects/mesh-adaptive-refinement-for-supercomputing-mars/badge/?version=latest)](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/?badge=latest)
+[![License](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause) [![Documentation](https://readthedocs.org/projects/mars-hpc/badge/?version=latest)](https://mars-hpc.readthedocs.io/en/latest/?badge=latest)
 
+<table>
+<tr>
+<td>
 
-# M.A.R.S #
-## Mesh Adaptive Refinement for Supercomputing ##
+# M.A.R.S
 
-**[Read the Full Documentation](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/)**
+**Mesh Adaptive Refinement for Supercomputing**<br>
+*GPU-native adaptive meshes, finite-element assembly and compiler-generated high-order operators.*
+
+**[Read the Full Documentation](https://mars-hpc.readthedocs.io/en/latest/)**
+
+</td>
+<td width="170" align="center">
+<img src="docs/assets/logo/mars-planet.png" width="150" alt="MARS logo: an adaptive octree planet">
+</td>
+</tr>
+</table>
 
 MARS is an open-source, GPU-native mesh and assembly library for finite-element codes on 3D tetrahedral
 and hexahedral meshes, running on NVIDIA and AMD GPUs. It provides the distributed mesh and the
@@ -296,20 +308,20 @@ option list.
 
 ### Documentation
 
-The [documentation](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/)
+The [documentation](https://mars-hpc.readthedocs.io/en/latest/)
 has a quickstart, tutorials for v0.2.0 and reference pages:
 
 **Getting started & tutorials**
 
-- **[Quickstart](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/Quickstart/)** - Clone, build, generate a mesh, run your first GPU assembly
-- **[Poiseuille Channel Flow](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/poiseuille_tutorial/)** - Incompressible Navier–Stokes, from the mesh to the validated result and weak scaling to 256 GPUs
-- **[Taylor–Green Vortex (periodic)](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/periodic_tgv_tutorial/)** - Periodic boundaries, one unknown per periodic point on any number of GPUs
-- **[High-Order Matrix-Free Operator](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/Matrix-Free-Tutorial/)** - The experimental high-order CVFEM operator apply on one and many GPUs, with weak scaling of its p = 1 apply to 2048 GPUs
+- **[Quickstart](https://mars-hpc.readthedocs.io/en/latest/Quickstart/)** - Clone, build, generate a mesh, run your first GPU assembly
+- **[Poiseuille Channel Flow](https://mars-hpc.readthedocs.io/en/latest/poiseuille_tutorial/)** - Incompressible Navier–Stokes, from the mesh to the validated result and weak scaling to 256 GPUs
+- **[Taylor–Green Vortex (periodic)](https://mars-hpc.readthedocs.io/en/latest/periodic_tgv_tutorial/)** - Periodic boundaries, one unknown per periodic point on any number of GPUs
+- **[High-Order Matrix-Free Operator](https://mars-hpc.readthedocs.io/en/latest/Matrix-Free-Tutorial/)** - The experimental high-order CVFEM operator apply on one and many GPUs, with weak scaling of its p = 1 apply to 2048 GPUs
 
 **Reference**
 
-- **[FEM Assembly](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/FEM-Assembly/)** - Mesh → DOF map → sparsity → assembled CSR (GPU-native)
-- **[CVFEM Kernels (GPU)](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/CVFEM-Kernels/)** - Assembly kernel variants
+- **[FEM Assembly](https://mars-hpc.readthedocs.io/en/latest/FEM-Assembly/)** - Mesh → DOF map → sparsity → assembled CSR (GPU-native)
+- **[CVFEM Kernels (GPU)](https://mars-hpc.readthedocs.io/en/latest/CVFEM-Kernels/)** - Assembly kernel variants
 - **[Known limitations](KNOWN_LIMITATIONS.md)** and **[Changelog](CHANGELOG.md)**
 
 ### Implementation Details
