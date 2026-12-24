@@ -72,9 +72,16 @@ The first step also passes the operator self-check, including the outlet rows.
 **The duct** (1 × 1 × 1, no inlet, a pressure at x0 and 0 at x1, Re 5) runs from rest to steady state
 with the convection on the stored flux. Its flow rate is compared with White's series for a square
 duct, `Q = 0.0351443 G / μ`:
-- with `faceFluxBackflowBeta = 0` it converges to the exact rate, at an observed order of at least 1.5
-  from 8 to 16 cells, and within 3 % at 16;
-- with 1 it stays more than 15 % short at both, the momentum sink that the coefficient cures.
+- with `faceFluxBackflowBeta = 0` it approaches the exact rate from 8 to 16 cells: Hex8 from 2.1 % short
+  to 0.4 % (the test asks for 1 % and an order of 1.5), Tet4 from 5.0 % to 3.0 % (4 % and 0.5);
+- with 1 it stays 21 to 23 % short on both meshes (the test asks for more than 15 %), the momentum sink
+  that the coefficient cures.
+
+These runs use the Rhie-Chow bracket (`faceFluxRcScale = 1`) and one time step, 1/32, on every mesh. The
+bracket is proportional to the time step, so the steady state depends on the step, on Tet4 strongly.
+Without the bracket (scale 0, the default) the tets' pressure decouples node by node: the flow rate is
+57 % short at 8 cells (step 1/32) and 77 % at 16 (1/64). With it, at 16 cells, Tet4 is 3.0 % short at a
+step of 1/32 and 6.1 % at 1/64; Hex8 0.4 % and 0.5 %.
 
 **The first step** starts from `u = (1, a (x - x0), 0)`, where `u · ∇v = a`: v must fall at the rate a
 over the step, away from the boundary. Without `initFaceFluxFromVelocity` it does not change, which is
