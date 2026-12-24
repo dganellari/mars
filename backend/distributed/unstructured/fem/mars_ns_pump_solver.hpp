@@ -3853,12 +3853,11 @@ struct NSStepper
     // weight 1 it carried 13-19 % of the delivered volume through the penalised plates in 10 ms;
     // the projection does not need it (K is compact).
     RealType faceFluxRcScale  = RealType(0);
-    // Convection on the stored flux (needs --implicit-advection): upwind F+ u_L + F- u_R with the
-    // smoothed switch |F|_eps (eps 0: the hard switch), the outlets' backflow stabilisation
-    // (faceFluxBackflowBeta), and with
-    // faceFluxSecondOrder the deferred correction along G u (limiter 0 none, 1 clip,
-    // 2 Venkatakrishnan with eps2 = faceFluxVenkatC h^3, 3 Darwish-Moukalled). Replaces the
-    // Galerkin convection and its SUPG.
+    // Convection on the stored flux (needs --implicit-advection; validateFaceFlux refuses it without):
+    // upwind F+ u_L + F- u_R with the smoothed switch |F|_eps (eps 0: the hard switch), the outlets'
+    // backflow stabilisation (faceFluxBackflowBeta), and with faceFluxSecondOrder the deferred correction
+    // along G u (limiter 0 none, 1 clip, 2 Venkatakrishnan with eps2 = faceFluxVenkatC h^3,
+    // 3 Darwish-Moukalled). Replaces the Galerkin convection and its SUPG.
     bool faceFluxConvection   = false;
     bool faceFluxSecondOrder  = true;
     int faceFluxLimiter       = 0;
@@ -3868,8 +3867,9 @@ struct NSStepper
     // dropped (faceFluxOutletConvectionKernel). 1, the default: all (backflow stabilisation); 0: none (the
     // consistent conservative form, for openings the flow is meant to enter).
     RealType faceFluxBackflowBeta = RealType(1);
-    // The same share per node (nodeCount-sized, e.g. a driver's beta per opening), in place of
-    // faceFluxBackflowBeta where set; empty (the default): faceFluxBackflowBeta on every outlet node.
+    // The same share per node (e.g. a driver's beta per opening), in place of faceFluxBackflowBeta; empty
+    // (the default) on every rank: faceFluxBackflowBeta on every outlet node. Set, it holds every local
+    // node, ghosts included (nodeCount), on every rank that has nodes; validateFaceFlux refuses the rest.
     cstone::DeviceVector<RealType> d_faceFluxBackflowBetaNode;
     // The pressure increment's mean, removed after the solve (af88fd3d: the opening-flux source on the
     // matrix-free DDT path, where a single pin weakly controls the constant mode; periodic boxes).
@@ -4739,10 +4739,15 @@ void applySlipWalls(NSStepper<KeyType, RealType, ElementTag>& s, RealType* u, Re
 // Face flux: the stored flux F from the current nodal velocity (u . A per sub-control surface, no
 // Rhie-Chow bracket). Setup leaves F = 0, which is right for a fluid at rest; a caller that sets an
 // initial velocity calls this after it, or the first step's face-flux convection sees no flow.
+// Collective: the velocity's ghosts are refreshed first, so its owned values are enough.
 template<typename KeyType, typename RealType, typename ElementTag>
 void initFaceFluxFromVelocity(NSStepper<KeyType, RealType, ElementTag>& s)
 {
-    if (!s.useFaceFlux || s.elementCount == 0) return;
+    if (!s.useFaceFlux) return;
+    s.domain.exchangeNodeHalo(s.d_u);
+    s.domain.exchangeNodeHalo(s.d_v);
+    s.domain.exchangeNodeHalo(s.d_w);
+    if (s.elementCount == 0) return;
     const auto c = faceFluxConn(s);
     // coefRC = 0: the pressure and its gradient are not used (any valid node arrays).
     faceFluxPredictKernel<KeyType, RealType, ElementTag><<<int((s.elementCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
@@ -6360,8 +6365,12 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
     // line ~3429-3460 (d_isPressureBdryNode). Re-uses the generic
     // buildPressureBdryNodeMaskKernel: it takes any per-DOF mask + optional
     // pin and writes the per-NODE result.
+    // The cavity needs it for the face flux only (the Rhie-Chow bracket's smooth half without the fixed
+    // velocity components, faceFluxRcSmoothMode 1 and 2): its lid and walls are prescribed too. Its
+    // columns stay uncleared below, and a cavity without the face flux has no mask, as before.
     if (s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Channel
-        || s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Pump)
+        || s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Pump
+        || (s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Cavity && s.useFaceFlux))
     {
         s.d_isBdryNode.resize(s.nodeCount);
         thrust::fill(thrust::device_pointer_cast(s.d_isBdryNode.data()),
@@ -10079,7 +10088,7 @@ void runImplicitDiffusionStep(NSStepper<KeyType, RealType, ElementTag>& s, RealT
                         s.d_faceFluxOutlet.data(), s.d_u.data(), s.d_v.data(), s.d_w.data(), s.d_outletAreaVecX.data(),
                         s.d_outletAreaVecY.data(), s.d_outletAreaVecZ.data(), s.d_node_to_dof.data(), s.d_isBdryDof.data(),
                         s.d_diagPtr.data(), velVals, s.numOwnedDofs, s.nodeCount, s.faceFluxBackflowBeta,
-                        s.d_faceFluxBackflowBetaNode.size() == s.nodeCount ? s.d_faceFluxBackflowBetaNode.data() : nullptr);
+                        s.d_faceFluxBackflowBetaNode.empty() ? nullptr : s.d_faceFluxBackflowBetaNode.data());
             }
             else if (s.elementCount > 0)
             {
@@ -13587,7 +13596,11 @@ void validateOutletPressureLift(const NSStepper<KeyType, RealType, ElementTag>& 
 //     doubles the outlet correction against the operator);
 //   - none of the options setup refuses (Rhie-Chow/VMS, FEM projection, periodic, outlet beta);
 //   - a pressure gauge: eligible outlets (their rows fix the level) and no pin, or no eligible outlet
-//     and a pin (a real row of the operator).
+//     and a pin (a real row of the operator);
+//   - face-flux convection (faceFluxConvection) only with implicitAdvection: it is assembled into the
+//     velocity matrix, so without it the step would silently run the explicit nodal advection;
+//   - the backflow beta per node (d_faceFluxBackflowBetaNode) on every local node of every rank, or empty
+//     on all of them.
 // Throws std::invalid_argument on every rank.
 template<typename KeyType, typename RealType, typename ElementTag>
 void validateFaceFlux(NSStepper<KeyType, RealType, ElementTag>& s)
@@ -13606,9 +13619,19 @@ void validateFaceFlux(NSStepper<KeyType, RealType, ElementTag>& s)
     int pin = s.pressurePinDof >= 0 ? 1 : 0, anyPin = 0;
     MPI_Allreduce(&pin, &anyPin, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if ((s.faceFluxOutletCount == 0) == (anyPin == 0)) bad = 1;
-    int global = 0;
-    MPI_Allreduce(&bad, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if (global)
+    const size_t betas = s.d_faceFluxBackflowBetaNode.size();
+    int flags[5] = {bad, s.faceFluxConvection && !s.implicitAdvection ? 1 : 0,
+                    betas != 0 && betas != s.nodeCount ? 1 : 0,   // a wrong size
+                    betas != 0 ? 1 : 0,                           // set here ...
+                    betas == 0 && s.nodeCount != 0 ? 1 : 0};      // ... and missing here
+    MPI_Allreduce(MPI_IN_PLACE, flags, 5, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (flags[1])
+        throw std::invalid_argument("faceFluxConvection requires implicitAdvection: the convection on the stored face "
+                                    "flux is assembled into the velocity matrix");
+    if (flags[2] || (flags[3] && flags[4]))
+        throw std::invalid_argument("d_faceFluxBackflowBetaNode must hold every local node, ghosts included (nodeCount), "
+                                    "on every rank, or be empty on all of them (then faceFluxBackflowBeta)");
+    if (flags[0])
         throw std::invalid_argument("useFaceFlux requires Hypre's assembled pressure operator (assembled DDT, or K with "
                                     "the divT gradient: useLegacyGradient = false), no MARS_HYPRE_USE_DDT, none of the "
                                     "Rhie-Chow/VMS/FEM-projection/periodic/outlet-beta options, and a pressure gauge: "
