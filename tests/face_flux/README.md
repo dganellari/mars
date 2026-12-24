@@ -14,7 +14,17 @@ boundary face, `u · A_b`.
   a real row of the operator.
 
 **Rejected:** matrix-free DDT CG, `MARS_HYPRE_USE_DDT`, the Rhie-Chow/VMS options, the FEM
-projection, periodic boundaries, an outlet beta. Each raises `std::invalid_argument` on every rank.
+projection, periodic boundaries, an outlet beta, and `faceFluxConvection` without `implicitAdvection`
+(that convection is assembled into the velocity matrix, so the step would otherwise skip it and run the
+explicit nodal advection). Each raises `std::invalid_argument` on every rank.
+
+**A nonzero initial velocity:** setup leaves the stored flux at 0, a fluid at rest. A caller that sets
+an initial velocity calls `initFaceFluxFromVelocity` after it, on every rank; otherwise the first
+step's convection sees no flow.
+
+**Flow entering through a pressure opening:** `faceFluxBackflowBeta` is the share of the entering
+momentum that the convection drops. 1, the default, damps backflow at an outlet; 0 keeps it all, for an
+opening the flow is meant to enter.
 
 **Each opening flux enters once.** The eligible outlets' `u · A_b` comes from the face flux. The
 inlet and ineligible outlet nodes take theirs from the SCS term (`useOpeningFluxSource = false`) or
@@ -35,18 +45,20 @@ ctest --test-dir build-face-flux --output-on-failure
 Use a CUDA or HIP installation of this candidate with Hypre enabled. Configure the `MPIEXEC_*`
 CMake variables for the system's launcher.
 
-The thirty tests run ten modes at 1, 2 and 4 ranks. The boxes are 6³ cubes: five Tet4 each, or
-one Hex8 with warped interior nodes. Each has inflow at x0, a do-nothing outlet at x1 and no-slip
+The 42 tests run fourteen modes at 1, 2 and 4 ranks. The boxes are 6³ bricks (8³ and 16³ for the
+duct): five Tet4 each, or one Hex8 with warped interior nodes. Each has inflow at x0, a do-nothing outlet at x1 and no-slip
 walls, with the openings' areas given per node as the rectangular dual of the face grid.
 
 | mode | checks |
 |---|---|
 | `{tet,hex}_{ddt,k}_scs` | assembled DDT or K, `useOpeningFluxSource = false`: the configuration where the outlet flux entered twice on DDT, and the inlet's not at all on K |
 | `{tet,hex}_{ddt,k}_source` | `useOpeningFluxSource = true`, as ldp_fsi runs |
+| `duct_{tet,hex}` | a square duct driven by the pressure between two openings, against the exact flow rate |
+| `first_step_{tet,hex}` | the first step's convection from a nonzero initial velocity |
 | `failed` | a deliberately failed pressure solve (one GMRES iteration, an unreachable acceptance residual) returns -2, and the convergence check rejects it |
-| `reject` | K with the legacy gradient, CG, `MARS_HYPRE_USE_DDT`, each set on one rank only; and no outlet without a pin |
+| `reject` | K with the legacy gradient, CG, `MARS_HYPRE_USE_DDT`, the face-flux convection without implicit advection, each set on one rank only; and no outlet without a pin |
 
-In the eight flow modes, every step checks:
+In the eight conservation modes, every step checks:
 - the pressure solve succeeds: a nonnegative return below the cap (`solveOneComponent` returns -2 on
   failure);
 - every control volume balances to 1e-7 of the inflow (the cached balance, `lastFaceFluxDivMax`);
@@ -56,3 +68,14 @@ In the eight flow modes, every step checks:
   `faceFluxDivergence`), and on the solved velocity at the eligible outlets (`u · A_b`).
 
 The first step also passes the operator self-check, including the outlet rows.
+
+**The duct** (1 × 1 × 1, no inlet, a pressure at x0 and 0 at x1, Re 5) runs from rest to steady state
+with the convection on the stored flux. Its flow rate is compared with White's series for a square
+duct, `Q = 0.0351443 G / μ`:
+- with `faceFluxBackflowBeta = 0` it converges to the exact rate, at an observed order of at least 1.5
+  from 8 to 16 cells, and within 3 % at 16;
+- with 1 it stays more than 15 % short at both, the momentum sink that the coefficient cures.
+
+**The first step** starts from `u = (1, a (x - x0), 0)`, where `u · ∇v = a`: v must fall at the rate a
+over the step, away from the boundary. Without `initFaceFluxFromVelocity` it does not change, which is
+the control.
