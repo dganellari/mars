@@ -4534,6 +4534,22 @@ void applySlipWalls(NSStepper<KeyType, RealType, ElementTag>& s, RealType* u, Re
     }
 }
 
+// Both ProjectionFlow start paths already have current velocity halos.
+template<typename KeyType, typename RealType, typename ElementTag>
+void initFaceFluxFromSyncedVelocity(NSStepper<KeyType, RealType, ElementTag>& s)
+{
+    if (s.elementCount == 0) return;
+    const auto c = faceFluxConn(s);
+    // coefRC = 0: the pressure and its gradient are not used (any valid node arrays).
+    faceFluxPredictKernel<KeyType, RealType, ElementTag><<<int((s.elementCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.domain.getNodeX().data(), s.domain.getNodeY().data(),
+        s.domain.getNodeZ().data(), s.d_u.data(), s.d_v.data(), s.d_w.data(), s.d_u.data(), s.d_u.data(), s.d_v.data(),
+        s.d_w.data(), nullptr, s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(), RealType(0), 1, 0,
+        nullptr, nullptr, nullptr, nullptr, s.d_faceFlux.data(), s.elementCount);
+    cudaCheckError();
+    cudaCheckCall(cudaStreamSynchronize(0));
+}
+
 // Face flux: the stored flux F from the current nodal velocity (u . A per sub-control surface, no
 // Rhie-Chow bracket). Setup leaves F = 0, which is right for a fluid at rest; a caller that sets an
 // initial velocity calls this after it, or the first step's face-flux convection sees no flow.
@@ -4545,16 +4561,7 @@ void initFaceFluxFromVelocity(NSStepper<KeyType, RealType, ElementTag>& s)
     s.domain.exchangeNodeHalo(s.d_u);
     s.domain.exchangeNodeHalo(s.d_v);
     s.domain.exchangeNodeHalo(s.d_w);
-    if (s.elementCount == 0) return;
-    const auto c = faceFluxConn(s);
-    // coefRC = 0: the pressure and its gradient are not used (any valid node arrays).
-    faceFluxPredictKernel<KeyType, RealType, ElementTag><<<int((s.elementCount + s.blockSize - 1) / s.blockSize), s.blockSize>>>(
-        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.domain.getNodeX().data(), s.domain.getNodeY().data(),
-        s.domain.getNodeZ().data(), s.d_u.data(), s.d_v.data(), s.d_w.data(), s.d_u.data(), s.d_u.data(), s.d_v.data(),
-        s.d_w.data(), nullptr, s.d_areaVec_x.data(), s.d_areaVec_y.data(), s.d_areaVec_z.data(), RealType(0), 1, 0,
-        nullptr, nullptr, nullptr, nullptr, s.d_faceFlux.data(), s.elementCount);
-    cudaCheckError();
-    cudaCheckCall(cudaStreamSynchronize(0));
+    initFaceFluxFromSyncedVelocity(s);
 }
 
 // Whether the pressure has a prescribed level: a Dirichlet pressure row (a prescribed opening pressure,
@@ -12936,35 +12943,33 @@ void validateFaceFlux(NSStepper<KeyType, RealType, ElementTag>& s)
 {
     if (!s.useFaceFlux) return;
     using Stepper = NSStepper<KeyType, RealType, ElementTag>;
-    // The implicit matrix is the only place the transport flux is consumed.
-    // An empty backflow array selects the scalar. A partial array loses opening data.
-    const bool invalidTransport = s.faceFluxConvection && !s.implicitAdvection;
+    faceFluxEnsureOutlets(s);  // The global outlet count is cached after setup.
     const size_t betas = s.d_faceFluxBackflowBetaNode.size();
-    int given[2] = {betas != 0, betas == 0 && s.nodeCount != 0};  // set on a rank, missing on another
-    MPI_Allreduce(MPI_IN_PLACE, given, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    const bool invalidBackflow = (betas != 0 && betas != s.nodeCount) || (given[0] && given[1]);
-    const bool missingWallMask = s.faceFluxRcSmoothMode != 0 && s.d_isBdryNode.size() != s.nodeCount;
-    int bad = s.solverKind != SolverKind::Hypre || (s.pressureSolve == PressureSolveKind::DDT && s.nnzDDT == 0) ||
-              (s.pressureSolve == PressureSolveKind::K && s.useLegacyGradient) ||
-              std::getenv("MARS_HYPRE_USE_DDT") != nullptr || s.useRhieChow || s.useVMSStab || s.useRcImplicit ||
-              s.useRcOnly || s.useRcBlend || s.useFemProjection || s.bcKind == Stepper::BCKind::Periodic ||
-              s.outletBeta >= RealType(0);
+    enum Check { Unsupported, HasPin, InvalidTransport, WrongSize, HasBeta, MissingBeta, MissingMask, Count };
+    int flags[Count]{};
+    flags[Unsupported] = s.solverKind != SolverKind::Hypre || (s.pressureSolve == PressureSolveKind::DDT && s.nnzDDT == 0) ||
+                         (s.pressureSolve == PressureSolveKind::K && s.useLegacyGradient) ||
+                         std::getenv("MARS_HYPRE_USE_DDT") != nullptr || s.useRhieChow || s.useVMSStab || s.useRcImplicit ||
+                         s.useRcOnly || s.useRcBlend || s.useFemProjection || s.bcKind == Stepper::BCKind::Periodic ||
+                         s.outletBeta >= RealType(0);
 #ifndef MARS_ENABLE_HYPRE
-    bad = 1;
+    flags[Unsupported] = 1;
 #endif
-    faceFluxEnsureOutlets(s);  // collective: the eligible outlets over all ranks
-    int pin = s.pressurePinDof >= 0 ? 1 : 0, anyPin = 0;
-    MPI_Allreduce(&pin, &anyPin, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if ((s.faceFluxOutletCount == 0) == (anyPin == 0)) bad = 1;
-    if (invalidTransport) bad = 2;
-    if (invalidBackflow) bad = 3;
-    if (missingWallMask) bad = 4;
-    int global = 0;
-    MPI_Allreduce(&bad, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if (global == 4) throw std::invalid_argument("Masked face gradients require a velocity boundary mask at setup");
-    if (global == 3) throw std::invalid_argument("Backflow data must be empty on every rank or cover all local nodes including ghosts");
-    if (global == 2) throw std::invalid_argument("Face convection requires implicit advection");
-    if (global)
+    flags[HasPin]           = s.pressurePinDof >= 0;
+    flags[InvalidTransport] = s.faceFluxConvection && !s.implicitAdvection;
+    flags[WrongSize]        = betas != 0 && betas != s.nodeCount;
+    flags[HasBeta]          = betas != 0;
+    flags[MissingBeta]      = betas == 0 && s.nodeCount != 0;
+    flags[MissingMask]      = s.faceFluxRcSmoothMode != 0 && s.d_isBdryNode.size() != s.nodeCount;
+
+    // Check the gauge and all configuration errors in one collective, including on empty ranks.
+    MPI_Allreduce(MPI_IN_PLACE, flags, Count, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (flags[MissingMask]) throw std::invalid_argument("Masked face gradients require a velocity boundary mask at setup");
+    if (flags[WrongSize] || (flags[HasBeta] && flags[MissingBeta]))
+        throw std::invalid_argument("Backflow data must be empty on every rank or cover all local nodes including ghosts");
+    if (flags[InvalidTransport]) throw std::invalid_argument("Face convection requires implicit advection");
+    const bool invalidGauge = (s.faceFluxOutletCount == 0) == (flags[HasPin] == 0);
+    if (flags[Unsupported] || invalidGauge)
         throw std::invalid_argument("useFaceFlux requires Hypre's assembled pressure operator (assembled DDT, or K with "
                                     "the divT gradient: useLegacyGradient = false), no MARS_HYPRE_USE_DDT, none of the "
                                     "Rhie-Chow/VMS/FEM-projection/periodic/outlet-beta options, and a pressure gauge: "

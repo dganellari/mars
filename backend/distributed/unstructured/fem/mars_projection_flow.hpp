@@ -57,8 +57,14 @@ class ProjectionFlow
 
     void seedFlux()
     {
-        if constexpr (requires { initFaceFluxFromVelocity(s); })
+        if constexpr (requires { initFaceFluxFromSyncedVelocity(s); })
+        {
+            if (s.useFaceFlux) initFaceFluxFromSyncedVelocity(s);
+        }
+        else if constexpr (requires { initFaceFluxFromVelocity(s); })
+        {
             if (s.useFaceFlux) initFaceFluxFromVelocity(s);
+        }
         state = State::Running;
     }
 

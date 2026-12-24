@@ -16,11 +16,13 @@ struct Fields
     int history = 0;
 };
 
-struct Transport : Fields
+struct LegacyTransport : Fields
 {
     bool useFaceFlux = true;
     int flux = 0;
 };
+
+struct Transport : LegacyTransport {};
 
 void check(bool pass)
 {
@@ -33,7 +35,22 @@ void setupNSStepper(Fields&, double nu, double dt, int kernel)
 }
 
 void applyInitialCondition(Fields& s) { s.d_u = 4; }
-void initFaceFluxFromVelocity(Transport& s) { s.flux = s.d_u; }
+void applyInitialCondition(Transport& s)
+{
+    s.d_u = 8;
+    s.domain.exchangeNodeHalo(s.d_u);
+    s.domain.exchangeNodeHalo(s.d_v);
+    s.domain.exchangeNodeHalo(s.d_w);
+    s.domain.exchangeNodeHalo(s.d_p);
+}
+void initFaceFluxFromSyncedVelocity(Transport& s) { s.flux = s.d_u; }
+void initFaceFluxFromVelocity(LegacyTransport& s)
+{
+    s.domain.exchangeNodeHalo(s.d_u);
+    s.domain.exchangeNodeHalo(s.d_v);
+    s.domain.exchangeNodeHalo(s.d_w);
+    s.flux = s.d_u;
+}
 
 void runNsStep(Fields& s, double dt, double nu, double rho, mars::fem::ProjectionOperators&)
 {
@@ -66,11 +83,27 @@ int main(int argc, char** argv)
         check(basic.d_u == 4 && cavity.step());
         rejected([&] { cavity.start(); });
 
+        LegacyTransport legacy;
+        ProjectionFlow fallback(legacy, .02, .1, 2., 3);
+        fallback.start();
+        check(legacy.domain.calls == 3 && legacy.flux == 5);
+
+        Transport initial;
+        ProjectionFlow initialized(initial, .02, .1, 2., 3);
+        initialized.start();
+        check(initial.domain.calls == 4 && initial.flux == 9);
+
+        Transport disabled;
+        disabled.useFaceFlux = false;
+        ProjectionFlow no_flux(disabled, .02, .1, 2., 3);
+        no_flux.startFromFields();
+        check(disabled.domain.calls == 4 && disabled.flux == 0);
+
         Transport t;
         ProjectionFlow flow(t, .02, .1, 2., 3);
         t.d_u = 8;
         flow.startFromFields();
-        check(t.domain.calls == 4 && t.flux == 9);
+        check(t.domain.calls == 4 && t.flux == 9 && t.d_v == 1 && t.d_w == 1 && t.d_p == 1);
         if (!rank) t.lastVIters = -2;
         check(!flow.step());
         rejected([&] { flow.step(); });
