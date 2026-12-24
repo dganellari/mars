@@ -14,10 +14,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-LLVM = "/opt/homebrew/opt/llvm"
-MIROPT = os.path.join(ROOT, "build", "tools", "mir-opt", "mir-opt")
-MLIROPT = os.path.join(LLVM, "bin", "mlir-opt")
-WORK = os.path.join(ROOT, "build", "emu_chain")
+from marsir_paths import LLVM, MIROPT, MLIROPT, WORK as WORK_ROOT  # noqa: E402
+WORK = os.path.join(WORK_ROOT, "emu_chain")
 
 HEAD = """#mk = affine_map<(d0, d1, d2) -> (d0, d2)>
 #kn = affine_map<(d0, d1, d2) -> (d2, d1)>

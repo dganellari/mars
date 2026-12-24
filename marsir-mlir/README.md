@@ -23,6 +23,21 @@ cmake -G Ninja -B build \
 ninja -C build mir-opt
 ```
 
+Or inside the MARS build (it finds Homebrew LLVM, or set `MARS_MARSIR_LLVM`):
+
+```bash
+cmake -B build -DMARS_ENABLE_TESTS=ON -DMARS_BUILD_MARSIR_COMPILER=ON
+cmake --build build --target marsir_compiler     # mir-opt in build/marsir-mlir
+cmake --build build --target marsir_kernels      # regenerate into build/marsir-kernels, compare
+ctest --test-dir build -L marsir-host            # references and host checks, no MLIR needed
+ctest --test-dir build -L marsir-emu -j8         # emulator gates, with and without TSan
+ctest --test-dir build -L marsir-regen           # every kernel byte for byte (test/check_generated.py)
+```
+
+`marsir-gpu` (BP driver solves, GPU build with `MARS_ENABLE_MARSIR`) runs on the cluster. The
+CMake build writes only into the build tree; the scripts called by hand still write into
+`generated/`. Tool paths come from `test/marsir_paths.py` (environment overrides listed there).
+
 ## The dialect (`include/mir/MirOps.td`)
 
 - `mir.contract %u, %M {axis}` — the 1D sum-factorization contraction atom
@@ -72,7 +87,59 @@ present.
 | `test/hl_gpu_pipeline.py p --cellwise` | the operator from the same spec with the small-element schedule -> `hl_cellwise_p{p}_sm90.ptx` (the p-multigrid's p = 3 and 1 operators); `--emulate` checks it against the Knaus oracle |
 | `make_ptx_full.sh [p]` | the fused full-operator kernel (whole Knaus apply, one kernel instead of 111 launches) -> `full_apply_p{p}_sm90.ptx` |
 | `test/dss_gpu_pipeline.py [p]` | the cell-wise DSS -> `dss_p{p}_sm90.ptx` (`--precond`: the four Jacobi variants -> `precond_p{p}_sm90.ptx`; `--bicgstab`: vector updates, partial folding and Krylov steps -> `bicgstab_p{p}_sm90.ptx`, gate `tools/emu_bicg.cpp`; `--pmg`: Chebyshev steps, masked copies, transfers, dots of the V-cycle -> `pmg_sm90.ptx`, gate `tools/emu_pmg.cpp`); `--emulate [--emu-tsan]` runs it on the CPU (`tools/emu_dss.cpp`), bit-exact against the hand kernel's formula on random tables |
+| `test/bp_solver_pipeline.py` | generate or emulate FCG, the geometric stages, and the degree-specific polynomial stages described below |
 | `make_ptx_warp.sh` | the warp->tensor-core bridge gate -> `warp_mma_sm90.ptx` |
+
+For an SM90 BP3 run, pass `--pmg-ptx --fcg-ptx` to select generated
+polynomial stages and FCG updates. With two pre- and post-smoothing steps,
+the degree-three run uses `--pmg-two-step --pmg-fused-restrict`. This loads
+`pmg_p3_sm90.ptx` and `p3_two_step_sm90.ptx`. The degree-seven run uses
+`--pmg-masked-residual` with `pmg_sm90.ptx` and `pmg_residual_sm90.ptx`.
+For a geometric hierarchy, set a positive `--h-levels` count and add
+`--h-ptx`. The driver prints the launches from the last solve. MPI, hypre
+and hierarchy construction stay outside the generated kernels.
+
+The wing line smoother selects lookahead explicitly. Use `--smoother lines
+--lines-ahead 8` for the hand-written path and add `--lines-ptx` for the
+generated path. Leave out `--lines-ahead` or set it to zero to turn it off.
+
+For the GH200 wing runs, the default degree-three node-line residual groups
+four elements per block, reads faces directly and separates the edge and
+corner sums. Only the two residual entries change. To reproduce the
+single-warp control in a separate directory, run
+`MARSIR_GENERATED=build/control python3 test/dss_gpu_pipeline.py 3 --lines --dss-warps=1`.
+
+The wing scaling runs use `--domain --sfc-points density` with a static,
+open, single-block FP64 hex mesh, GPU-aware MPI and a nonempty input
+slice on every rank. At setup the GPU maps element centres by cumulative
+element counts along each axis. Cornerstone still assigns the Hilbert
+intervals and redistributes elements. The owner lookup uses the same map
+while mesh coordinates and vertex keys stay physical. The default is still
+`corner`. The controls `centre` and `line` use unscaled centres or add a
+direction penalty to the density map. Partition cuts can change iteration counts.
+
+Use the following options together with the BP3 mesh and PTX paths:
+
+```sh
+--spec bp3 --p 3 --mg --amg --h-levels 0 --domain --sfc-points density \
+--smoother lines --lines-ptx --lines-ahead 8 --lines-max-block 256 \
+--lines-update requested --lines-residual summed --amg-cycles 1 --amg-consolidate -1 \
+--pmg-ptx --pmg-masked-residual --fcg-ptx \
+--dss-ptx generated/dss_p3_sm90.ptx --amg-dss-ptx generated/dss_p1_sm90.ptx
+```
+
+The degree-three node-line residual has an optional schedule for launches over
+interior elements. It uses four warps per block and reads face values directly.
+A null ghost pointer selects the local gather loop. Boundary launches retain
+remote-copy lookups. From this directory, run:
+
+```sh
+python3 test/dss_gpu_pipeline.py 3 --lines --dss-warps=4 --dss-direct-faces --dss-interior
+```
+
+This writes `generated/lines_p3_sm90.ptx`. Run the same command with
+`--emulate` to check local and remote gathers against the CPU reference.
+To regenerate the default PTX, run `python3 test/dss_gpu_pipeline.py 3 --lines`.
 
 ## Gates
 

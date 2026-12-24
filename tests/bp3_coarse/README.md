@@ -26,11 +26,17 @@ The p and h transfers and the assembled matrix are unchanged; the AMG hierarchy
 can differ from distributed setup. This is an explicit best-configuration
 option, not the matched MFEM configuration or the automatic default.
 
-The mode refuses matrices above 300000 rows or 30000000 entries before
+The mode refuses matrices above 493039 rows or 30000000 entries before
 allocating the root matrix. These bounds do not include AMG hierarchy storage.
+The row limit covers the $79^3$ bottom system in the 1,024-GPU cube run.
 On one rank it uses ordinary AMG. It has been checked on CUDA with shared
 Hypre 2.33, including empty owners; this does not establish HIP support or
 arbitrary-scale weak scaling.
+
+With whole-bottom consolidation, the default exchange sends each rank's residual
+directly to the root. Set `BP3_ROOT_EXCHANGE=node-host` on every rank to gather
+through a leader on each node. The leaders use pinned host buffers between
+nodes. The root still runs all configured AMG cycles on one GPU.
 
 Set `BP3_CONSOLIDATE_ROWS=-2` for the fixture's whole-bottom mode. Run balanced
 511-row cases on 1, 4 and 8 ranks, empty-root and empty-tail cases on 4 ranks,

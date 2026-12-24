@@ -984,7 +984,8 @@ public:
         (useFlexGmres_ ? HYPRE_FlexGMRESGetFinalRelativeResidualNorm : HYPRE_GMRESGetFinalRelativeResidualNorm)(solver_, &final_res_norm);
         const double reported_res_norm = final_res_norm;
         // Hypre's zero-residual early return can leave the previous solve's norm.
-        if (true_residual_check_ || (fixed_graph_updates_ && num_iterations == 0))
+        const bool reused_jacobi = reuse_enabled_ && precondType_ == JACOBI;
+        if (true_residual_check_ || (num_iterations == 0 && (fixed_graph_updates_ || reused_jacobi)))
             final_res_norm = true_relative_residual();
         lastNumIters_ = num_iterations;
         lastFinalRes_ = final_res_norm;

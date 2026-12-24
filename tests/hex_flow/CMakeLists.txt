@@ -36,3 +36,22 @@ foreach(ranks IN ITEMS 2 4)
                 "--preflags=${_preflags}" --rtol 1e-6 -- $<TARGET_FILE:hex_flow_gpu> flow)
     set_tests_properties(hex_flow_ranks_${ranks} PROPERTIES TIMEOUT 600 PROCESSORS ${ranks})
 endforeach()
+
+set_source_files_properties(ddt.cu PROPERTIES LANGUAGE ${MARS_GPU_LANGUAGE})
+add_executable(hex_ddt_gpu ddt.cu)
+target_link_libraries(hex_ddt_gpu PRIVATE Mars::mars Mars::mars_unstructured MPI::MPI_CXX)
+if(MARS_GPU_LANGUAGE STREQUAL "CUDA")
+    set_target_properties(hex_ddt_gpu PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+endif()
+add_test(NAME hex_ddt_stencil COMMAND hex_ddt_gpu)
+set_tests_properties(hex_ddt_stencil PROPERTIES TIMEOUT 120)
+
+add_executable(projection_flow_test projection_flow.cpp)
+target_compile_features(projection_flow_test PRIVATE cxx_std_20)
+target_link_libraries(projection_flow_test PRIVATE Mars::mars MPI::MPI_CXX)
+foreach(ranks IN ITEMS 1 2 4)
+    add_test(NAME projection_flow_lifecycle_${ranks}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:projection_flow_test> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(projection_flow_lifecycle_${ranks} PROPERTIES TIMEOUT 60 PROCESSORS ${ranks})
+endforeach()

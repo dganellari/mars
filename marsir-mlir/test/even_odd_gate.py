@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 
-MIROPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "tools", "mir-opt", "mir-opt")
+from marsir_paths import MIROPT  # noqa: E402
 
 # y0 = M00 x0 + M01 x1, y1 = M10 x0 + M11 x1, returns y0 + y1 + EXTRA
 SWEEP = """module {{

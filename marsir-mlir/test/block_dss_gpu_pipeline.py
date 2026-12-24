@@ -43,20 +43,8 @@ sys.stdout.write(mlir_ir.emit_block_dss({p}, {block}))
     if "--emulate" in sys.argv:
         return emulate(ir, p, block)
 
-    ir = d.run([d.MIROPT, "-", "--mir-gpu-wrap"], ir)
-    ir = ir.replace("gpu.module @mir_kernels ",
-                    'gpu.module @mir_kernels [#nvvm.target<chip = "sm_90", O = 3>] ', 1)
-    ir = d.run([d.MLIROPT, "-",
-                "--convert-scf-to-cf",
-                "--expand-strided-metadata",
-                "--lower-affine",
-                "--convert-gpu-to-nvvm",
-                "--convert-arith-to-llvm", "--convert-index-to-llvm",
-                "--convert-cf-to-llvm",
-                "--finalize-memref-to-llvm", "--reconcile-unrealized-casts"], ir)
-    ir = d.run([d.MIROPT, "-", "--mir-noalias-descriptors"], ir)
-    ir = d.run([d.MLIROPT, "-", "--gpu-module-to-binary=format=isa"], ir)
-    out = os.path.join(d.ROOT, "generated", f"block_dss_p{p}_b{block}_sm90.ptx")
+    ir = d.run([d.MIROPT, "-", "--mir-lower-to-nvvm=math=false noalias=true"], ir)
+    out = d.generated(f"block_dss_p{p}_b{block}_sm90.ptx")
     print(d.run([sys.executable, os.path.join(d.HERE, "extract_ptx.py"), out, "0"], ir).strip())
     ptx = open(out).read()
     checks = [
@@ -78,7 +66,7 @@ sys.stdout.write(mlir_ir.emit_block_dss({p}, {block}))
 
 def emulate(ir, p, block):
     ir = d.run([d.MIROPT, "-", "--mir-emulate-warp"], ir)
-    work = os.path.join(d.ROOT, "build", "emu_block_dss")
+    work = os.path.join(d.WORK, "emu_block_dss")
     os.makedirs(work, exist_ok=True)
     tsan = "--emu-tsan" in sys.argv
     ir = d.run([d.MLIROPT, "-",

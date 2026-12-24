@@ -279,7 +279,7 @@ distorted ones it is not, and the solver prints a warning.
 Then one line every `--report-every` steps:
 
 ```
-Step   1500  t=15.0000  |u|_M=...  continuity=...  amg(u,v,p)=10/13/18
+Step   1500  t=15.0000  |u|_M=...  continuity=...  amg(u,v,p)=11/14/18
 ```
 
 - `|u|_M` is the volume-weighted L2 norm of the streamwise velocity, `sqrt(sum M u^2)`. It rises
@@ -298,13 +298,13 @@ At the end:
 Profile CSV: poiseuille_profile.csv (plane x=..., 200 nodes)
 
 Poiseuille validation
-  profile RMS at x=9.0000 +/- 0.2000: 4.551373e-04 (U_max=1.500000e+00, 1200 nodes)
+  profile RMS at x=9.0000 +/- 0.2000: 4.575179e-04 (U_max=1.500000e+00, 1200 nodes)
   flux Q(x)/Q(inlet) at 25/50/75%: 1.0000 / 1.0000 / 1.0000
-  -dp/dx from p: 1.2178e-01   from the u profile: 1.1992e-01   exact: 1.2000e-01
+  -dp/dx from p: 1.2180e-01   from the u profile: 1.1991e-01   exact: 1.2000e-01
 ```
 
 - `[timing]` gives the time per step of each stage, for the slowest rank, without the first
-  step. The validation run measured `total` = 15.9 ms on one GH200.
+  step. The validation run measured `total` = 16.1 ms on one GH200.
 - The profile RMS compares the computed `u(y)` with the exact parabola on the nodes within
   0.2 of `x = 9` (90% of the channel: past the entrance length, upstream of the outlet).
 - The flux ratios are the volume flux through cross-sections at 25, 50 and 75% of the length,
@@ -323,7 +323,7 @@ With `--vtu-output=PREFIX` the run writes `PREFIX.pvd` with the point fields `u`
 **Validation gate.** With `--check` the example grades itself at the end:
 
 ```
-VALIDATION PASS: RMS=4.551e-04 < 6.000e-03, flux PASS, steady=2.627e-08 PASS, continuity*H/U=8.050e-15 balance=8.797e-08 PASS, projection PASS
+VALIDATION PASS: RMS=4.575e-04 < 6.000e-03, flux PASS, steady=7.462e-15 PASS, continuity*H/U=1.195e-15 balance=1.023e-08 PASS, projection PASS
 ```
 
 It requires:
@@ -332,7 +332,7 @@ It requires:
 - **flux**: the three flux ratios within 10% of 1;
 - **continuity**: the volume-weighted RMS of `D_F F + openings`, times `H / U`, at most 1e-6,
   and the inlet and outlet fluxes balancing to 1e-6 (the outlet flux uses the nodal velocity, so
-  the balance shows the stabilization term, about 1e-7);
+  the balance shows the stabilization term, about 1e-8);
 - **steadiness**: the velocity change over the last 20 steps, divided by `U`, at most 1e-6;
 - **projection**: at steps 1, 2, 3 and the last, the corrected fluxes satisfy
   `D_F F = D_F F** + (dt_eff / rho) K phi` to 1e-7 (printed as `[channel-projection]` lines).

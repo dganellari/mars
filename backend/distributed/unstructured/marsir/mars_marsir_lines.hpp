@@ -4,7 +4,8 @@
 // mlir_ir.emit_lines), behind cellwise::LineKernels for cellwise::NodeLines
 // (mars_cellwise_lines.hpp): the residual DSS (mir.dss of b or b - y), the block solves
 // (structured loops, one lane per block, on the layout padded to 128 blocks) and the Chebyshev
-// update (structured loops, one lane per copy, reading z at the counting copy src). CPU gate:
+// update (structured loops, one lane per copy, reading z at the counting copy src); the solve also
+// in the forms that load rows 2, 4 or 8 ahead (lines_solve_ahead*, solve_ahead_kernel). CPU gate:
 // marsir-mlir/tools/emu_lines.cpp, bit for bit against the hand kernels' formulas. The solve and
 // the update fuse their multiply-adds (math.fma) where nvcc contracts the hand kernels; the DSS
 // only adds.
@@ -30,6 +31,7 @@ public:
         update_[1] = function("lines_update_first" + q);
         update_[2] = function("lines_update_next" + q);
         solve_ = function("lines_solve" + q);
+        for (int i = 0; i < 3; ++i) solve_ahead_[i] = function("lines_solve_ahead" + std::to_string(2 << i) + q);
     }
 
     void residual(const double* b, const double* y, const double* ghost, const cellwise::ElementList& set, double* s,
@@ -44,12 +46,12 @@ public:
     }
 
     void solve(const double* L, const long long* copy, long long slots, const int* len, const long long* warp_off,
-               long long blocks, const double* s, double* z, cudaStream_t stream) override
+               long long blocks, const double* s, double* z, int ahead, cudaStream_t stream) override
     {
         const long long values = T_.local * n3();
         std::vector<Arg> a{{L, slots * 32 * (p_ + 1)}, {copy, slots * 32}, {len, blocks}, {warp_off, blocks / 32 + 1},
                            {s, values}, {z, values}};
-        launch(solve_, a, blocks, stream);
+        launch(ahead == 0 ? solve_ : solve_ahead_[ahead == 2 ? 0 : ahead == 4 ? 1 : 2], a, blocks, stream);
     }
 
     // One lane per copy, in chunks of 32 copies (the kernel's elements).
@@ -65,7 +67,7 @@ public:
 
 private:
     const cellwise::UnstructuredTopology& T_;
-    CUfunction residual_[2] = {}, update_[3] = {}, solve_ = nullptr;
+    CUfunction residual_[2] = {}, update_[3] = {}, solve_ = nullptr, solve_ahead_[3] = {};   // ahead 2, 4, 8
 };
 
 }  // namespace marsir

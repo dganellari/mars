@@ -338,6 +338,16 @@ if(MARS_ENABLE_HYPRE)
     add_executable(mars_amr_galerkin mars_amr_galerkin.cu)
     target_link_libraries(mars_amr_galerkin PRIVATE mars)
     install(TARGETS mars_amr_galerkin RUNTIME DESTINATION bin/examples)
+
+    # CVFEM diffusion on the same meshes: tied hanging nodes plus the flux pieces of split faces, GMRES + BoomerAMG.
+    add_executable(mars_amr_cvfem_hanging mars_amr_cvfem_hanging.cu)
+    target_link_libraries(mars_amr_cvfem_hanging PRIVATE mars)
+    install(TARGETS mars_amr_cvfem_hanging RUNTIME DESTINATION bin/examples)
+
+    # Steady Navier-Stokes (fem/mars_navier_stokes.hpp) on the same meshes, against a manufactured flow.
+    add_executable(mars_amr_ns_hanging mars_amr_ns_hanging.cu)
+    target_link_libraries(mars_amr_ns_hanging PRIVATE mars)
+    install(TARGETS mars_amr_ns_hanging RUNTIME DESTINATION bin/examples)
 endif()
 
 # Development drivers, not part of the v0.1 docs, so off by default (-DMARS_ENABLE_DEV_EXAMPLES=ON).
@@ -544,6 +554,18 @@ endif()
 # -DMARS_ENABLE_MARSIR=ON; the generated header is committed under
 # backend/distributed/unstructured/marsir/generated/.
 if(MARS_ENABLE_MARSIR)
+    # The MARSIR loaders use the CUDA driver API; HIP's module API comes with the HIP runtime.
+    if(MARS_ENABLE_HIP)
+        set(MARS_MARSIR_DRIVER_LIB "")
+    else()
+        set(MARS_MARSIR_DRIVER_LIB CUDA::cuda_driver)
+    endif()
+
+    # One generated Galerkin operator (PTX or a gfx942 code object) against host quadrature.
+    add_executable(mars_marsir_galerkin_gate mars_marsir_galerkin_gate.cu)
+    target_link_libraries(mars_marsir_galerkin_gate PRIVATE mars ${MARS_MARSIR_DRIVER_LIB})
+    install(TARGETS mars_marsir_galerkin_gate RUNTIME DESTINATION bin/examples)
+
     add_executable(mars_marsir_ho_apply mars_marsir_ho_apply.cu)
     target_link_libraries(mars_marsir_ho_apply PRIVATE mars)
     install(TARGETS mars_marsir_ho_apply RUNTIME DESTINATION bin/examples)
@@ -557,25 +579,48 @@ if(MARS_ENABLE_MARSIR)
     # run time through the driver API) with the hand-written DSS and BiCGStab of
     # solvers/mars_cellwise_krylov.hpp.
     add_executable(mars_marsir_cellwise_solve mars_marsir_cellwise_solve.cu)
-    target_link_libraries(mars_marsir_cellwise_solve PRIVATE mars CUDA::cuda_driver)
+    target_link_libraries(mars_marsir_cellwise_solve PRIVATE mars ${MARS_MARSIR_DRIVER_LIB})
     install(TARGETS mars_marsir_cellwise_solve RUNTIME DESTINATION bin/examples)
 
     # The unstructured element-local DSS (solvers/mars_cellwise_topology.hpp) on a cube
     # with randomly rotated element frames, against an oracle and the structured DSS;
     # with --dss-ptx, also the MARSIR-generated DSS against it.
     add_executable(mars_cellwise_unstructured_dss mars_cellwise_unstructured_dss.cu)
-    target_link_libraries(mars_cellwise_unstructured_dss PRIVATE mars CUDA::cuda_driver)
+    target_link_libraries(mars_cellwise_unstructured_dss PRIVATE mars ${MARS_MARSIR_DRIVER_LIB})
     install(TARGETS mars_cellwise_unstructured_dss RUNTIME DESTINATION bin/examples)
 
     # CEED BP1 / BP3 from their MARSIR specs (Galerkin form) on element-local vectors,
     # with the unstructured DSS and communication-free flexible CG
     # (solvers/mars_cellwise_fcg.hpp).
     add_executable(mars_marsir_bp mars_marsir_bp.cu)
-    target_link_libraries(mars_marsir_bp PRIVATE mars CUDA::cuda_driver)
+    target_link_libraries(mars_marsir_bp PRIVATE mars ${MARS_MARSIR_DRIVER_LIB})
+    target_compile_definitions(mars_marsir_bp PRIVATE MARS_MARSIR_KERNEL_DIR="${MARS_MARSIR_KERNEL_DIR}")
     if(MARS_BP3_COARSE_REQUESTED)
         include(${CMAKE_SOURCE_DIR}/cmake/MarsBP3Coarse.cmake)
     endif()
     install(TARGETS mars_marsir_bp RUNTIME DESTINATION bin/examples)
+    # The MARSIR-generated collapsed-tet Laplacian (PTX, so CUDA only) against the hand-written
+    # CUDA kernel and the host reference.
+    if(MARS_ENABLE_CUDA AND NOT MARS_ENABLE_HIP)
+        add_executable(mars_marsir_tet_apply mars_marsir_tet_apply.cu)
+        target_link_libraries(mars_marsir_tet_apply PRIVATE mars ${MARS_MARSIR_DRIVER_LIB})
+        target_compile_definitions(mars_marsir_tet_apply PRIVATE MARS_MARSIR_KERNEL_DIR="${MARS_MARSIR_KERNEL_DIR}")
+        install(TARGETS mars_marsir_tet_apply RUNTIME DESTINATION bin/examples)
+        # The generated tet Helmholtz K + M on Nektar++'s collapsed quadrature, against the host apply.
+        add_executable(mars_marsir_tet_helmholtz mars_marsir_tet_helmholtz.cu)
+        target_link_libraries(mars_marsir_tet_helmholtz PRIVATE mars ${MARS_MARSIR_DRIVER_LIB})
+        target_compile_definitions(mars_marsir_tet_helmholtz PRIVATE MARS_MARSIR_KERNEL_DIR="${MARS_MARSIR_KERNEL_DIR}")
+        install(TARGETS mars_marsir_tet_helmholtz RUNTIME DESTINATION bin/examples)
+        if(MARS_ENABLE_HYPRE)
+            add_executable(mars_marsir_tet_solve tet_pmg/solve.cu)
+            target_link_libraries(mars_marsir_tet_solve PRIVATE mars ${MARS_MARSIR_DRIVER_LIB})
+            target_compile_definitions(mars_marsir_tet_solve PRIVATE MARS_MARSIR_KERNEL_DIR="${MARS_MARSIR_KERNEL_DIR}")
+            install(TARGETS mars_marsir_tet_solve RUNTIME DESTINATION bin/examples)
+        endif()
+    endif()
+    if(MARS_ENABLE_TESTS)
+        include(${CMAKE_SOURCE_DIR}/tests/marsir/MarsirGpuTests.cmake)
+    endif()
 endif()
 
 # End-to-end release checks on generated meshes (`ctest -L release`).

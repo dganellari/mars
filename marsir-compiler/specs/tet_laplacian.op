@@ -1,0 +1,9 @@
+# Scalar diffusion on collapsed tetrahedra. The nine stored fields include
+# the quadrature weights and the map from the collapsed to physical gradient.
+operator tet_laplacian {
+    element = tet
+    form    = galerkin
+    dv0     = g00*du0 + g01*du1 + g02*du2
+    dv1     = g10*du0 + g11*du1 + g12*du2
+    dv2     = g20*du0 + g21*du1 + g22*du2
+}

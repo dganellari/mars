@@ -248,14 +248,14 @@ def Mir_YieldOp : Mir_Op<"yield", [Pure, Terminator, ParentOneOf<["FluxOp", "Dss
 //===----------------------------------------------------------------------===//
 
 def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
-  let summary = "direct stiffness summation on element-local hex vectors";
+  let summary = "direct stiffness summation on element-local nodal vectors";
   let description = [{
     Every element-local copy of a node gets the sum over all copies of that
     node: the assembly G G^T of a cell-wise solver, without forming the global
     vector. Edge and vertex copies are summed in the order of their star (the
     canonical order of the tables), and a face adds its two copies, so every
     copy of a node gets the same bits. Only the copies of the elements listed
-    in `elements` are written; nodes are numbered (a, b, c) -> (a n + b) n + c
+    in `elements` are written. On hexes nodes are numbered (a, b, c) -> (a n + b) n + c
     with n = degree + 1.
 
     Copy i reads values[i] when i < size(values), else ghost[i - size(values)]:
@@ -273,6 +273,13 @@ def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
       vert_of[e*8+c], vert_off, vert_ent
                           corner stars; entries element*8 + corner
 
+    A nodal tetrahedron uses tet_stars(row, offsets, entries) instead of faces,
+    edges and vertices. row[t] labels the barycentric node of nodal copy t.
+    entries[offsets[row[t]]:offsets[row[t]+1]] are the local and ghost copies
+    of that node in global element order. A tet has (p+1)(p+2)(p+3)/6 nodal
+    copies, distinct from the padded modal coordinates of the tet operator.
+    This topology supports plain DSS and local residual subtraction.
+
     Without an epilogue, outs is one array that receives the sums.
 
     With an epilogue (what the hand kernels pass to for_each_copy_sum as
@@ -285,7 +292,8 @@ def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
     need flags(counting, edge_dirichlet, vert_dirichlet): counting[e] has bit b
     set when element e holds the counting copy of its entity with bit b (faces
     0-5, edges 8-19, corners 20-27, interior 31), so a sum over counted copies
-    takes every node once.
+    takes every node once. With flags(counting, packed_dirichlet), both arrays
+    contain one i32 entity mask per element, using the same bit numbering.
 
     Example (the Jacobi preconditioner with <a, z> and <z, z>):
       mir.dss ins(%q, %ghost) elements(%ids) faces(%fn, %fc)
@@ -303,14 +311,15 @@ def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
       Arg<MemRefRankOf<[F32, F64], [1]>, "ghost copies", [MemRead]>:$ghost,
       Arg<Optional<MemRefRankOf<[F32, F64], [1]>>, "subtracted from the local copies", [MemRead]>:$minus,
       Arg<MemRefRankOf<[I32], [1]>, "elements to write", [MemRead]>:$elements,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$face_nbr,
-      Arg<MemRefRankOf<[I8], [1]>, "", [MemRead]>:$face_code,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$edge_of,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$edge_off,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$edge_ent,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$vert_of,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$vert_off,
-      Arg<MemRefRankOf<[I32], [1]>, "", [MemRead]>:$vert_ent,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$face_nbr,
+      Arg<Optional<MemRefRankOf<[I8], [1]>>, "", [MemRead]>:$face_code,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$edge_of,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$edge_off,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$edge_ent,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$vert_of,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$vert_off,
+      Arg<Optional<MemRefRankOf<[I32], [1]>>, "", [MemRead]>:$vert_ent,
+      Arg<Variadic<MemRefRankOf<[I32], [1]>>, "tet node star rows, offsets and entries", [MemRead]>:$tet_stars,
       Arg<Variadic<AnyMemRef>, "counting, edge_dirichlet, vert_dirichlet", [MemRead]>:$flags,
       Arg<Variadic<MemRefRankOf<[F32, F64], [1]>>, "per-copy epilogue inputs", [MemRead]>:$copies,
       Arg<Variadic<MemRefRankOf<[F32, F64], [1]>>, "per-copy results", [MemWrite]>:$outs,
@@ -321,9 +330,10 @@ def Mir_DssOp : Mir_Op<"dss", [AttrSizedOperandSegments]> {
 
   let assemblyFormat = [{
     `ins` `(` $values `,` $ghost `)` (`minus` `(` $minus^ `)`)? `elements` `(` $elements `)`
-    `faces` `(` $face_nbr `,` $face_code `)`
-    `edges` `(` $edge_of `,` $edge_off `,` $edge_ent `)`
-    `vertices` `(` $vert_of `,` $vert_off `,` $vert_ent `)`
+    (`faces` `(` $face_nbr^ `,` $face_code `)`
+     `edges` `(` $edge_of `,` $edge_off `,` $edge_ent `)`
+     `vertices` `(` $vert_of `,` $vert_off `,` $vert_ent `)`)?
+    (`tet_stars` `(` $tet_stars^ `)`)?
     (`flags` `(` $flags^ `)`)? (`copies` `(` $copies^ `)`)?
     `outs` `(` $outs `)` (`partials` `(` $partials^ `)`)?
     attr-dict `:` type(operands) (`epilogue` $epilogue^)?
@@ -348,7 +358,8 @@ def Mir_CellwiseOp : Mir_Op<"cellwise", [AttrSizedOperandSegments]> {
     node once; without `counting` it is true. With
     dirichlet(face_code, edge_of, vert_of, edge_dirichlet, vert_dirichlet) (the
     tables of mir.dss) the region takes a second flag, (counted, dirichlet, ...):
-    whether the copy's node is a Dirichlet node.
+    whether the copy's node is a Dirichlet node. dirichlet(packed_dirichlet)
+    reads the equivalent i32 mask for the element.
 
     An array may be both an input and an output (x = x + ...): each copy is
     read and written by the same iteration. Values from above the op (e.g.
@@ -423,6 +434,26 @@ def Mir_InterpolateOp : Mir_Op<"interpolate"> {
     `outs` `(` $output `)` attr-dict `:` type(operands)
   }];
   let hasVerifier = 1;
+}
+
+// Local Q1 h levels use a bijection from (parent, octant) to a fine
+// element. Adjacent cells keep separate copies of their common corner.
+def Mir_HTransferOp : Mir_Op<"h_transfer"> {
+  let summary = "Q1 interpolation to eight children, or its additive transpose";
+  let arguments = (ins Arg<MemRefRankOf<[I64],[1]>, "", [MemRead]>:$children,
+      Arg<MemRefRankOf<[F64],[1]>, "weights[octant][fine corner][parent corner]", [MemRead]>:$weights,
+      Arg<MemRefRankOf<[F64],[1]>, "", [MemRead]>:$source,
+      Arg<MemRefRankOf<[F64],[1]>, "", [MemRead, MemWrite]>:$dest,
+      UnitAttr:$transpose, UnitAttr:$accumulate);
+  let assemblyFormat = "$children `,` $weights `,` $source `,` $dest attr-dict `:` type(operands)";
+}
+
+def Mir_ElementMatrixOp : Mir_Op<"element_matrix"> {
+  let summary = "apply stored Q1 element matrices in column, element, row order";
+  let arguments = (ins Arg<MemRefRankOf<[F64],[1]>, "", [MemRead]>:$matrix,
+      Arg<MemRefRankOf<[F64],[1]>, "", [MemRead]>:$source,
+      Arg<MemRefRankOf<[F64],[1]>, "", [MemWrite]>:$dest);
+  let assemblyFormat = "$matrix `,` $source `,` $dest attr-dict `:` type(operands)";
 }
 
 #endif // MIR_OPS

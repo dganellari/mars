@@ -8,7 +8,8 @@
 //                                     ghost or -1, random here), then the Chebyshev update
 //                                     of d and x (update_kernel's formula), over an element
 //                                     list whose chunks do not fill the last thread block;
-//   lines_solve                       the banded forward and backward solves of solve_kernel
+//   lines_solve, lines_solve_ahead{2,4,8}
+//                                     the banded forward and backward solves of solve_kernel
 //                                     on a lane-interleaved layout of blocks of varying
 //                                     length over several warps, padded with zero-length
 //                                     blocks to the kernel's 128 per thread block
@@ -53,8 +54,9 @@ extern "C" {
 Residual0 CI(lines_residual0);
 Residual CI(lines_residual);
 Update CI(lines_update_first0), CI(lines_update_first), CI(lines_update_next);
-Solve CI(lines_solve);
-int64_t TH(lines_residual0)(), TH(lines_update_first0)(), TH(lines_solve)();
+Solve CI(lines_solve), CI(lines_solve_ahead2), CI(lines_solve_ahead4), CI(lines_solve_ahead8);
+int64_t TH(lines_residual0)(), TH(lines_update_first0)(), TH(lines_solve)(), TH(lines_solve_ahead2)(),
+    TH(lines_solve_ahead4)(), TH(lines_solve_ahead8)();
 }
 
 namespace {
@@ -122,11 +124,16 @@ struct Tables {
     }
 };
 
-void residual()
+void residual(bool signed_zero, bool interior)
 {
-    Mesh m = Mesh::random(10, 4, 31 + P);
+    Mesh m = Mesh::random(10, interior ? 0 : 4, 31 + P);
     std::vector<int32_t> list = {6, 0, 9, 2, 4};
-    const std::vector<double> y = random_vector(m.E * n3, 41);
+    std::vector<double> y = random_vector(m.E * n3, 41);
+    if (signed_zero) {
+        // An exterior face must retain its own -0.0 without adding a padded zero.
+        for (auto* v : {&m.values, &m.ghost, &y})
+            for (size_t i = 0; i < v->size(); ++i) (*v)[i] = i % 2 ? 0.0 : -0.0;
+    }
     for (const bool minus : {false, true}) {
         std::vector<double> s(m.E * n3, std::nan("")), ref = s, stage;
         m.minus = minus ? y : std::vector<double>();
@@ -136,9 +143,13 @@ void residual()
         }
         std::vector<double> yy = y;
         DR db = desc(m.values), dg = desc(m.ghost), dy = desc(yy), ds = desc(s);
+        // On a distributed interior launch the descriptor retains the rank's
+        // ghost capacity even though the buffer pointer is null.
+        if (interior) dg = {nullptr, nullptr, 0, {4 * n3}, {1}};
         D32 dl = desc(list);
         Tables t(m);
-        emulate(TH(lines_residual0)(), (long long)list.size(), [&] {
+        const int64_t threads = TH(lines_residual0)(), per_block = threads / 32;
+        emulate(threads, ((long long)list.size() + per_block - 1) / per_block, [&] {
             if (minus)
                 CI(lines_residual)(&db, &dg, &dy, &dl, &t.fn, &t.fc, &t.eo, &t.eoff, &t.eent, &t.vo, &t.voff, &t.vent,
                                    &ds);
@@ -219,7 +230,7 @@ void solve_reference(const std::vector<double>& L, const std::vector<int64_t>& c
     }
 }
 
-void solve()
+void solve(Solve* kernel, int64_t threads, const char* name)
 {
     std::mt19937 rng(97 + P);
     const int blocks = 3 * 32 + 11;   // three full warps and a partial one
@@ -253,18 +264,23 @@ void solve()
     DR dL = desc(L), ds = desc(s), dz = desc(z);
     D64 dc = desc(copy), dw = desc(warp_off);
     D32 dlen = desc(len);
-    const int64_t threads = TH(lines_solve)();
-    emulate(threads, (long long)len.size() / threads, [&] { CI(lines_solve)(&dL, &dc, &dlen, &dw, &ds, &dz); });
-    report("lines_solve", differ(z, ref), z.size());
+    emulate(threads, (long long)len.size() / threads, [&] { kernel(&dL, &dc, &dlen, &dw, &ds, &dz); });
+    report(name, differ(z, ref), z.size());
 }
 
 }  // namespace
 
 int main()
 {
-    residual();
+    for (bool interior : {false, true}) {
+        residual(false, interior);
+        residual(true, interior);
+    }
     update();
-    solve();
+    solve(CI(lines_solve), TH(lines_solve)(), "lines_solve");
+    solve(CI(lines_solve_ahead2), TH(lines_solve_ahead2)(), "lines_solve_ahead2");
+    solve(CI(lines_solve_ahead4), TH(lines_solve_ahead4)(), "lines_solve_ahead4");
+    solve(CI(lines_solve_ahead8), TH(lines_solve_ahead8)(), "lines_solve_ahead8");
     printf("  block threads: residual %lld, update %lld, solve %lld\n", (long long)TH(lines_residual0)(),
            (long long)TH(lines_update_first0)(), (long long)TH(lines_solve)());
     printf("NODE-LINE KERNELS WARP EMULATION (bit-exact vs host formulas, p = %d): %s\n", P, failed ? "FAIL" : "PASS");

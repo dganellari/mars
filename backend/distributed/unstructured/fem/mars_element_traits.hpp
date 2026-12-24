@@ -2,6 +2,7 @@
 
 #include "backend/distributed/unstructured/domain.hpp"  // HexTag, TetTag
 #include "../utils/mars_gpu_runtime.hpp"
+#include "mars_hex_ddt_stencil.hpp"
 #include <type_traits>
 
 namespace mars {
@@ -28,7 +29,7 @@ struct ElemTraits<HexTag> {
     // Worst-case SCS faces touching one node across all incident elements,
     // for the DDT per-node assembly buffer: 3 per incident hex, 16 hexes
     // (structured meshes have 8, extruded unstructured quad meshes up to 12).
-    static constexpr int MaxFacesPerNode = 48;
+    static constexpr int MaxFacesPerNode = hexDdtMaxFaces;
 };
 
 template<>

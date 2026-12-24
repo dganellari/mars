@@ -1,0 +1,7 @@
+# BP1 mass on a collapsed tetrahedron. g0 is the quadrature weight times
+# the Jacobian determinant, optionally multiplied by the density.
+operator tet_mass {
+    element = tet
+    form    = galerkin
+    v       = g0*u
+}

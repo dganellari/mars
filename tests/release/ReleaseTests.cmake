@@ -102,15 +102,29 @@ foreach(_np 1 ${_rel_np})
                      --mesh=${_rel_tet})
 endforeach()
 
+set(_rel_same ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/release/check_rank_value.py
+              --np ${_rel_np} "--mpiexec=${MPIEXEC_EXECUTABLE}" "--numproc-flag=${MPIEXEC_NUMPROC_FLAG}"
+              "--preflags=${_rel_preflags}")
+
+# The matrix-free pressure solve needs fresh ghost values at every CG iteration.
+# The projection driver prints four significant digits.
+add_test(NAME marsReleaseCavityDDT
+         COMMAND ${_rel_same} "--regex=Step +2: .*\\|p\\|=([-+0-9.eE]+)" --rtol 1e-3 --
+                 $<TARGET_FILE:mars_amr_ns_projection> --mesh=${_rel_hex} --solver=cg --pressure-solve=DDT
+                 --dt=0.001 --num-steps=2)
+
+# The pressure solution can still agree with an incomplete Jacobi diagonal.
+add_test(NAME marsReleaseCavityDDTIterations
+         COMMAND ${_rel_same} "--regex=Step +2: .*cg_iter_p=([0-9]+)" --rtol 0.02 --
+                 $<TARGET_FILE:mars_amr_ns_projection> --mesh=${_rel_hex} --solver=cg --pressure-solve=DDT
+                 --dt=0.001 --num-steps=2)
+
 # --- Navier-Stokes (fem/mars_navier_stokes.hpp, needs Hypre), 1 and N ranks -------------------
 # The examples exit non-zero on any failed linear solve (all ranks stop together).
 if(MARS_ENABLE_HYPRE)
     # 1 and N ranks must give the same flow: a wrong halo, a node owned twice or a broken periodic
     # pairing changes it. Closed box (the pressure null space, the lid edges), the generated planar
     # channel (inlet and outlet), and the periodic Taylor-Green vortex.
-    set(_rel_same ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/release/check_rank_value.py
-                  --np ${_rel_np} "--mpiexec=${MPIEXEC_EXECUTABLE}" "--numproc-flag=${MPIEXEC_NUMPROC_FLAG}"
-                  "--preflags=${_rel_preflags}")
     add_test(NAME marsReleaseCavity
              COMMAND ${_rel_same} "--regex=KE=([-+0-9.eE]+)" --
                      $<TARGET_FILE:mars_lid_driven_cavity> --mesh=${_rel_hex} --nu=0.01 --dt=0.01

@@ -334,6 +334,12 @@ ConnPtrs<KeyType, NodesPerElement> connPtrsOf(const ConnTuple& conn, std::index_
     return {{thrust::raw_pointer_cast(std::get<I>(conn).data())...}};
 }
 
+namespace line_sfc
+{
+void representatives(Mode mode, ConnPtrs<uint64_t, 8> conn, const double* x, const double* y, const double* z,
+                     size_t n, double* rx, double* ry, double* rz, double* table);
+}
+
 // Shortest edge of each element
 template<typename ElementTag, typename KeyType, typename RealType>
 void shortestEdgeLengths(ConnPtrs<KeyType, ElementTag::NodesPerElement> conn,
@@ -630,6 +636,96 @@ struct NodeHaloTopology
     static bool validateAgainstHost(const ElementDomain<ElementTag, RealType, KeyType, AcceleratorTag>& domain);
 };
 
+namespace detail
+{
+// Pack three nodal arrays together. Reverse traffic follows the same lists
+// backwards and may deliver several contributions to one owner.
+template<bool Reverse, class Topology, class VectorType, class Buffer>
+void exchangeNodeTriplet(const Topology& topo, VectorType& vx, VectorType& vy, VectorType& vz,
+                         Buffer& ownerBuffer, Buffer& ghostBuffer, std::vector<MPI_Request>& requests)
+{
+    using T = typename VectorType::value_type;
+    static_assert(std::is_same_v<T, typename Buffer::value_type>);
+    static_assert(std::is_same_v<T, double> || std::is_same_v<T, float>);
+    const auto& send = Reverse ? topo.recvOffsets_ : topo.sendOffsets_;
+    const auto& recv = Reverse ? topo.sendOffsets_ : topo.recvOffsets_;
+    const size_t ns = send.empty() ? 0 : size_t(send.back());
+    const size_t nr = recv.empty() ? 0 : size_t(recv.back());
+    auto& outgoing = Reverse ? ghostBuffer : ownerBuffer;
+    auto& incoming = Reverse ? ownerBuffer : ghostBuffer;
+    if (outgoing.size() < 3 * ns) outgoing.resize(3 * ns);
+    if (incoming.size() < 3 * nr) incoming.resize(3 * nr);
+
+    T* x = thrust::raw_pointer_cast(vx.data());
+    T* y = thrust::raw_pointer_cast(vy.data());
+    T* z = thrust::raw_pointer_cast(vz.data());
+    T* out = thrust::raw_pointer_cast(outgoing.data());
+    T* in  = thrust::raw_pointer_cast(incoming.data());
+    const int* owners = thrust::raw_pointer_cast(topo.sendNodeIds_.data());
+    const int* ghosts = thrust::raw_pointer_cast(topo.recvNodeIds_.data());
+    const int* src = Reverse ? ghosts : owners;
+    const int* dst = Reverse ? owners : ghosts;
+    const int tag = (Reverse ? 0x4d53 : 0x4d52) + topo.epoch_;
+    auto type = std::is_same_v<T, double> ? MPI_DOUBLE : MPI_FLOAT;
+    auto check = [](int rc) { if (rc != MPI_SUCCESS) MPI_Abort(MPI_COMM_WORLD, rc); };
+    requests.clear();
+    requests.reserve(2 * topo.peers_.size());
+    // MPI counts are signed ints. Consecutive chunks with the same tag arrive in order.
+    auto post = [&](bool receive, T* buf, const std::vector<int>& offsets) {
+        for (size_t p = 0; p < topo.peers_.size(); ++p)
+        {
+            const size_t end = 3 * size_t(offsets[p + 1]);
+            for (size_t i = 3 * size_t(offsets[p]); i < end;)
+            {
+                int count = int(std::min(end - i, size_t(std::numeric_limits<int>::max())));
+                MPI_Request request;
+                if (receive) check(MPI_Irecv(buf + i, count, type, topo.peers_[p], tag, MPI_COMM_WORLD, &request));
+                else check(MPI_Isend(buf + i, count, type, topo.peers_[p], tag, MPI_COMM_WORLD, &request));
+                requests.push_back(request);
+                i += count;
+            }
+        }
+    };
+
+    post(true, in, recv);
+    if (ns)
+    {
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(ns),
+                         [src, out, x, y, z] __device__ (size_t i) {
+                             int n = src[i];
+                             out[3 * i]     = x[n];
+                             out[3 * i + 1] = y[n];
+                             out[3 * i + 2] = z[n];
+                         });
+        cudaCheckCall(cudaStreamSynchronize(0));
+    }
+    post(false, out, send);
+    if (!requests.empty()) check(MPI_Waitall(int(requests.size()), requests.data(), MPI_STATUSES_IGNORE));
+    topo.epoch_ = nextHaloEpoch(topo.epoch_);
+    if (nr)
+    {
+        thrust::for_each(thrust::device, thrust::counting_iterator<size_t>(0), thrust::counting_iterator<size_t>(nr),
+                         [dst, in, x, y, z] __device__ (size_t i) {
+                             int n = dst[i];
+                             if constexpr (Reverse)
+                             {
+                                 atomicAdd(&x[n], in[3 * i]);
+                                 atomicAdd(&y[n], in[3 * i + 1]);
+                                 atomicAdd(&z[n], in[3 * i + 2]);
+                             }
+                             else
+                             {
+                                 x[n] = in[3 * i];
+                                 y[n] = in[3 * i + 1];
+                                 z[n] = in[3 * i + 2];
+                             }
+                         });
+        // A subsequent exchange can immediately reuse this buffer for MPI.
+        cudaCheckCall(cudaStreamSynchronize(0));
+    }
+}
+} // namespace detail
+
 // ============================================================================
 // CoordinateCache: Pre-decoded node coordinates from SFC keys
 // Optional caching to avoid repeated SFC decoding (trading memory for speed)
@@ -729,7 +825,7 @@ public:
                   int periodicAxesMask = 0,
                   RealType periodicBoxLo = RealType(0),
                   RealType periodicBoxHi = RealType(0),
-                  bool storeSideSets = false);
+                  bool storeSideSets = false, line_sfc::Mode points = line_sfc::Mode::corner);
 
     // Constructor from mesh data (for MFEM or other formats) - automatically computes bounding box
     ElementDomain(const HostCoordsTuple& h_coords, const HostConnectivityTuple& h_conn,
@@ -958,7 +1054,8 @@ public:
     // Owner rank of a node key (device-callable); valid after sync() when sfcOwnership() is on
     SfcNodeOwner<KeyType, RealType> sfcNodeOwner() const
     {
-        return {box_, sfcBox_, thrust::raw_pointer_cast(d_rankBounds_.data()), numRanks_};
+        return {box_, sfcBox_, thrust::raw_pointer_cast(d_rankBounds_.data()), numRanks_,
+                d_line_metric_.size() ? thrust::raw_pointer_cast(d_line_metric_.data()) : nullptr};
     }
 
     // Start and end indices for local work assignment
@@ -1310,6 +1407,22 @@ public:
                              });
             cudaCheckCall(cudaDeviceSynchronize());
         }
+    }
+
+    template<class VectorType>
+    void exchangeNodeHalo3(VectorType& x, VectorType& y, VectorType& z) const
+    {
+        if (numRanks_ == 1) return;
+        ensureNodeHaloTopo();
+        detail::exchangeNodeTriplet<false>(*nodeHaloTopo_, x, y, z, blockSendBuf_, blockRecvBuf_, blockRequests_);
+    }
+
+    template<class VectorType>
+    void reverseExchangeNodeHaloAdd3(VectorType& x, VectorType& y, VectorType& z) const
+    {
+        if (numRanks_ == 1) return;
+        ensureNodeHaloTopo();
+        detail::exchangeNodeTriplet<true>(*nodeHaloTopo_, x, y, z, blockSendBuf_, blockRecvBuf_, blockRequests_);
     }
 
     // Reverse of exchangeNodeHalo: ghost-side contributions are SUMMED into the
@@ -1901,6 +2014,10 @@ private:
     std::size_t elementCount_ = 0;
     std::size_t nodeCount_    = 0;
 
+    // The owner lookup needs the same partition map after Cornerstone redistributes cells.
+    line_sfc::Mode points_ = line_sfc::Mode::corner;
+    DeviceVector<double> d_line_metric_;
+
     // Flag to store original coordinates instead of SFC-decoded coords
     bool storeOriginalCoords_ = false;
 
@@ -1996,8 +2113,9 @@ private:
     mutable std::unique_ptr<AdjacencyData<ElementTag, RealType, KeyType, AcceleratorTag>> adjacency_;
     mutable std::unique_ptr<HaloData<ElementTag, RealType, KeyType, AcceleratorTag>> halo_;
     mutable std::unique_ptr<NodeHaloTopology<ElementTag, RealType, KeyType, AcceleratorTag>> nodeHaloTopo_;
-    // staging for exchangeNodeHaloBlock (ncomp-interleaved vectors); grown on demand, topo buffers untouched
+    // Interleaved and three-array exchanges reuse the same staging buffers.
     mutable DeviceVector<RealType> blockSendBuf_, blockRecvBuf_;
+    mutable std::vector<MPI_Request> blockRequests_;
     mutable std::unique_ptr<CoordinateCache<ElementTag, RealType, KeyType, AcceleratorTag>> coordCache_;
     mutable std::unique_ptr<OriginalCoordinates<ElementTag, RealType, KeyType, AcceleratorTag>> originalCoords_;
 
@@ -2467,10 +2585,12 @@ ElementDomain<ElementTag, RealType, KeyType, AcceleratorTag>::ElementDomain(cons
                                                                             int periodicAxesMask,
                                                                             RealType periodicBoxLo,
                                                                             RealType periodicBoxHi,
-                                                                            bool storeSideSets)
+                                                                            bool storeSideSets,
+                                                                            line_sfc::Mode points)
     : rank_(rank)
     , numRanks_(numRanks)
     , box_(0, 1)
+    , points_(points)
     , storeOriginalCoords_(storeOriginalCoords)
     , storeSideSets_(storeSideSets)
     , meshFile_(meshFile)
@@ -3160,6 +3280,25 @@ void ElementDomain<ElementTag, RealType, KeyType, AcceleratorTag>::sync(const De
                 thrust::raw_pointer_cast(d_elemY.data()), thrust::raw_pointer_cast(d_elemZ.data()),
                 thrust::raw_pointer_cast(d_elemH.data()), elementCount_);
         cudaCheckError();
+
+        // Only the input positions for Cornerstone change. Keep physical vertex keys and coordinates.
+        if (points_ != line_sfc::Mode::corner)
+        {
+            if constexpr (std::is_same_v<ElementTag, HexTag> && std::is_same_v<RealType, double> &&
+                          std::is_same_v<KeyType, uint64_t>)
+            {
+                amr::require_collectively(sfcOwnership_ && storeOriginalCoords_ && periodicAxesMask_ == 0 &&
+                                          !storeSideSets_ && elementCount_ > 0,
+                                          "SFC representatives require nonempty open hex slices", MPI_COMM_WORLD);
+                auto conn = connPtrsOf<KeyType, 8>(d_conn_, std::make_index_sequence<8>{});
+                bool remap = points_ == line_sfc::Mode::density || points_ == line_sfc::Mode::line;
+                if (remap) d_line_metric_.resize(3 * line_sfc::stride);
+                line_sfc::representatives(points_, conn, d_x.data(), d_y.data(), d_z.data(), elementCount_,
+                                          d_elemX.data(), d_elemY.data(), d_elemZ.data(),
+                                          remap ? d_line_metric_.data() : nullptr);
+            }
+            else MPI_Abort(MPI_COMM_WORLD, 5);
+        }
 
         // With SFC node ownership the star completion adds every element an owner needs, so the distance search
         // only has to find direct neighbours. Search with each element's shortest edge: the mean edge length at

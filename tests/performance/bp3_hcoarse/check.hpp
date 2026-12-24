@@ -110,13 +110,13 @@ inline void validate(Hierarchy& hierarchy, const cw::Decomposition& dec, cudaStr
             test.values(c, box.coarse(), 17, 1);
             test.values(c2, box.coarse(), 199, 1);
             test.values(f, box, 71, 0);
-            prolong_kernel<false><<<blocks(pc.size()), cw::kThreads, 0, stream>>>(raw(c), raw(pc), level.grid);
-            restrict_kernel<<<blocks(r.size()), cw::kThreads, 0, stream>>>(raw(f), raw(r), level.grid);
+            hierarchy.transfer(level, false, false, raw(c), raw(pc));
+            hierarchy.transfer(level, true, false, raw(f), raw(r));
             test.require(std::abs(test.dot(f, pc) - test.dot(r, c)) /
                 std::sqrt(test.dot(f, f) * test.dot(pc, pc)), "h transfers are not adjoint");
             test.continuous(level, box, pc);
             level.apply(raw(pc), raw(ap), stream);
-            restrict_kernel<<<blocks(rap.size()), cw::kThreads, 0, stream>>>(raw(ap), raw(rap), level.grid);
+            hierarchy.transfer(level, true, false, raw(ap), raw(rap));
             child.apply(raw(c), raw(ac), stream);
             child.apply(raw(c2), raw(ac2), stream);
             test.same(rap, ac, "h cached matrix differs from transpose(P) A P");

@@ -5,6 +5,7 @@
 #define MPI_INT 0
 #define MPI_MIN 0
 #define MPI_COMM_WORLD 0
+struct SliceWindow { double xlo, xhi, ylo, yhi, z; const double* corners; };
 struct cudaDeviceProp { int major = 9, minor = 0; };
 [[maybe_unused]] void cudaGetDevice(int* device) { *device = 0; }
 [[maybe_unused]] void cudaGetDeviceProperties(cudaDeviceProp*, int) {}

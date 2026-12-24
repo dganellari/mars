@@ -141,10 +141,24 @@ dots_kernel(const double* __restrict__ r, const double* __restrict__ q, const do
 
 }  // namespace fcg_detail
 
+// Optional implementation of the on-device stages. The host owns MPI and the
+// stopping test for either implementation.
+struct FcgStages {
+    virtual ~FcgStages() = default;
+    virtual int pair(const double* q, const double* p, double* partial, cudaStream_t) = 0;
+    virtual int dots(const double* r, const double* q, const double* z, double* partial, cudaStream_t) = 0;
+    virtual void update(double* x, double* r, const double* p, const double* q, const double* sc, cudaStream_t) = 0;
+    virtual void direction(double* p, const double* z, const double* sc, cudaStream_t) = 0;
+    virtual void finish(fcg_detail::Step step, int nv, bool global, const double* partial, int blocks,
+                        double* sc, cudaStream_t) = 0;
+    virtual void step(fcg_detail::Step step, double* sc, cudaStream_t) = 0;
+};
+
 // The scalars, the block partials of the reductions, and the communicator.
 struct FcgReduction {
     Reduction base;   // partial buffer, pinned host values, communicator
     double* sc = nullptr;
+    FcgStages* stages = nullptr;
     explicit FcgReduction(MPI_Comm comm) : base(comm)
     {
         MARS_CELLWISE_CK(cudaMalloc(&sc, fcg_detail::kCount * sizeof(double)));
@@ -158,11 +172,13 @@ struct FcgReduction {
     {
         using namespace fcg_detail;
         if (base.ranks == 1) {
+            if (stages) { stages->finish(STEP, NV, true, base.partial, blocks, sc, stream); return; }
             finish_kernel<STEP, NV, true><<<1, kThreads, 0, stream>>>(base.partial, blocks, sc);
             MARS_CELLWISE_CK(cudaGetLastError());
             return;
         }
-        finish_kernel<STEP, NV, false><<<1, kThreads, 0, stream>>>(base.partial, blocks, sc);
+        if (stages) stages->finish(STEP, NV, false, base.partial, blocks, sc, stream);
+        else finish_kernel<STEP, NV, false><<<1, kThreads, 0, stream>>>(base.partial, blocks, sc);
         MARS_CELLWISE_CK(cudaGetLastError());
         MARS_CELLWISE_CK(
             cudaMemcpyAsync(base.host, sc + fcg_detail::kT0, 2 * sizeof(double), cudaMemcpyDeviceToHost, stream));
@@ -170,7 +186,8 @@ struct FcgReduction {
         MARS_CELLWISE_MPI(MPI_Allreduce(MPI_IN_PLACE, base.host, NV, MPI_DOUBLE, MPI_SUM, base.comm));
         MARS_CELLWISE_CK(
             cudaMemcpyAsync(sc + fcg_detail::kT0, base.host, 2 * sizeof(double), cudaMemcpyHostToDevice, stream));
-        step_kernel<STEP><<<1, 1, 0, stream>>>(sc);
+        if (stages) stages->step(STEP, sc, stream);
+        else step_kernel<STEP><<<1, 1, 0, stream>>>(sc);
         MARS_CELLWISE_CK(cudaGetLastError());
     }
 
@@ -211,10 +228,12 @@ template <class Cycle>
 struct CyclePrecond {
     Cycle cycle;
     long long n;
+    FcgStages* stages = nullptr;
 
     int operator()(const double* r, const double* q, double* z, double* partial, cudaStream_t stream) const
     {
         cycle(r, z, stream);
+        if (stages) return stages->dots(r, q, z, partial, stream);
         static const int grid = resident_grid(fcg_detail::dots_kernel);
         fcg_detail::dots_kernel<<<grid, kThreads, 0, stream>>>(r, q, z, n, partial);
         MARS_CELLWISE_CK(cudaGetLastError());
@@ -245,16 +264,23 @@ FcgResult fcg(Apply&& apply, const Precond& precond, const double* b, double* x,
     static const int update_grid = resident_grid(update_kernel);
     static const int dir_grid = resident_grid(direction_kernel);
 
+    auto direction = [&]() {
+        if (red.stages) red.stages->direction(p, z, red.sc, stream);
+        else direction_kernel<<<dir_grid, kThreads, 0, stream>>>(p, z, red.sc, n);
+    };
     red.finish<kStart, 2>(precond(r, q, z, red.base.partial, stream), stream);   // z0 = P r0
-    direction_kernel<<<dir_grid, kThreads, 0, stream>>>(p, z, red.sc, n);       // p = z0 (beta = 0)
+    direction();   // p = z0 (beta = 0)
     FcgResult res;
     for (int k = 0; k < max_iterations; ++k) {
         apply(p, q, stream);   // q = A p
-        pair_kernel<<<pair_grid, kThreads, 0, stream>>>(q, p, n, red.base.partial);
-        red.finish<kStoreQp, 1>(pair_grid, stream);
-        update_kernel<<<update_grid, kThreads, 0, stream>>>(x, r, p, q, red.sc, n);
+        int blocks = pair_grid;
+        if (red.stages) blocks = red.stages->pair(q, p, red.base.partial, stream);
+        else pair_kernel<<<pair_grid, kThreads, 0, stream>>>(q, p, n, red.base.partial);
+        red.finish<kStoreQp, 1>(blocks, stream);
+        if (red.stages) red.stages->update(x, r, p, q, red.sc, stream);
+        else update_kernel<<<update_grid, kThreads, 0, stream>>>(x, r, p, q, red.sc, n);
         red.finish<kNext, 2>(precond(r, q, z, red.base.partial, stream), stream);
-        direction_kernel<<<dir_grid, kThreads, 0, stream>>>(p, z, red.sc, n);
+        direction();
         MARS_CELLWISE_CK(cudaGetLastError());
         res.relative = red.relative(stream);
         res.history.push_back(res.relative);

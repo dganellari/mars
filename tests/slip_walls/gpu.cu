@@ -1,5 +1,7 @@
 #include "backend/distributed/unstructured/fem/mars_ns_pump_solver.hpp"
 
+#include "backend/distributed/unstructured/fem/mars_projection_flow.hpp"
+
 #ifndef MARS_ENABLE_HYPRE
 #error "Slip-wall checks require a GPU Hypre build of MARS"
 #endif
@@ -131,6 +133,8 @@ struct Slab
     int n;
     std::unique_ptr<Domain> domain;
     std::unique_ptr<Stepper> s;
+    using Flow = mars::fem::ProjectionFlow<Stepper, Real>;
+    std::unique_ptr<Flow> flow;
     Slab(int n_, int rank, int ranks, bool faceFlux, typename Stepper::BCKind bc = Stepper::BCKind::Pump) : n(n_)
     {
         domain               = make_domain<Tag>(n, rank, ranks);
@@ -156,7 +160,7 @@ struct Slab
             if (std::abs(y[i]) < 1e-5 || std::abs(y[i] - M_PI) < 1e-5) s->slipNodes[1].push_back(int(i));
             if (std::abs(z[i]) < 1e-5 || std::abs(z[i] - zmax) < 1e-5) s->slipNodes[2].push_back(int(i));
         }
-        setupNSStepper(*s, NU, .002, CvfemKernelVariant::Tensor);
+        flow = std::make_unique<Flow>(*s, .002, NU, 1., CvfemKernelVariant::Tensor);
         // The exact field at t = 0 on every local node, and the face flux from it.
         std::vector<double> u(x.size()), v(x.size()), w(x.size(), 0.0), p(x.size());
         for (size_t i = 0; i < x.size(); ++i)
@@ -169,7 +173,7 @@ struct Slab
         upload(v, s->d_v);
         upload(w, s->d_w);
         upload(p, s->d_p);
-        initFaceFluxFromVelocity(*s);
+        flow->startFromFields();
     }
     // The largest |normal component| over the slip nodes (owned and ghost), over all ranks.
     double slip_violation() const
@@ -217,7 +221,7 @@ double run(int n, int rank, int ranks, bool faceFlux)
     const int steps = 25;
     for (int step = 0; step < steps; ++step)
     {
-        runNsStep(*c.s, dt, NU, 1.);
+        require(c.flow->step(), "A slip-wall solve failed");
         require(pressure_solve_succeeded(c.s->lastPressureIters, c.s->maxIter), "The pressure solve did not converge");
         require(c.slip_violation() == 0, "A slip node has a normal velocity");
         bool finite = true;

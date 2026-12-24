@@ -44,6 +44,7 @@
 // Solver kernels, NSStepper struct, setup/runNsStep all live in the
 // shared header so multiple drivers can reuse them.
 #include "backend/distributed/unstructured/fem/mars_ns_solver.hpp"
+#include "backend/distributed/unstructured/fem/mars_projection_flow.hpp"
 #include "backend/distributed/unstructured/utils/mars_vtu_parallel_writer.hpp"
 #include "backend/distributed/unstructured/utils/mars_read_exodus_mesh.hpp"
 
@@ -348,10 +349,9 @@ int main(int argc, char** argv)
         }
     }
 
-    setupNSStepper<KeyType, RealType>(s, RealType(nu), RealType(dt), kernelVariant);
-
-    // IC: u = lid on top face, 0 elsewhere; p = 0.
-    applyInitialCondition<KeyType, RealType>(s);
+    mars::fem::ProjectionFlow flow(s, RealType(dt), RealType(nu), RealType(rho), kernelVariant,
+                                   PressureSetup::SelectedOnly);
+    flow.start();
 
     std::unique_ptr<fem::VTUParallelWriter<KeyType, RealType>> vtuWriterU;
     std::unique_ptr<fem::VTUParallelWriter<KeyType, RealType>> vtuWriterP;
@@ -408,18 +408,14 @@ int main(int argc, char** argv)
         if (vtuWriterU) writeVtuFrame(0, 0.0);
     }
 
-    auto totalStart = std::chrono::high_resolution_clock::now();
+    cudaCheckCall(cudaDeviceSynchronize());
+    MPI_Barrier(MPI_COMM_WORLD);
+    auto totalStart = std::chrono::steady_clock::now();
     int failedStep = 0;
 
     for (int step = 1; step <= numSteps; ++step)
     {
-        runNsStep<KeyType, RealType>(s, RealType(dt), RealType(nu), RealType(rho));
-
-        // -2 marks a failed solve. Agree on it across ranks so every rank stops at the same step.
-        int localFail = (s.lastPressureIters == -2 || s.lastUIters == -2 || s.lastVIters == -2
-                         || s.lastWIters == -2) ? 1 : 0;
-        int anyFail = 0;
-        MPI_Allreduce(&localFail, &anyFail, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        const bool anyFail = !flow.step();
 
         double t = step * dt;
 
@@ -473,8 +469,10 @@ int main(int argc, char** argv)
         }
     }
 
-    auto totalEnd = std::chrono::high_resolution_clock::now();
+    cudaCheckCall(cudaDeviceSynchronize());
+    auto totalEnd = std::chrono::steady_clock::now();
     float totalMs = std::chrono::duration<float, std::milli>(totalEnd - totalStart).count();
+    MPI_Allreduce(MPI_IN_PLACE, &totalMs, 1, MPI_FLOAT, MPI_MAX, MPI_COMM_WORLD);
 
     if (rank == 0)
     {

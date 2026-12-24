@@ -25,6 +25,7 @@
 #include "cstone/primitives/stl.hpp"
 #include "cstone/sfc/box.hpp"
 #include "cstone/sfc/sfc.hpp"
+#include "mars_line_metric.hpp"
 
 namespace mars
 {
@@ -36,6 +37,7 @@ struct SfcNodeOwner
     cstone::Box<RealType> sfcBox;  // cornerstone box of the element decomposition
     const KeyType* rankBounds;     // cornerstone assignment, numRanks + 1 keys
     int numRanks;
+    const double* metric = nullptr;
 
     HOST_DEVICE_FUN int operator()(KeyType nodeKey) const
     {
@@ -43,10 +45,17 @@ struct SfcNodeOwner
         const auto bits   = meshBox.getBoxDimBits(cstone::maxTreeLevel<KeyType>{});
         auto [ix, iy, iz] = cstone::decodeSfc(cstone::sfcKey(nodeKey), bits);
 
-        // Cornerstone fits its box to the element representative corners, so nodes can lie outside it
+        // Cornerstone fits its box to the element representatives, so nodes can lie outside it
         RealType x = meshBox.xmin() + ix * (RealType(1) / ((1u << bits[0]) - 1)) * (meshBox.xmax() - meshBox.xmin());
         RealType y = meshBox.ymin() + iy * (RealType(1) / ((1u << bits[1]) - 1)) * (meshBox.ymax() - meshBox.ymin());
         RealType z = meshBox.zmin() + iz * (RealType(1) / ((1u << bits[2]) - 1)) * (meshBox.zmax() - meshBox.zmin());
+        // Node identity uses the physical key. Ownership uses the same coordinates as the tree.
+        if (metric)
+        {
+            x = line_sfc::project(metric, 0, x);
+            y = line_sfc::project(metric, 1, y);
+            z = line_sfc::project(metric, 2, z);
+        }
         x          = ::stl::min(::stl::max(x, sfcBox.xmin()), sfcBox.xmax());
         y          = ::stl::min(::stl::max(y, sfcBox.ymin()), sfcBox.ymax());
         z          = ::stl::min(::stl::max(z, sfcBox.zmin()), sfcBox.zmax());

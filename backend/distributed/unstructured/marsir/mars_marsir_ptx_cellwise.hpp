@@ -163,6 +163,16 @@ public:
         launch(fn_, args, set.count, stream);
     }
 
+    void gather(const double* in, double* out, const cellwise::UnstructuredTopology& topo,
+                cellwise::UnstructuredHalo* halo, cudaStream_t stream)
+    {
+        cellwise::run_unstructured_pass(halo, topo.local, in, nullptr, stream,
+            [&](const cellwise::ElementList& set, const double* ghost, int) {
+                run(in, ghost, out, topo, set, stream);
+                return 0;
+            });
+    }
+
 private:
     CUfunction fn_;
 };

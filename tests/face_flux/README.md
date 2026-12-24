@@ -47,22 +47,26 @@ ctest --test-dir build-face-flux --output-on-failure
 Use a CUDA or HIP installation of this candidate with Hypre enabled. Configure the `MPIEXEC_*`
 CMake variables for the system's launcher.
 
-The 51 tests run seventeen modes at 1, 2 and 4 ranks. The boxes are 6³ bricks (8³ and 16³ for the
-duct): five Tet4 each, or one Hex8 with warped interior nodes. Each has inflow at x0, a do-nothing outlet at x1 and no-slip
+Run the 25 modes below on 1, 2 and 4 ranks: 75 tests. The eight prescribed-inflow cases use 6³ cells, five
+Tet4 each or one Hex8 with warped interior nodes. Each has inflow at x0, a do-nothing outlet at x1 and no-slip
 walls, with the openings' areas given per node as the rectangular dual of the face grid.
 
 | mode | checks |
 |---|---|
 | `{tet,hex}_{ddt,k}_scs` | assembled DDT or K, `useOpeningFluxSource = false`: the configuration where the outlet flux entered twice on DDT, and the inlet's not at all on K |
 | `{tet,hex}_{ddt,k}_source` | `useOpeningFluxSource = true`, as ldp_fsi runs |
-| `duct_{tet,hex}` | a square duct driven by the pressure between two openings, against the exact flow rate |
+| `duct_forward`, `duct_reverse` | pressure-driven flow in a straight square duct, including a restart |
+| `velocity_sweep` | compare shared and fresh velocity setups on Hex8 with z slip, then solve a zero component after a nonzero one |
+| `cavity_mask` | prescribed velocities on shared nodes, opening backflow coefficients and wall gradients |
+| `tet_graph`, `tet_graph_diag` | pressure sparsity on a non-default stream, including a rank with no elements |
+| `duct_{tet,hex}` | a square duct driven by the pressure between two openings, run to steady state on two meshes, against the exact flow rate |
 | `duct_beta_node` | the duct with a beta per node, 0 upstream and 1 downstream: the flow rate of beta 0 everywhere |
 | `first_step_{tet,hex}` | the first step's convection from a nonzero initial velocity |
 | `cavity_{tet,hex}` | the Rhie-Chow bracket at prescribed velocities, `faceFluxRcSmoothMode` 0, 1 and 2, in a closed cavity |
 | `failed` | a deliberately failed pressure solve (one GMRES iteration, an unreachable acceptance residual) returns -2, and the convergence check rejects it |
-| `reject` | K with the legacy gradient, CG, `MARS_HYPRE_USE_DDT`, the face-flux convection without implicit advection, a beta per node one short or missing, each set on one rank only; and no outlet without a pin |
+| `reject` | K with the legacy gradient, CG, `MARS_HYPRE_USE_DDT`, the face-flux convection without implicit advection, a beta per node of the wrong size or missing, each set on one rank only; and no outlet without a pin |
 
-In the eight conservation modes, every step checks:
+In the eight prescribed-inflow modes, every step checks:
 - the pressure solve succeeds: a nonnegative return below the cap (`solveOneComponent` returns -2 on
   failure);
 - every control volume balances to 1e-7 of the inflow (the cached balance, `lastFaceFluxDivMax`);
@@ -73,7 +77,28 @@ In the eight conservation modes, every step checks:
 
 The first step also passes the operator self-check, including the outlet rows.
 
-**The duct** (1 × 1 × 1, no inlet, a pressure at x0 and 0 at x1, Re 5) runs from rest to steady state
+## Pressure-driven square duct: the transient (`duct_forward`, `duct_reverse`)
+
+Start with `check_duct` in `gpu.cu`. The two open ends have prescribed pressure and free
+velocity. The other four faces have no slip, including their edges. Both ends use the
+same opening condition. Reversing the pressure drop must reverse the flow. The backflow
+coefficient is zero here to match the analytic boundary condition. The separate
+`cavity_mask` test checks different coefficients on adjacent inflow and outflow nodes.
+
+The duct is a unit cube with 12 Hex8 cells per direction. For density 1, kinematic
+viscosity 0.1 and physical pressure drop ±0.1, the axial velocity starting from rest
+satisfies the forced diffusion equation on the square cross-section. The analytical
+discharge integrates the odd sine modes over that section. Compare it to the two
+signed discharge measurements after 20 backward Euler steps of 0.02. Allow 10% for
+space and time discretisation on this coarse grid. Require the two ends to agree
+within 1e-7 and each corrected control-volume flux imbalance to stay below 1e-8.
+Advance one further step from the saved fields and from the uninterrupted run.
+The velocity, pressure and corrected face flux must agree within 1e-7.
+This checks in-memory restart on the same partition with fixed boundary data.
+
+## The steady duct, the first step and the cavity
+
+**The steady duct** (`duct_tet`, `duct_hex`; 1 × 1 × 1, no inlet, a pressure at x0 and 0 at x1, Re 5) runs from rest to steady state
 with the convection on the stored flux. Its flow rate is compared with White's series for a square
 duct, `Q = 0.0351443 G / μ`:
 - with `faceFluxBackflowBeta = 0` it approaches the exact rate from 8 to 16 cells: Hex8 from 2.1 % short

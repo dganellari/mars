@@ -14,7 +14,7 @@ skeleton. The emitted text round-trips through the real dialect parser
 lowering path, not just a pretty dump.
 """
 
-from ..ir import ElementApply  # noqa: F401  (kept for callers/type context)
+from ..ir import TET_METRIC, ElementApply  # noqa: F401  (kept for callers/type context)
 from ..expr import Num, Var, Unary, Binary, parse_expr
 from .common import AUTOGEN_BANNER
 
@@ -339,6 +339,91 @@ def emit_full(ea, p=7, pad_faces=False, real="f64"):
     return text if real == "f64" else text.replace("f64", real)
 
 
+def _emit_flux_sum(expr, names, lines):
+    # Compute the independent terms of a left-associated sum before adding
+    # them, as in the scheduled tet kernel. Preserve the FP addition order.
+    terms = []
+    while isinstance(expr, Binary) and expr.op == "+":
+        terms.append(expr.rhs)
+        expr = expr.lhs
+    counter = [0]
+    result = to_mlir_ssa(expr, names, lines, counter)
+    values = [to_mlir_ssa(term, names, lines, counter) for term in reversed(terms)]
+    for value in values:
+        dest = _fresh(counter)
+        lines.append(f"    {dest} = arith.addf {result}, {value} : f64")
+        result = dest
+    return result
+
+
+def _emit_tet_galerkin(ga, p, q, real):
+    """Collapsed modal tet with p+1 points per direction; keep the GPU driver's ABI."""
+    if p < 1 or q not in (None, p + 1) or real != "f64":
+        raise ValueError("tet Galerkin requires p >= 1, q = p+1 in each direction and f64")
+    n = p + 1
+    matrix, field, table_c = (f"tensor<{'x'.join([str(n)] * rank)}xf64>"
+                              for rank in (2, 3, 4))
+    if ga.needs_grad:
+        tables = {"A": matrix, "Ad": matrix, "AT": matrix, "AdT": matrix,
+                  "B": field, "Bd": field, "C": table_c, "Cd": table_c}
+        metric = TET_METRIC
+    else:
+        tables = {"A": matrix, "AT": matrix, "B": field, "C": table_c}
+        metric = ("g0",)
+    args = [("u", field), *tables.items(), *((g, field) for g in metric)]
+    signature = ", ".join(f"%{name}: {ty}" for name, ty in args)
+    lines = [f"func.func @{ga.op.name}({signature}) -> {field} {{"]
+
+    def sweep(dest, source, table, axis, transpose=False):
+        op = "mir.contract" if axis == 0 else "mir.simplex_contract"
+        attrs = [f"axis = {axis} : i64"]
+        if axis:
+            attrs.append(f"degree = {p} : i64")
+            if transpose:
+                attrs.append("transposed = true")
+        lines.append(f"  %{dest} = {op} %{source}, %{table} {{{', '.join(attrs)}}} "
+                     f": ({field}, {tables[table]}) -> {field}")
+
+    def evaluate(dest, d, a, b, c):
+        sweep(f"f1_{d}", "u", c, 2)
+        sweep(f"f2_{d}", f"f1_{d}", b, 1)
+        sweep(dest, f"f2_{d}", a + "T", 0)
+
+    def integrate(dest, src, d, a, b, c):
+        sweep(f"h1_{d}", src, a, 0)
+        sweep(f"h2_{d}", f"h1_{d}", b, 1, transpose=True)
+        sweep(dest, f"h2_{d}", c, 2, transpose=True)
+
+    def flux(dest, inputs, expr):
+        # In the spec u is the evaluated field; in the function %u is modal.
+        operands = ", ".join("%uq" if v == "u" else f"%{v}" for v in inputs)
+        types = ", ".join([field] * len(inputs))
+        names = {v: f"%arg{i}" for i, v in enumerate(inputs)}
+        params = ", ".join(f"{v}: f64" for v in names.values())
+        lines.extend([f"  %{dest} = mir.flux ins({operands}) : ({types}) -> {field} {{",
+                      f"  ^bb0({params}):"])
+        result = _emit_flux_sum(expr, names, lines)
+        lines.extend([f"    mir.yield {result} : f64", "  }"])
+
+    if ga.needs_grad:
+        factors = [("Ad", "B", "C"), ("A", "Bd", "C"), ("A", "B", "Cd")]
+        for d, factor in enumerate(factors):
+            evaluate(f"du{d}", d, *factor)
+        for name, expr in ga.outputs:
+            flux(name, sorted(expr.free_vars()) or ["du0"], expr)
+        for d, factor in enumerate(factors):
+            integrate(f"y{d}", f"dv{d}", d, *factor)
+        flux("y", ["y0", "y1", "y2"], parse_expr("y0 + y1 + y2"))
+    else:
+        evaluate("uq", 0, "A", "B", "C")
+        _, expr = ga.outputs[0]
+        inputs = sorted(expr.free_vars()) or ["u"]
+        flux("v", inputs, expr)
+        integrate("y", "v", 0, "A", "B", "C")
+    lines.extend([f"  return %y : {field}", "}"])
+    return "\n".join(lines) + "\n"
+
+
 def emit_galerkin(ga, p=7, q=None, real="f64"):
     """A form-galerkin operator (marsir.ir.GalerkinApply) on one element as mir: u
     (n^3 GLL values, n = p + 1) -> B along each axis to the q^3 Gauss points (q =
@@ -359,6 +444,8 @@ def emit_galerkin(ga, p=7, q=None, real="f64"):
     them) and forms, in registers, J[a][b] (3 FMAs each), the adjugate and det J, and
     from them the inputs the spec reads: wdetj = w det J and m_de = w adj adj^T / det
     (= w det J J^-1 J^-T). Nothing per Gauss point is stored or staged."""
+    if ga.op.element == "tet":
+        return _emit_tet_galerkin(ga, p, q, real)
     o = ga.op
     n = p + 1
     q = q or p + 2
@@ -635,6 +722,27 @@ def emit_dss(p=7, real="f64"):
         ""])
 
 
+def emit_tet_dss(p, real="f64"):
+    """Nodal sum and residual sum on a barycentric tet mesh."""
+    kernels = []
+    for residual in (False, True):
+        name = "tet_residual_dss" if residual else "tet_dss"
+        fields = ["values", "ghost"] + (["minus"] if residual else [])
+        args = ([(field, real) for field in fields] +
+                [(table, "i32") for table in ("elements", "row", "offsets", "entries")] +
+                [("out", real)])
+        types = [f"memref<?x{ty}>" for _, ty in args]
+        sig = ", ".join(f"%{arg}: {ty}" for (arg, _), ty in zip(args, types))
+        minus = " minus(%minus)" if residual else ""
+        kernels.append(f"""func.func @{name}_p{p}({sig}) attributes {{mir.kernel, mir.noalias}} {{
+  mir.dss ins(%values, %ghost){minus} elements(%elements) tet_stars(%row, %offsets, %entries)
+          outs(%out) {{degree = {p} : i64}} : {", ".join(types)}
+  return
+}}
+""")
+    return "\n".join(kernels)
+
+
 def emit_block_dss(p, block):
     """The block-structured DSS (MARS's mars_cellwise_block_dss.hpp, the block-node form)
     as two kernels, run in this order on one stream:
@@ -721,12 +829,12 @@ def emit_dss_precond_all(p=7):
 KRYLOV = {"rho": 0, "alpha": 1, "omega": 2, "beta": 3, "rr": 4, "t0": 5, "t1": 6}
 
 
-def _scalar(name, sc="%sc"):
-    return [f"  %{name}_i = arith.constant {KRYLOV[name]} : index",
+def _scalar(name, sc="%sc", slots=KRYLOV):
+    return [f"  %{name}_i = arith.constant {slots[name]} : index",
             f"  %{name} = memref.load {sc}[%{name}_i] : memref<?xf64>"]
 
 
-def _cellwise(name, p, inputs, outs, body, yields, counting=False, reductions=0, scalars=()):
+def _cellwise(name, p, inputs, outs, body, yields, counting=False, reductions=0, scalars=(), slots=KRYLOV):
     """A kernel of one mir.cellwise op. inputs / outs name f64 arrays (an array may be
     both); body lines see %counted and %<name>_t for every input."""
     args = ["elements"] + (["counting"] if counting else []) + list(dict.fromkeys(inputs + outs)) + ["sc"] \
@@ -739,7 +847,7 @@ def _cellwise(name, p, inputs, outs, body, yields, counting=False, reductions=0,
         len(inputs) + len(outs) + (1 if reductions else 0))
     lines = [f"func.func @{name}({sig}) attributes {{mir.kernel}} {{"]
     for s_ in scalars:
-        lines += _scalar(s_)
+        lines += _scalar(s_, slots=slots)
     lines += [f"  mir.cellwise elements(%elements)" + (" counting(%counting)" if counting else "")
               + (f" inputs({', '.join('%' + a for a in inputs)})" if inputs else "")
               + (f" outs({', '.join('%' + a for a in outs)})" if outs else "")
@@ -858,6 +966,11 @@ def emit_bicgstab(p=7):
                          ["%rr = arith.mulf %rn, %rn : f64", "%rrw = arith.mulf %rr, %w : f64",
                           "%hr = arith.mulf %rh_t, %rn : f64", "%hrw = arith.mulf %hr, %w : f64"],
                          ["%xn", "%rn", "%rrw", "%hrw"], counting=True, reductions=2, scalars=("alpha", "omega")))
+    return "".join(out) + _reduction_kernels(STEP_NV, _step_lines, KRYLOV['t0'])
+
+
+def _reduction_kernels(steps, step_lines, temp_slot):
+    out = []
     for nv in (1, 2):
         out.append("\n".join(
             [f"func.func @fold_nv{nv}(%src: memref<?xf64>, %dst: memref<?xf64>, %count: index) "
@@ -876,23 +989,57 @@ def emit_bicgstab(p=7):
             [f"func.func @totals_nv{nv}(%src: memref<?xf64>, %sc: memref<?xf64>, %count: index) "
              "attributes {mir.kernel, mir.noalias} {"] + _consts(nv) +
             ["  scf.parallel (%b) = (%c0) to (%c1) step (%c1) {"] + _sum_range(nv, "%c0", "%count") +
-            sum(([f"    %ti{j} = arith.constant {KRYLOV['t0'] + j} : index",
+            sum(([f"    %ti{j} = arith.constant {temp_slot + j} : index",
                   f"    memref.store {s_}, %sc[%ti{j}] : memref<?xf64>"] for j, s_ in enumerate(_sums(nv))), []) +
             ["  } {mir.elements}", "  return", "}", ""]))
-    for step, nv in STEP_NV.items():
+    for step, nv in steps.items():
         out.append("\n".join(
             [f"func.func @finish_{step}(%src: memref<?xf64>, %sc: memref<?xf64>, %count: index) "
              "attributes {mir.kernel, mir.noalias} {"] + _consts(nv) +
             ["  scf.parallel (%b) = (%c0) to (%c1) step (%c1) {"] + _sum_range(nv, "%c0", "%count") +
-            _step_lines(step, _sums(nv)) + ["  } {mir.elements}", "  return", "}", ""]))
+            step_lines(step, _sums(nv)) + ["  } {mir.elements}", "  return", "}", ""]))
         out.append("\n".join(
             [f"func.func @step_{step}(%sc: memref<?xf64>) attributes {{mir.kernel}} {{",
              "  %c0 = arith.constant 0 : index", "  %c1 = arith.constant 1 : index",
              "  scf.parallel (%b) = (%c0) to (%c1) step (%c1) {"] +
-            sum(([f"    %tl{j} = arith.constant {KRYLOV['t0'] + j} : index",
+            sum(([f"    %tl{j} = arith.constant {temp_slot + j} : index",
                   f"    %tv{j} = memref.load %sc[%tl{j}] : memref<?xf64>"] for j in range(nv)), []) +
-            _step_lines(step, [f"%tv{j}" for j in range(nv)]) + ["  } {mir.elements}", "  return", "}", ""]))
+            step_lines(step, [f"%tv{j}" for j in range(nv)]) + ["  } {mir.elements}", "  return", "}", ""]))
     return "".join(out)
+
+
+FCG = {"rz": 0, "qp": 1, "beta": 2, "rz0": 3, "t0": 4, "t1": 5}
+
+
+def _fcg_step(step, v):
+    def store(slot, value):
+        return [f"    %i_{slot} = arith.constant {FCG[slot]} : index",
+                f"    memref.store {value}, %sc[%i_{slot}] : memref<?xf64>"]
+    if step == "start":
+        return ["    %z = arith.constant 0.0 : f64"] + store("rz", v[0]) + store("rz0", v[0]) + store("beta", "%z")
+    if step == "qp":
+        return store("qp", v[0])
+    if step == "next":
+        return (_scalar("qp", slots=FCG) + [f"    %neg = arith.negf {v[1]} : f64",
+                "    %newbeta = arith.divf %neg, %qp : f64"] + store("beta", "%newbeta") + store("rz", v[0]))
+    raise ValueError(step)
+
+
+def emit_fcg(p):
+    """FCG pairs a continuous vector with an unassembled one, so every copy contributes."""
+    def kernel(name, ins, outs, body, results, **kw):
+        return _cellwise(f"fcg_{name}_p{p}", p, ins, outs, body, results, slots=FCG, **kw)
+    kernels = [
+        kernel("pair", ["q", "p"], [], ["%qp = arith.mulf %q_t, %p_t : f64"], ["%qp"], reductions=1),
+        kernel("dots", ["r", "q", "z"], [], ["%rz = arith.mulf %r_t, %z_t : f64",
+               "%qz = arith.mulf %q_t, %z_t : f64"], ["%rz", "%qz"], reductions=2),
+        kernel("update", ["x", "r", "p", "q"], ["x", "r"],
+               ["%alpha = arith.divf %rz, %qp : f64", "%ap = arith.mulf %alpha, %p_t : f64",
+                "%aq = arith.mulf %alpha, %q_t : f64", "%xn = arith.addf %x_t, %ap : f64",
+                "%rn = arith.subf %r_t, %aq : f64"], ["%xn", "%rn"], scalars=("rz", "qp")),
+        kernel("direction", ["p", "z"], ["p"], ["%bp = arith.mulf %beta, %p_t : f64",
+               "%pn = arith.addf %z_t, %bp : f64"], ["%pn"], scalars=("beta",))]
+    return "".join(kernels) + _reduction_kernels({"start": 2, "qp": 1, "next": 2}, _fcg_step, FCG["t0"])
 
 
 # ---- p-multigrid V-cycle (PMultigrid of mars_cellwise_pmg.hpp) ------------------
@@ -906,57 +1053,123 @@ def _chebyshev(p, kind, real="f64"):
     Dirichlet copies, DSS(b - y) / diag elsewhere; first0: d = x = c2 z (x was 0, no
     y); first: d = c2 z, x += d; next: d = c1 d + c2 z, x += d. One argument list
     for the three: (b, ghost, y, elements, tables, flags, diag, d, x, c1, c2)."""
-    args = [("b", real), ("ghost", real), ("y", real), ("elements", "i32")] + _TABLES + _FLAGS + \
+    prepared = kind in ("open_zero", "open_add", "close_zero", "close_add")
+    flags = [("counting", "i32"), ("dirichlet_bits", "i32")] if prepared else _FLAGS
+    args = [("b", real), ("ghost", real), ("y", real), ("elements", "i32")] + _TABLES + flags + \
         [("diag", real), ("d", real), ("x", real)]
     sig = ", ".join(f"%{n}: memref<?x{t}>" for n, t in args) + f", %c1: {real}, %c2: {real}"
-    copies = {"first0": ["diag"], "first": ["diag", "x"], "next": ["diag", "d", "x"]}[kind]
-    minus = "" if kind == "first0" else " minus(%y)"
+    first_zero = kind in ("first0", "open_zero")
+    first_add = kind in ("first", "open_add")
+    previous_is_x = kind == "close_zero"
+    keep_direction = kind in ("first0", "first", "next", "open_add")
+    copies = ["diag"]
+    if not (first_zero or first_add or previous_is_x):
+        copies.append("d")
+    if not first_zero:
+        copies.append("x")
+    minus = "" if first_zero else " minus(%y)"
     mr = f"memref<?x{real}>"
-    opnd_types = [mr, mr] + ([] if kind == "first0" else [mr]) + \
-        ["memref<?xi32>"] + [f"memref<?x{t}>" for _, t in _TABLES + _FLAGS] + [mr] * (len(copies) + 2)
+    opnd_types = [mr, mr] + ([] if first_zero else [mr]) + \
+        ["memref<?xi32>"] + [f"memref<?x{t}>" for _, t in _TABLES + flags] + [mr] * (len(copies) + 1 + int(keep_direction))
     body = [f"  %zero = arith.constant 0.0 : {real}",
             f"  %q = arith.divf %sum, %diag_t : {real}",
             f"  %z = arith.select %dir, %zero, %q : {real}",
             f"  %cz = arith.mulf %c2, %z : {real}"]
-    if kind == "first0":
+    if first_zero:
         ys = ["%cz", "%cz"]
-    elif kind == "first":
+    elif first_add:
         body += [f"  %xn = arith.addf %x_t, %cz : {real}"]
         ys = ["%cz", "%xn"]
     else:
-        body += [f"  %cd = arith.mulf %c1, %d_t : {real}", f"  %dn = arith.addf %cd, %cz : {real}",
+        prev = "%x_t" if previous_is_x else "%d_t"
+        body += [f"  %cd = arith.mulf %c1, {prev} : {real}", f"  %dn = arith.addf %cd, %cz : {real}",
                  f"  %xn = arith.addf %x_t, %dn : {real}"]
         ys = ["%dn", "%xn"]
+    outputs = "%d, %x" if keep_direction else "%x"
+    if not keep_direction:
+        ys = ys[1:]
     bargs = f"%sum: {real}, %dir: i1, %cnt: i1" + "".join(f", %{c}_t: {real}" for c in copies)
     name = f"cheb_{kind}_p{p}" + ("" if real == "f64" else "_" + real)
     return "\n".join([
         f"func.func @{name}({sig}) attributes {{mir.kernel, mir.noalias}} {{",
         f"  mir.dss ins(%b, %ghost){minus} elements(%elements) faces(%face_nbr, %face_code)",
         "          edges(%edge_of, %edge_off, %edge_ent) vertices(%vert_of, %vert_off, %vert_ent)",
-        "          flags(%counting, %edge_dirichlet, %vert_dirichlet)",
-        f"          copies({', '.join('%' + c for c in copies)}) outs(%d, %x)",
+        f"          flags({', '.join('%' + n for n, _ in flags)})",
+        f"          copies({', '.join('%' + c for c in copies)}) outs({outputs})",
         f"          {{degree = {p} : i64, reductions = 0 : i64}} : {', '.join(opnd_types)} epilogue {{",
         f"  ^bb0({bargs}):", *["  " + l for l in body],
-        f"    mir.yield {', '.join(ys)} : {real}, {real}", "  }", "  return", "}", ""])
+        f"    mir.yield {', '.join(ys)} : {', '.join([real] * len(ys))}", "  }", "  return", "}", ""])
 
 
-def _masked_copy(p, real="f64"):
-    """r = b, zero on Dirichlet copies (the V-cycle's residual with pre = 0, then
-    zero_dirichlet)."""
+def emit_p3_two_step():
+    """Additional FP64 kernels for two Chebyshev steps and a masked 3-to-1 restriction."""
+    stages = [_chebyshev(3, kind) for kind in ("open_zero", "open_add", "close_zero", "close_add")]
+    stages.append("""func.func @restrict_residual_p3(%ids: memref<?xi32>, %dir: memref<?xi32>,
+    %M: memref<?xf64>, %b: memref<?xf64>, %y: memref<?xf64>, %out: memref<?xf64>)
+    attributes {mir.kernel, mir.noalias} {
+  %c0 = arith.constant 0 : index
+  %size = memref.dim %b, %c0 : memref<?xf64>
+  %r = memref.alloc(%size) : memref<?xf64>
+  mir.cellwise elements(%ids) dirichlet(%dir) inputs(%b, %y) outs(%r) {degree = 3 : i64}
+    : memref<?xi32>, memref<?xi32>, memref<?xf64>, memref<?xf64>, memref<?xf64> body {
+  ^bb0(%counted: i1, %fixed: i1, %bt: f64, %yt: f64):
+    %zero = arith.constant 0.0 : f64
+    %v = arith.subf %bt, %yt : f64
+    %free = arith.select %fixed, %zero, %v : f64
+    mir.yield %free : f64
+  }
+  mir.interpolate elements(%ids) matrix(%M) ins(%r) outs(%out) {rows = 2 : i64, cols = 4 : i64}
+    : memref<?xi32>, memref<?xf64>, memref<?xf64>, memref<?xf64>
+  memref.dealloc %r : memref<?xf64>
+  return
+}
+""")
+    return "".join(stages)
+
+
+def _masked_copy(p, real="f64", *, residual=False):
+    """Write the input or b - Ax on free copies, and zero on fixed copies."""
     dt = [("face_code", "i8"), ("edge_of", "i32"), ("vert_of", "i32"), ("edge_dirichlet", "i8"),
           ("vert_dirichlet", "i8")]
-    args = [("elements", "i32")] + dt + [("b", real), ("r", real)]
+    inputs = ["b", "y"] if residual else ["b"]
+    args = [("elements", "i32")] + dt + [(n, real) for n in inputs + ["r"]]
     sig = ", ".join(f"%{n}: memref<?x{t}>" for n, t in args)
     types = ", ".join(f"memref<?x{t}>" for _, t in args)
-    name = f"masked_copy_p{p}" + ("" if real == "f64" else "_" + real)
+    operation = "masked_residual" if residual else "masked_copy"
+    name = f"{operation}_p{p}" + ("" if real == "f64" else "_" + real)
+    operands = ", ".join("%" + n for n in inputs)
+    body_args = ", ".join(f"%{n}_t: {real}" for n in inputs)
+    value = "%diff" if residual else "%b_t"
+    subtract = [f"    %diff = arith.subf %b_t, %y_t : {real}"] if residual else []
     return "\n".join([
         f"func.func @{name}({sig}) attributes {{mir.kernel, mir.noalias}} {{",
         "  mir.cellwise elements(%elements) dirichlet(%face_code, %edge_of, %vert_of, %edge_dirichlet, %vert_dirichlet)"
-        f" inputs(%b) outs(%r) {{degree = {p} : i64}} : {types} body {{",
-        f"  ^bb0(%cnt: i1, %dir: i1, %b_t: {real}):",
-        f"    %zero = arith.constant 0.0 : {real}",
-        f"    %rv = arith.select %dir, %zero, %b_t : {real}",
+        f" inputs({operands}) outs(%r) {{degree = {p} : i64}} : {types} body {{",
+        f"  ^bb0(%cnt: i1, %dir: i1, {body_args}):",
+        f"    %zero = arith.constant 0.0 : {real}", *subtract,
+        f"    %rv = arith.select %dir, %zero, {value} : {real}",
         f"    mir.yield %rv : {real}", "  }", "  return", "}", ""])
+
+
+def emit_pmg_residual():
+    """The two non-bottom polynomial levels of the FP64 degree-seven BP3 cycle."""
+    return "".join(_masked_copy(p, residual=True) for p in (7, 3))
+
+
+def emit_h_levels():
+    kernels = [_chebyshev(1, kind) for kind in ("first0", "first", "next")]
+    kernels.append(_masked_copy(1, residual=True))
+    real = "memref<?xf64>"
+    for name, attrs in (("prolong", ""), ("prolong_add", " {accumulate}"), ("restrict", " {transpose}")):
+        types = ["memref<?xi64>", real, real, real]
+        operands = ["%children", "%weights", "%input", "%out"]
+        args = ", ".join(f"{a}: {t}" for a, t in zip(operands, types))
+        kernels.append(f"func.func @h_{name}({args}) attributes {{mir.kernel, mir.noalias}} {{\n"
+                       f"  mir.h_transfer {', '.join(operands)}{attrs} : {', '.join(types)}\n  return\n}}\n")
+    kernels.append(f"func.func @h_apply(%matrix: {real}, %u: {real}, %y: {real}) "
+                   f"attributes {{mir.kernel, mir.noalias}} {{\n  mir.element_matrix %matrix, %u, %y : "
+                   f"{real}, {real}, {real}\n  return\n}}\n")
+    return "".join(kernels)
 
 
 def _interpolate(rows, cols, add, real="f64", counted=False):
@@ -1222,8 +1435,169 @@ def _lines_solve(p):
          "  return", "}", ""])
 
 
+def _lines_solve_ahead(p, D):
+    """lines_solve with each row's loads issued D rows early (NodeLines' solve_ahead_kernel):
+    the same arithmetic in the same order, so the same bits. In lines_solve every row's copy
+    index, s or z value and L row are loaded only after the previous row's store, so each row
+    waits for two dependent memory round trips; one lane per block keeps few loads in flight
+    and the longest block sets the rank's solve time. Here slot j of D holds the copy index,
+    value and L row of the row it solves next, and after solving it loads those of the row D
+    on; copy indices go 2 D ahead, since the value load needs them.
+    The refills are unconditional, clamped to the block's last row (forward) or first row
+    (backward): rows past the end are loaded but never solved. A guarded refill made nvcc load
+    into a scratch register and copy it at once under a predicate, waiting on the load there
+    (ncu, job 5618076). Full groups of D rows run in the loop, the remaining m % D rows in
+    guarded single steps. Zero-length padding blocks skip the solve: their clamped rows would
+    be -1."""
+    n = p + 1
+    lines, count = [], [0]
+
+    def fresh(prefix):
+        count[0] += 1
+        return f"%{prefix}{count[0]}"
+
+    def emit(s):
+        lines.append("      " + s)
+
+    def index(op, a, b):
+        v = fresh("i")
+        emit(f"{v} = arith.{op} {a}, {b} : index")
+        return v
+
+    def up(r):
+        return index("minui", r, "%last")
+
+    def down(k):
+        return index("subi", "%last", index("minui", k, "%last"))
+
+    def copy_at(row):
+        a = index("addi", "%cb0", index("muli", row, "%c32"))
+        ti, t = fresh("ti"), fresh("t")
+        emit(f"{ti} = memref.load %copy[{a}] : memref<?xi64>")
+        emit(f"{t} = arith.index_cast {ti} : i64 to index")
+        return t
+
+    def L_row(row):
+        l0 = index("addi", "%lb0", index("muli", row, "%crow"))
+        out = []
+        for d in range(n):
+            a = l0 if d == 0 else index("addi", l0, f"%c32x{d}")
+            v = fresh("l")
+            emit(f"{v} = memref.load %L[{a}] : memref<?xf64>")
+            out.append(v)
+        return out
+
+    def value(buf, t):
+        v = fresh("x")
+        emit(f"{v} = memref.load %{buf}[{t}] : memref<?xf64>")
+        return v
+
+    def forward(ring, x, l, t):
+        acc = x
+        for d in range(1, p + 1):
+            nl, a = fresh("nl"), fresh("acc")
+            emit(f"{nl} = arith.negf {l[d]} : f64")
+            emit(f"{a} = math.fma {nl}, {ring[d - 1]}, {acc} : f64")
+            acc = a
+        v = fresh("v")
+        emit(f"{v} = arith.divf {acc}, {l[0]} : f64")
+        emit(f"memref.store {v}, %z[{t}] : memref<?xf64>")
+        return [v] + ring[:-1]
+
+    def backward(ring, x, l, t):
+        num, v = fresh("num"), fresh("v")
+        emit(f"{num} = arith.subf {x}, {ring[0]} : f64")
+        emit(f"{v} = arith.divf {num}, {l[0]} : f64")
+        emit(f"memref.store {v}, %z[{t}] : memref<?xf64>")
+        out = []
+        for d in range(1, p + 1):
+            s = fresh("n")
+            emit(f"{s} = math.fma {l[d]}, {v}, {ring[d] if d < p else '%zero'} : f64")
+            out.append(s)
+        return out
+
+    def sweep(row_of, buf, solve):
+        t = [copy_at(row_of(f"%cj{j}")) for j in range(D)]
+        tn = [copy_at(row_of(f"%cj{D + j}")) for j in range(D)]
+        x = [value(buf, t[j]) for j in range(D)]
+        l = [L_row(row_of(f"%cj{j}")) for j in range(D)]
+        ring = ["%zero"] * p
+        init = ring + t + tn + x + [v for row in l for v in row]
+        types = ["f64"] * p + ["index"] * (2 * D) + ["f64"] * (D + D * n)
+        args = [fresh("a") for _ in init]
+        iv, res = fresh("r"), fresh("res")
+        emit(f"{res}:{len(init)} = scf.for {iv} = %c0 to %mfull step %cj{D} iter_args(" +
+             ", ".join(f"{a} = {b}" for a, b in zip(args, init)) + f") -> ({', '.join(types)}) {{")
+        k = 0
+        ring, k = args[k:k + p], k + p
+        t, k = args[k:k + D], k + D
+        tn, k = args[k:k + D], k + D
+        x, k = args[k:k + D], k + D
+        l = [args[k + j * n:k + (j + 1) * n] for j in range(D)]
+        for j in range(D):
+            r = iv if j == 0 else index("addi", iv, f"%cj{j}")
+            ring = solve(ring, x[j], l[j], t[j])
+            t[j] = tn[j]
+            x[j] = value(buf, t[j])
+            l[j] = L_row(row_of(index("addi", r, f"%cj{D}")))
+            tn[j] = copy_at(row_of(index("addi", r, f"%cj{2 * D}")))
+        out = ring + t + tn + x + [v for row in l for v in row]
+        emit(f"  scf.yield {', '.join(out)} : {', '.join(types)}")
+        emit("}")
+        got = [f"{res}#{i}" for i in range(len(init))]
+        k = 0
+        ring, k = got[k:k + p], k + p
+        t, k = got[k:k + D], k + 2 * D
+        x, k = got[k:k + D], k + D
+        l = [got[k + j * n:k + (j + 1) * n] for j in range(D)]
+        f64s = ", ".join(["f64"] * p)
+        for j in range(D - 1):   # rest = m % D < D
+            more, tail = fresh("more"), fresh("tail")
+            emit(f"{more} = arith.cmpi ult, %cj{j}, %rest : index")
+            emit(f"{tail}:{p} = scf.if {more} -> ({f64s}) {{")
+            new = solve(ring, x[j], l[j], t[j])
+            emit(f"  scf.yield {', '.join(new)} : {f64s}")
+            emit("} else {")
+            emit(f"  scf.yield {', '.join(ring)} : {f64s}")
+            emit("}")
+            ring = [f"{tail}#{i}" for i in range(p)]
+
+    sweep(up, "s", forward)
+    sweep(down, "z", backward)
+    return "\n".join(
+        [f"func.func @lines_solve_ahead{D}_p{p}(%L: memref<?xf64>, %copy: memref<?xi64>, %len: memref<?xi32>, "
+         "%warp_off: memref<?xi64>, %s: memref<?xf64>, %z: memref<?xf64>) attributes {mir.kernel, mir.noalias} {",
+         "  %c0 = arith.constant 0 : index", "  %c1 = arith.constant 1 : index",
+         "  %c32 = arith.constant 32 : index", f"  %crow = arith.constant {n * 32} : index",
+         "  %zero = arith.constant 0.0 : f64"] +
+        [f"  %cj{j} = arith.constant {j} : index" for j in range(2, 2 * D + 1)] +
+        [f"  %c32x{d} = arith.constant {32 * d} : index" for d in range(1, p + 1)] +
+        ["  %cj0 = arith.constant 0 : index", "  %cj1 = arith.constant 1 : index",
+         "  %nb = memref.dim %len, %c0 : memref<?xi32>",
+         "  scf.parallel (%q) = (%c0) to (%nb) step (%c1) {",
+         "    %mi = memref.load %len[%q] : memref<?xi32>", "    %m = arith.index_cast %mi : i32 to index",
+         "    %some = arith.cmpi ne, %m, %c0 : index",
+         "    scf.if %some {",
+         "      %last = arith.subi %m, %c1 : index",
+         f"      %rest = arith.remui %m, %cj{D} : index", "      %mfull = arith.subi %m, %rest : index",
+         "      %wq = arith.divui %q, %c32 : index", "      %lane = arith.remui %q, %c32 : index",
+         "      %bi = memref.load %warp_off[%wq] : memref<?xi64>",
+         "      %base = arith.index_cast %bi : i64 to index",
+         "      %b32 = arith.muli %base, %c32 : index", "      %cb0 = arith.addi %b32, %lane : index",
+         "      %brow = arith.muli %base, %crow : index", "      %lb0 = arith.addi %brow, %lane : index"] +
+        lines +
+        ["    }", "    scf.reduce",
+         "  } {mir.elements, mir.lanes_per_element = 1 : i64, mir.warps_per_block = 4 : i64}",
+         "  return", "}", ""])
+
+
+LINES_AHEAD = (2, 4, 8)
+
+
 def emit_lines(p=3):
     """The per-iteration kernels of the node-line smoother at degree p (NodeLines::step):
-    lines_residual0 / lines_residual, lines_update_first0 / first / next, lines_solve."""
+    lines_residual0 / lines_residual, lines_update_first0 / first / next, lines_solve and
+    lines_solve_ahead{2,4,8}."""
     return "".join([_lines_residual(p, False), _lines_residual(p, True)] +
-                   [_lines_update(p, k) for k in ("first0", "first", "next")] + [_lines_solve(p)])
+                   [_lines_update(p, k) for k in ("first0", "first", "next")] + [_lines_solve(p)] +
+                   [_lines_solve_ahead(p, D) for D in LINES_AHEAD])
