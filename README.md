@@ -1,13 +1,22 @@
 [![License](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause) [![Documentation](https://readthedocs.org/projects/mesh-adaptive-refinement-for-supercomputing-mars/badge/?version=latest)](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/?badge=latest)
 
-# M.A.R.S
+<table>
+<tr>
+<td>
 
-<img src="docs/assets/logo/mars-planet.png" align="right" width="140" alt="MARS logo: an adaptive octree planet">
+# M.A.R.S
 
 **Mesh Adaptive Refinement for Supercomputing**<br>
 *GPU-native adaptive meshes, finite-element assembly and compiler-generated high-order operators.*
 
 **[Read the Full Documentation](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/)**
+
+</td>
+<td width="170" align="center">
+<img src="docs/assets/logo/mars-planet.png" width="150" alt="MARS logo: an adaptive octree planet">
+</td>
+</tr>
+</table>
 
 MARS is an open-source, GPU-native mesh and assembly library for finite-element codes on 3D tetrahedral
 and hexahedral meshes, running on NVIDIA and AMD GPUs. It provides the distributed mesh and the
