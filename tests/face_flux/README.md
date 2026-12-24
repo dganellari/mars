@@ -87,6 +87,12 @@ Without the bracket (scale 0, the default) the tets' pressure decouples node by 
 57 % short at 8 cells (step 1/32) and 77 % at 16 (1/64). With it, at 16 cells, Tet4 is 3.0 % short at a
 step of 1/32 and 6.1 % at 1/64; Hex8 0.4 % and 0.5 %.
 
+`faceFluxRcSmoothMode` 1 and 2 leave the walls' pressure gradient out of the bracket (here they agree).
+With mode 1, at 16 cells, Tet4 is 1.6 % short at a step of 1/32, 5.4 % at 1/64 and 10.9 % at 1/128. The
+product `faceFluxRcScale · dt` sets it: twice the scale at 1/64 gives the flow rate of 1/32 to 5 digits.
+Four times at 1/128 diverges, so the scale cannot make up for any step. Hex8 is within 0.4 % at 1/64 and
+1/128.
+
 **The first step** starts from `u = (1, a (x - x0), 0)`, where `u · ∇v = a`: v must fall at the rate a
 over the step, away from the boundary. Without `initFaceFluxFromVelocity` it does not change, which is
 the control.
