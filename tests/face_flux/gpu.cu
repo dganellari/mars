@@ -19,9 +19,30 @@
 //            net interior flux out of the inlet plane's control volumes, and into the outlet
 //            plane's) and on the solved velocity at the eligible outlets (u . A_b) all equal Uinf
 //            times the inlet's area;
+//   duct_{tet,hex}
+//            a square duct driven by the pressure between two openings, with the convection on the
+//            stored flux, run to steady state at 8 and 16 cells across: its flow rate against the exact
+//            series (White). faceFluxBackflowBeta = 0 keeps the momentum entering upstream and converges;
+//            1 (the default, for outlets) drops it and stays short at both meshes. With the Rhie-Chow
+//            bracket (faceFluxRcScale 1): without it the tets' pressure decouples node by node;
+//   duct_beta_node
+//            the duct with a beta per node, 0 upstream and 1 downstream (where nothing enters), against
+//            beta 0 everywhere: the same flow rate;
+//   first_step_{tet,hex}
+//            the first step's convection from a nonzero initial velocity: u = (1, a (x - x0), 0) has
+//            u . grad v = a, so v falls at the rate a. With initFaceFluxFromVelocity it does; without
+//            (F = 0, as setup leaves it) the first step convects nothing;
+//   cavity_{tet,hex}
+//            the Rhie-Chow bracket at prescribed velocities (faceFluxRcSmoothMode): a closed cavity at
+//            rest, its lid too, with a linear pressure nothing balances. The exact answer is one
+//            constant pressure. Without the walls' gradient in the smooth half (modes 1 and 2) F* is
+//            -dt/rho grad p . A on every face, the walls' included, and one step removes the pressure to
+//            the solve's tolerance; mode 0 leaves part of it;
+//   the modes of the shared projection step (duct_forward, velocity_sweep, ...): see README.md;
 //   failed   a deliberately failed pressure solve returns -2, and the convergence check rejects it;
-//   reject   K with the legacy gradient, CG, MARS_HYPRE_USE_DDT, and no outlet without a pin:
-//            std::invalid_argument on every rank, nothing changed.
+//   reject   K with the legacy gradient, CG, MARS_HYPRE_USE_DDT, the face-flux convection without
+//            implicit advection, a beta per node of the wrong size or missing on one rank, and no
+//            outlet without a pin: std::invalid_argument on every rank, nothing changed.
 
 using Key  = uint64_t;
 using Real = double;
@@ -46,14 +67,15 @@ void upload(const std::vector<T>& h, cstone::DeviceVector<T>& d)
     if (!h.empty()) cudaCheckCall(cudaMemcpy(d.data(), h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
 }
 
-// The box [x0, x0 + 1] x [y0, y0 + ly] x [z0, z0 + lz] of cells^3 cubes: five tets each (the
+// The box [x0, x0 + 1] x [y0, y0 + ly] x [z0, z0 + lz] of cells^3 bricks: five tets each (the
 // tests/outlet_pressure pattern) or one hex with warped interior nodes; elements dealt round-robin.
 struct Box
 {
-    static constexpr double x0 = 0.123456789, y0 = .234567891, z0 = .345678912, ly = .7, lz = .6;
+    static constexpr double x0 = 0.123456789, y0 = .234567891, z0 = .345678912;
     int cells;
+    double ly, lz;
     bool square = false;
-    explicit Box(int cells_) : cells(cells_) {}
+    explicit Box(int cells_, double ly_ = .7, double lz_ = .6) : cells(cells_), ly(ly_), lz(lz_) {}
     std::array<double, 3> point(int x, int y, int z, bool warp) const
     {
         const bool interior = warp && !square && x > 0 && x < cells && y > 0 && y < cells && z > 0 && z < cells;
@@ -139,33 +161,35 @@ std::unique_ptr<mars::ElementDomain<Tag, Real, Key, cstone::execution::Gpu>> mak
 }
 
 // Boundaries, and the openings' outward area per node (owner-complete): the rectangular dual of the
-// face grid, a quarter cell per adjacent cell, so each opening's areas sum to its area.
+// face grid, a quarter cell per adjacent cell, so each opening's areas sum to its area. The plane x0
+// is the inlet, or with pressure_driven a second pressure opening.
 template<class Stepper, class Domain>
-void openings(Stepper& s, const Domain& domain, const Box& box, bool outlet_area, bool slip_z = false)
+void openings(Stepper& s, const Domain& domain, const Box& box, bool outlet_area, bool slip_z = false,
+              bool pressure_driven = false)
 {
     // The domain rebuilds node coordinates from the SFC keys (quantized to ~1e-6): planes within 1e-5.
     const auto x = host(domain.getNodeX());
     const auto y = host(domain.getNodeY());
     const auto z = host(domain.getNodeZ());
-    const double hy = Box::ly / box.cells, hz = Box::lz / box.cells, x1 = Box::x0 + 1;
+    const double hy = box.ly / box.cells, hz = box.lz / box.cells, x1 = Box::x0 + 1;
     std::vector<double> ax(x.size(), 0), zero(x.size(), 0), bx(x.size(), 0);
     for (size_t i = 0; i < x.size(); ++i)
     {
         const int j = int(std::lround((y[i] - Box::y0) / hy)), k = int(std::lround((z[i] - Box::z0) / hz));
         const double w = (j == 0 || j == box.cells ? .5 : 1.) * (k == 0 || k == box.cells ? .5 : 1.) * hy * hz;
-        const bool z_plane = std::abs(z[i] - Box::z0) < 1e-5 || std::abs(z[i] - (Box::z0 + Box::lz)) < 1e-5;
+        const bool z_plane = std::abs(z[i] - Box::z0) < 1e-5 || std::abs(z[i] - (Box::z0 + box.lz)) < 1e-5;
         if (slip_z && z_plane) s.slipNodes[2].push_back(int(i));
         if (std::abs(x[i] - Box::x0) < 1e-5)
         {
-            s.inletNodes.push_back(int(i));
-            ax[i] = -w;
+            (pressure_driven ? s.outletNodes : s.inletNodes).push_back(int(i));
+            (pressure_driven ? bx : ax)[i] = -w;
         }
         else if (std::abs(x[i] - x1) < 1e-5)
         {
             s.outletNodes.push_back(int(i));
             bx[i] = outlet_area ? w : 0;
         }
-        else if (std::abs(y[i] - Box::y0) < 1e-5 || std::abs(y[i] - (Box::y0 + Box::ly)) < 1e-5 ||
+        else if (std::abs(y[i] - Box::y0) < 1e-5 || std::abs(y[i] - (Box::y0 + box.ly)) < 1e-5 ||
                  (!slip_z && z_plane))
             s.wallNodes.push_back(int(i));
     }
@@ -185,17 +209,28 @@ bool pressure_solve_succeeded(const Stepper& s)
     return s.lastPressureIters >= 0 && s.lastPressureIters < s.maxIter;
 }
 
+// What a flow with the convection on the stored flux sets beyond the conservation boxes.
+struct Regime
+{
+    bool convection    = false;  // implicit advection on the stored flux
+    double beta        = 1;      // faceFluxBackflowBeta
+    double pressure    = 0;      // not 0: no inlet, this pressure at the plane x0 and 0 at x1
+    double nu = .01, dt = .001;
+};
+
 template<class Tag>
 struct Case
 {
     using Domain  = mars::ElementDomain<Tag, Real, Key, cstone::execution::Gpu>;
     using Stepper = NSStepper<Key, Real, Tag>;
-    Box box{6};
+    Box box;
     std::unique_ptr<Domain> domain;
     std::unique_ptr<Stepper> s;
     using Flow = mars::fem::ProjectionFlow<Stepper, Real>;
     std::unique_ptr<Flow> flow;
-    Case(int rank, int ranks, PressureSolveKind solve, bool source, bool outlet_area = true)
+    Case(int rank, int ranks, PressureSolveKind solve, bool source, bool outlet_area = true, Box box_ = Box(6),
+         Regime regime = Regime())
+        : box(box_)
     {
         domain               = make_domain<Tag>(box, rank, ranks);
         s                    = std::make_unique<Stepper>(*domain, SolverKind::Hypre, 256, 2000, 1e-10, rank, ranks);
@@ -209,8 +244,48 @@ struct Case
         s->useDirichletLift  = true;
         s->useOpeningFluxSource = source;
         s->useFaceFlux       = true;
-        openings(*s, *domain, box, outlet_area);
-        flow = std::make_unique<Flow>(*s, .001, .01, 1., CvfemKernelVariant::Tensor);
+        s->implicitAdvection    = regime.convection;
+        s->faceFluxConvection   = regime.convection;
+        s->faceFluxBackflowBeta = regime.beta;
+        openings(*s, *domain, box, outlet_area, /*slip_z=*/false, regime.pressure != 0);
+        flow = std::make_unique<Flow>(*s, regime.dt, regime.nu, 1., CvfemKernelVariant::Tensor);
+        if (regime.pressure != 0) prescribe_pressure(regime.pressure);
+    }
+    // The openings' pressures: p at the plane x0, 0 at x1.
+    void prescribe_pressure(double p)
+    {
+        const auto own  = host(s->ownershipMap());
+        const auto n2d  = host(s->d_node_to_dof);
+        const auto mask = host(s->d_isPressureBdryDof);
+        const auto x    = host(domain->getNodeX());
+        std::vector<double> target(s->numOwnedDofs, 0);
+        for (size_t i = 0; i < x.size(); ++i)
+        {
+            const int d = n2d[i];
+            if (own[i] == 1 && d >= 0 && d < s->numOwnedDofs && mask[d] && std::abs(x[i] - Box::x0) < 1e-5) target[d] = p;
+        }
+        upload(target, s->d_pPhiTargetDof);
+        s->outletPressureLift = true;
+    }
+    // The flow through the pressure openings (u . A_b at the eligible outlets): in at x0, out at x1.
+    std::array<double, 2> duct_fluxes() const
+    {
+        const auto own = host(s->ownershipMap());
+        const auto out = host(s->d_faceFluxOutlet);
+        const auto u   = host(s->d_u);
+        const auto ox  = host(s->d_outletAreaVecX);
+        const auto x   = host(domain->getNodeX());
+        std::array<double, 2> q{0, 0};
+        for (size_t i = 0; i < u.size(); ++i)
+        {
+            if (own[i] != 1 || !out[i]) continue;
+            if (std::abs(x[i] - Box::x0) < 1e-5)
+                q[0] -= u[i] * ox[i];
+            else
+                q[1] += u[i] * ox[i];
+        }
+        MPI_Allreduce(MPI_IN_PLACE, q.data(), 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        return q;
     }
     // The openings' fluxes over all ranks: the inlet (u . A_in at the owned inlet nodes) and the
     // eligible outlets (u . A_b).
@@ -477,7 +552,7 @@ void check_conservation(int rank, int ranks, PressureSolveKind solve, bool sourc
 {
     Case<Tag> c(rank, ranks, solve, source);
     c.flow->startFromFields();
-    const double inflow = 1. * Box::ly * Box::lz;  // Uinf times the inlet's area
+    const double inflow = 1. * c.box.ly * c.box.lz;  // Uinf times the inlet's area
     for (int step = 0; step < 4; ++step)
     {
         require(c.flow->step(), "Flow step failed");
@@ -562,7 +637,7 @@ void check_velocity_sweep(int rank, int ranks)
         bool normal_zero = true;
         for (size_t i = 0; i < slip.size(); ++i)
             if (slip[i] && w[i] != 0.) normal_zero = false;
-        require(normal_zero && shared.lastFaceFluxDivMax < 1e-7 * Box::ly * Box::lz,
+        require(normal_zero && shared.lastFaceFluxDivMax < 1e-7 * box.ly * box.lz,
                 "Velocity setup reuse broke slip or flux balance");
     }
 
@@ -578,6 +653,213 @@ void check_velocity_sweep(int rank, int ranks)
     require(sweep.solver && sweep.solver->get_setup_count() == 1 &&
             sweep.solver->getLastSolutionMax() == 0. && sweep.solver->getLastFinalResidual() == 0.,
             "Expected one setup and an exact zero solution and residual");
+}
+
+// The exact flow rate through a square duct of side 1 at pressure gradient G (White, Viscous Fluid Flow,
+// 3rd ed., eq. 3-49 with a = b = 1/2): 0.0351443 G / mu.
+double duct_flow_rate(double G, double mu)
+{
+    double sum = 0;
+    for (int i = 1; i < 200; i += 2) sum += std::tanh(i * M_PI / 2) / std::pow(double(i), 5);
+    return G / (12 * mu) * (1 - 192 / std::pow(M_PI, 5) * sum);
+}
+
+// The duct 1 x 1 x 1 from rest to t = 4, sixteen decay times 1 / (2 pi^2 nu): the flow rate over the
+// exact one, less 1. Mean velocity 1, Re 5. The same time step on every mesh: the bracket is
+// proportional to it, and so is the tets' steady state's coupling (README).
+// beta_per_node: beta at the plane x0 and 1 elsewhere, per node, over a scalar beta of 1.
+template<class Tag>
+double duct_error(int rank, int ranks, int cells, double beta, bool beta_per_node = false)
+{
+    Regime regime;
+    regime.convection = true;
+    regime.beta       = beta_per_node ? 1 : beta;
+    regime.nu         = .2;
+    regime.dt         = 1. / 32;
+    regime.pressure   = regime.nu / duct_flow_rate(1, 1);
+    Case<Tag> c(rank, ranks, PressureSolveKind::DDT, true, true, Box(cells, 1, 1), regime);
+    c.s->faceFluxRcScale = 1;
+    if (beta_per_node)
+    {
+        const auto x = host(c.domain->getNodeX());
+        std::vector<double> b(x.size(), 1);
+        for (size_t i = 0; i < x.size(); ++i)
+            if (std::abs(x[i] - Box::x0) < 1e-5) b[i] = beta;
+        upload(b, c.s->d_faceFluxBackflowBetaNode);
+    }
+    const double exact = duct_flow_rate(regime.pressure, regime.nu);
+    const int steps    = 128;
+    double before      = 0;
+    for (int step = 0; step < steps; ++step)
+    {
+        if (step == steps - 1) before = c.duct_fluxes()[1];
+        runNsStep(*c.s, regime.dt, regime.nu, 1.);
+        require(pressure_solve_succeeded(*c.s), "The pressure solve did not converge");
+    }
+    const auto q       = c.duct_fluxes();
+    const auto plane   = c.plane_fluxes();
+    const double error = q[1] / exact - 1;
+    if (rank == 0)
+        std::cout << std::scientific << "duct: " << cells << " cells, beta " << beta << ": Q in " << q[0] << ", out "
+                  << q[1] << " (u . A_b), " << plane[0] << ", " << plane[1] << " (face flux); exact " << exact
+                  << "; error " << error << "; last step's change " << std::abs(q[1] - before) / exact
+                  << std::defaultfloat << "\n";
+    require(std::abs(q[1] - before) <= 1e-5 * exact, "The duct flow is not steady");
+    require(std::abs(q[0] - q[1]) <= 1e-6 * exact, "The duct's inflow and outflow differ");
+    require(std::abs(plane[0] - q[0]) <= 1e-6 * exact && std::abs(plane[1] - q[1]) <= 1e-6 * exact,
+            "The face flux and the openings' velocity carry different flow rates");
+    return error;
+}
+
+// Measured at beta 0, 8 and 16 cells: Hex8 -2.1 % and -0.4 %, Tet4 -5.0 % and -3.0 %; at beta 1 -21 to
+// -23 % on both.
+template<class Tag>
+void check_steady_duct(int rank, int ranks)
+{
+    constexpr bool hex = std::is_same_v<Tag, mars::HexTag>;
+    const double coarse = duct_error<Tag>(rank, ranks, 8, 0), fine = duct_error<Tag>(rank, ranks, 16, 0);
+    const double order = std::log2(std::abs(coarse) / std::abs(fine));
+    if (rank == 0) std::cout << "duct: observed order of the flow rate, beta 0: " << order << "\n";
+    require(std::abs(fine) <= (hex ? .01 : .04), "The duct's flow rate is off the exact one");
+    require(order >= (hex ? 1.5 : .5), "The duct's flow rate does not converge to the exact one");
+    // The control: with the entering momentum dropped the flow rate is short, and refining does not help.
+    const double dropped8 = duct_error<Tag>(rank, ranks, 8, 1), dropped16 = duct_error<Tag>(rank, ranks, 16, 1);
+    require(dropped8 < -.15 && dropped16 < -.15, "Dropping the entering momentum (beta 1) did not cost flow rate");
+}
+
+void check_duct_beta_node(int rank, int ranks)
+{
+    const double scalar = duct_error<mars::HexTag>(rank, ranks, 8, 0), node = duct_error<mars::HexTag>(rank, ranks, 8, 0, true);
+    if (rank == 0) std::cout << std::scientific << "duct: beta per node against the scalar: " << node - scalar << std::defaultfloat << "\n";
+    require(std::abs(node - scalar) <= 1e-7, "The beta per node does not reproduce the scalar one");
+}
+
+// v's rate of fall over the first step, over a, from u = (1, a (x - x0), 0): {min, max} over the owned
+// nodes two cells or more off the boundary, which one short step does not reach. Exact: 1.
+template<class Tag>
+std::array<double, 2> first_step_rate(int rank, int ranks, bool init)
+{
+    constexpr double a = .1;
+    Regime regime;
+    regime.convection = true;
+    regime.nu         = 1e-4;
+    Case<Tag> c(rank, ranks, PressureSolveKind::DDT, true, true, Box(6), regime);
+    auto& s        = *c.s;
+    const auto own = host(s.ownershipMap());
+    const auto x   = host(c.domain->getNodeX());
+    const auto y   = host(c.domain->getNodeY());
+    const auto z   = host(c.domain->getNodeZ());
+    // The owned values only: initFaceFluxFromVelocity refreshes the ghosts.
+    std::vector<double> u(x.size(), 0), v(x.size(), 0), w(x.size(), 0);
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        if (own[i] != 1) continue;
+        u[i] = 1;
+        v[i] = a * (x[i] - Box::x0);
+    }
+    upload(u, s.d_u);
+    upload(v, s.d_v);
+    upload(w, s.d_w);
+    if (init)
+    {
+        initFaceFluxFromVelocity(s);
+        const auto plane    = c.plane_fluxes();
+        const double inflow = c.box.ly * c.box.lz;
+        require(std::abs(plane[0] - inflow) <= 1e-2 * inflow && std::abs(plane[1] - inflow) <= 1e-2 * inflow,
+                "The initial face flux does not carry the initial velocity");
+    }
+    runNsStep(s, regime.dt, regime.nu, 1.);
+    require(pressure_solve_succeeded(s), "The pressure solve did not converge");
+    const auto after = host(s.d_vStarStar);  // before the projection
+    const double off = 1.7 / c.box.cells;    // two cells, less the interior nodes' warp
+    std::array<double, 2> rate{1e300, -1e300};
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        const double X = x[i] - Box::x0, Y = (y[i] - Box::y0) / c.box.ly, Z = (z[i] - Box::z0) / c.box.lz;
+        if (own[i] != 1 || std::min({X, 1 - X, Y, 1 - Y, Z, 1 - Z}) < off) continue;
+        const double r = (v[i] - after[i]) / (regime.dt * a);
+        rate           = {std::min(rate[0], r), std::max(rate[1], r)};
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &rate[0], 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &rate[1], 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    if (rank == 0)
+        std::cout << "first step, " << (init ? "with" : "without") << " initFaceFluxFromVelocity: -dv/dt / a in ["
+                  << rate[0] << ", " << rate[1] << "], exact 1\n";
+    return rate;
+}
+
+template<class Tag>
+void check_first_step(int rank, int ranks)
+{
+    const auto with = first_step_rate<Tag>(rank, ranks, true);
+    require(with[0] > .9 && with[1] < 1.1, "The first step does not convect the initial velocity");
+    const auto without = first_step_rate<Tag>(rank, ranks, false);
+    require(std::abs(without[0]) < .01 && std::abs(without[1]) < .01,
+            "The control convects without an initial face flux");
+}
+
+// One step of the cavity at rest from p = x + y / 2 - z, on every rank: what is left of the pressure's
+// range. Checks the mask of the prescribed velocities on every local node, ghosts included.
+template<class Tag>
+double cavity_pressure_left(int rank, int ranks, int smooth_mode)
+{
+    using Stepper = NSStepper<Key, Real, Tag>;
+    const Box box(6);
+    auto domain         = make_domain<Tag>(box, rank, ranks);
+    Stepper s(*domain, SolverKind::Hypre, 256, 2000, 1e-12, rank, ranks);
+    s.bcKind            = Stepper::BCKind::Cavity;
+    s.lidU              = 0;
+    s.pressureSolve     = PressureSolveKind::DDT;
+    s.useLegacyGradient = false;
+    s.useFaceFlux       = true;
+    s.faceFluxRcScale   = 1;
+    s.faceFluxRcSmoothMode = smooth_mode;
+    // Next to no viscosity: u** is then -dt/rho grad p at the free nodes, which the bracket takes out.
+    const double nu = 1e-10, dt = .001;
+    setupNSStepper(s, nu, dt, CvfemKernelVariant::Tensor);
+
+    const auto x = host(domain->getNodeX());
+    const auto y = host(domain->getNodeY());
+    const auto z = host(domain->getNodeZ());
+    const auto fixed = host(s.d_isBdryNode);  // built for modes 1 and 2 only
+    require(smooth_mode == 0 || fixed.size() == x.size(), "The cavity has no mask of its prescribed velocities");
+    bool same = true;
+    std::vector<double> p(x.size());
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        const double X = x[i] - Box::x0, Y = y[i] - Box::y0, Z = z[i] - Box::z0;
+        const bool wall = std::min({X, 1 - X, Y, box.ly - Y, Z, box.lz - Z}) < 1e-5;
+        same            = same && (smooth_mode == 0 || wall == (fixed[i] != 0));
+        p[i]            = X + Y / 2 - Z;
+    }
+    require(same, "The mask of the prescribed velocities is not the cavity's walls");
+    upload(p, s.d_p);
+    runNsStep(s, dt, nu, 1.);
+    require(pressure_solve_succeeded(s), "The pressure solve did not converge");
+
+    const auto own = host(s.ownershipMap());
+    const auto q   = host(s.d_p);
+    std::array<double, 4> range{1e300, 1e300, 1e300, 1e300};  // min p, min -p, before and after
+    for (size_t i = 0; i < q.size(); ++i)
+    {
+        if (own[i] != 1) continue;
+        range = {std::min(range[0], p[i]), std::min(range[1], -p[i]), std::min(range[2], q[i]), std::min(range[3], -q[i])};
+    }
+    MPI_Allreduce(MPI_IN_PLACE, range.data(), 4, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    const double left = (range[2] + range[3]) / (range[0] + range[1]);
+    if (rank == 0)
+        std::cout << std::scientific << "cavity: smooth mode " << smooth_mode << ": pressure range left after one step "
+                  << left << std::defaultfloat << "\n";
+    return left;
+}
+
+template<class Tag>
+void check_cavity(int rank, int ranks)
+{
+    require(cavity_pressure_left<Tag>(rank, ranks, 1) <= 1e-6, "Mode 1 keeps a pressure gradient at the cavity's walls");
+    require(cavity_pressure_left<Tag>(rank, ranks, 2) <= 1e-6, "Mode 2 keeps a pressure gradient at the cavity's walls");
+    // The control: with the walls' gradient in the bracket the pressure survives.
+    require(cavity_pressure_left<Tag>(rank, ranks, 0) >= 1e-2, "Mode 0 does not show the walls' gradient");
 }
 
 void rejected_without_mutation(NSStepper<Key, Real, mars::TetTag>& s)
@@ -638,6 +920,12 @@ void check_rejections(int rank, int ranks)
         if (inject) s.d_faceFluxBackflowBetaNode.resize(s.nodeCount + 1);
         rejected_without_mutation(s);
         s.d_faceFluxBackflowBetaNode.resize(0);
+        if (ranks > 1)  // set on the other ranks, missing on this one
+        {
+            s.d_faceFluxBackflowBetaNode.resize(inject ? 0 : s.nodeCount);
+            rejected_without_mutation(s);
+            s.d_faceFluxBackflowBetaNode.resize(0);
+        }
         const bool implicit = s.implicitAdvection;
         if (inject)
         {
@@ -860,6 +1148,20 @@ int main(int argc, char** argv)
             check_duct(rank, ranks, mode == "duct_reverse" ? -1. : 1.);
         else if (mode == "velocity_sweep")
             check_velocity_sweep(rank, ranks);
+        else if (mode == "duct_tet")
+            check_steady_duct<mars::TetTag>(rank, ranks);
+        else if (mode == "duct_hex")
+            check_steady_duct<mars::HexTag>(rank, ranks);
+        else if (mode == "duct_beta_node")
+            check_duct_beta_node(rank, ranks);
+        else if (mode == "first_step_tet")
+            check_first_step<mars::TetTag>(rank, ranks);
+        else if (mode == "first_step_hex")
+            check_first_step<mars::HexTag>(rank, ranks);
+        else if (mode == "cavity_tet")
+            check_cavity<mars::TetTag>(rank, ranks);
+        else if (mode == "cavity_hex")
+            check_cavity<mars::HexTag>(rank, ranks);
         else if (mode == "failed")
             check_failed_solve(rank, ranks);
         else if (mode == "tet_graph" || mode == "tet_graph_diag")
