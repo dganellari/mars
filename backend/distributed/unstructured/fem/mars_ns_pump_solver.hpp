@@ -6364,8 +6364,12 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
     // line ~3429-3460 (d_isPressureBdryNode). Re-uses the generic
     // buildPressureBdryNodeMaskKernel: it takes any per-DOF mask + optional
     // pin and writes the per-NODE result.
+    // The cavity needs it for the face flux only (the Rhie-Chow bracket's smooth half without the fixed
+    // velocity components, faceFluxRcSmoothMode 1 and 2): its lid and walls are prescribed too. Its
+    // columns stay uncleared below, and a cavity without the face flux has no mask, as before.
     if (s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Channel
-        || s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Pump)
+        || s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Pump
+        || (s.bcKind == NSStepper<KeyType, RealType, ElementTag>::BCKind::Cavity && s.useFaceFlux))
     {
         s.d_isBdryNode.resize(s.nodeCount);
         thrust::fill(thrust::device_pointer_cast(s.d_isBdryNode.data()),

@@ -47,7 +47,7 @@ ctest --test-dir build-face-flux --output-on-failure
 Use a CUDA or HIP installation of this candidate with Hypre enabled. Configure the `MPIEXEC_*`
 CMake variables for the system's launcher.
 
-The 45 tests run fifteen modes at 1, 2 and 4 ranks. The boxes are 6³ bricks (8³ and 16³ for the
+The 51 tests run seventeen modes at 1, 2 and 4 ranks. The boxes are 6³ bricks (8³ and 16³ for the
 duct): five Tet4 each, or one Hex8 with warped interior nodes. Each has inflow at x0, a do-nothing outlet at x1 and no-slip
 walls, with the openings' areas given per node as the rectangular dual of the face grid.
 
@@ -58,6 +58,7 @@ walls, with the openings' areas given per node as the rectangular dual of the fa
 | `duct_{tet,hex}` | a square duct driven by the pressure between two openings, against the exact flow rate |
 | `duct_beta_node` | the duct with a beta per node, 0 upstream and 1 downstream: the flow rate of beta 0 everywhere |
 | `first_step_{tet,hex}` | the first step's convection from a nonzero initial velocity |
+| `cavity_{tet,hex}` | the Rhie-Chow bracket at prescribed velocities, `faceFluxRcSmoothMode` 0, 1 and 2, in a closed cavity |
 | `failed` | a deliberately failed pressure solve (one GMRES iteration, an unreachable acceptance residual) returns -2, and the convergence check rejects it |
 | `reject` | K with the legacy gradient, CG, `MARS_HYPRE_USE_DDT`, the face-flux convection without implicit advection, a beta per node one short or missing, each set on one rank only; and no outlet without a pin |
 
@@ -82,3 +83,10 @@ duct, `Q = 0.0351443 G / μ`:
 **The first step** starts from `u = (1, a (x - x0), 0)`, where `u · ∇v = a`: v must fall at the rate a
 over the step, away from the boundary. Without `initFaceFluxFromVelocity` it does not change, which is
 the control.
+
+**The cavity** is closed and at rest, lid included, and starts from a linear pressure that nothing
+balances: the exact answer is one constant pressure. The bracket's smooth half takes out the gradient
+that `u**` carries, and `u**` carries none at a wall. In modes 1 and 2, which leave the walls' gradient
+out, one step removes the pressure to 1e-6 of its range; mode 0 leaves more than 1e-2 of it, the control.
+The test also compares the mask of the prescribed velocities with the walls on every local node, ghosts
+included.

@@ -29,6 +29,12 @@
 //            the first step's convection from a nonzero initial velocity: u = (1, a (x - x0), 0) has
 //            u . grad v = a, so v falls at the rate a. With initFaceFluxFromVelocity it does; without
 //            (F = 0, as setup leaves it) the first step convects nothing;
+//   cavity_{tet,hex}
+//            the Rhie-Chow bracket at prescribed velocities (faceFluxRcSmoothMode): a closed cavity at
+//            rest, its lid too, with a linear pressure nothing balances. The exact answer is one
+//            constant pressure. Without the walls' gradient in the smooth half (modes 1 and 2) F* is
+//            -dt/rho grad p . A on every face, the walls' included, and one step removes the pressure to
+//            the solve's tolerance; mode 0 leaves part of it;
 //   failed   a deliberately failed pressure solve returns -2, and the convergence check rejects it;
 //   reject   K with the legacy gradient, CG, MARS_HYPRE_USE_DDT, the face-flux convection without
 //            implicit advection, a beta per node of the wrong size or missing on one rank, and no
@@ -481,6 +487,70 @@ void check_first_step(int rank, int ranks)
             "The control convects without an initial face flux");
 }
 
+// One step of the cavity at rest from p = x + y / 2 - z, on every rank: what is left of the pressure's
+// range. Checks the mask of the prescribed velocities on every local node, ghosts included.
+template<class Tag>
+double cavity_pressure_left(int rank, int ranks, int smooth_mode)
+{
+    using Stepper = NSStepper<Key, Real, Tag>;
+    const Box box(6);
+    auto domain         = make_domain<Tag>(box, rank, ranks);
+    Stepper s(*domain, SolverKind::Hypre, 256, 2000, 1e-12, rank, ranks);
+    s.bcKind            = Stepper::BCKind::Cavity;
+    s.lidU              = 0;
+    s.pressureSolve     = PressureSolveKind::DDT;
+    s.useLegacyGradient = false;
+    s.useFaceFlux       = true;
+    s.faceFluxRcScale   = 1;
+    s.faceFluxRcSmoothMode = smooth_mode;
+    // Next to no viscosity: u** is then -dt/rho grad p at the free nodes, which the bracket takes out.
+    const double nu = 1e-10, dt = .001;
+    setupNSStepper(s, nu, dt, CvfemKernelVariant::Tensor);
+
+    const auto x = host(domain->getNodeX());
+    const auto y = host(domain->getNodeY());
+    const auto z = host(domain->getNodeZ());
+    const auto fixed = host(s.d_isBdryNode);
+    require(fixed.size() == x.size(), "The cavity has no mask of its prescribed velocities");
+    bool same = true;
+    std::vector<double> p(x.size());
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        const double X = x[i] - Box::x0, Y = y[i] - Box::y0, Z = z[i] - Box::z0;
+        const bool wall = std::min({X, 1 - X, Y, box.ly - Y, Z, box.lz - Z}) < 1e-5;
+        same            = same && wall == (fixed[i] != 0);
+        p[i]            = X + Y / 2 - Z;
+    }
+    require(same, "The mask of the prescribed velocities is not the cavity's walls");
+    upload(p, s.d_p);
+    runNsStep(s, dt, nu, 1.);
+    require(pressure_solve_succeeded(s), "The pressure solve did not converge");
+
+    const auto own = host(s.ownershipMap());
+    const auto q   = host(s.d_p);
+    std::array<double, 4> range{1e300, 1e300, 1e300, 1e300};  // min p, min -p, before and after
+    for (size_t i = 0; i < q.size(); ++i)
+    {
+        if (own[i] != 1) continue;
+        range = {std::min(range[0], p[i]), std::min(range[1], -p[i]), std::min(range[2], q[i]), std::min(range[3], -q[i])};
+    }
+    MPI_Allreduce(MPI_IN_PLACE, range.data(), 4, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    const double left = (range[2] + range[3]) / (range[0] + range[1]);
+    if (rank == 0)
+        std::cout << std::scientific << "cavity: smooth mode " << smooth_mode << ": pressure range left after one step "
+                  << left << std::defaultfloat << "\n";
+    return left;
+}
+
+template<class Tag>
+void check_cavity(int rank, int ranks)
+{
+    require(cavity_pressure_left<Tag>(rank, ranks, 1) <= 1e-6, "Mode 1 keeps a pressure gradient at the cavity's walls");
+    require(cavity_pressure_left<Tag>(rank, ranks, 2) <= 1e-6, "Mode 2 keeps a pressure gradient at the cavity's walls");
+    // The control: with the walls' gradient in the bracket the pressure survives.
+    require(cavity_pressure_left<Tag>(rank, ranks, 0) >= 1e-2, "Mode 0 does not show the walls' gradient");
+}
+
 void rejected_without_mutation(NSStepper<Key, Real, mars::TetTag>& s)
 {
     const auto p = host(s.d_p);
@@ -604,6 +674,10 @@ int main(int argc, char** argv)
             check_first_step<mars::TetTag>(rank, ranks);
         else if (mode == "first_step_hex")
             check_first_step<mars::HexTag>(rank, ranks);
+        else if (mode == "cavity_tet")
+            check_cavity<mars::TetTag>(rank, ranks);
+        else if (mode == "cavity_hex")
+            check_cavity<mars::HexTag>(rank, ranks);
         else if (mode == "failed")
             check_failed_solve(rank, ranks);
         else if (mode == "reject")
