@@ -1375,10 +1375,13 @@ int CvfemSparsityBuilder<KeyType>::buildDDTSparsityTet(
     thrust::device_vector<int> d_rowPtrTemp(numDofs + 1);
     thrust::exclusive_scan(thrust::device, d_rowCounts.begin(), d_rowCounts.end(), d_rowPtrTemp.begin());
     int lastCount = 0, lastPtr = 0;
-    cudaMemcpy(&lastCount, thrust::raw_pointer_cast(d_rowCounts.data() + numDofs - 1),
-               sizeof(int), cudaMemcpyDeviceToHost);
-    cudaMemcpy(&lastPtr, thrust::raw_pointer_cast(d_rowPtrTemp.data() + numDofs - 1),
-               sizeof(int), cudaMemcpyDeviceToHost);
+    if (numDofs > 0)  // a rank may have none
+    {
+        cudaMemcpy(&lastCount, thrust::raw_pointer_cast(d_rowCounts.data() + numDofs - 1),
+                   sizeof(int), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&lastPtr, thrust::raw_pointer_cast(d_rowPtrTemp.data() + numDofs - 1),
+                   sizeof(int), cudaMemcpyDeviceToHost);
+    }
     int finalVal = lastPtr + lastCount;
     cudaMemcpy(thrust::raw_pointer_cast(d_rowPtrTemp.data() + numDofs), &finalVal,
                sizeof(int), cudaMemcpyHostToDevice);
@@ -1394,30 +1397,37 @@ int CvfemSparsityBuilder<KeyType>::buildDDTSparsityTet(
 
     // MARS_SETUP_MEM=1: a checksum of the CSR (nnz, sum over k of (k+1) colInd[k],
     // sum over rows of (r+1) rowPtr[r+1]), summed over the ranks, so the dense and
-    // the exact-size scratch can be compared bit for bit.
-    if (d_colInd != nullptr && std::getenv("MARS_SETUP_MEM") != nullptr)
+    // the exact-size scratch can be compared bit for bit. Every rank reduces in both
+    // passes: a rank without columns has a null d_colInd in the second one as well, and
+    // contributes zeros. Printed when any rank had columns to fill (the second pass).
+    if (std::getenv("MARS_SETUP_MEM") != nullptr)
     {
-        unsigned long long sums[3] = {(unsigned long long)nnz, 0ull, 0ull};
-        sums[1] = thrust::transform_reduce(
-            thrust::device, thrust::make_counting_iterator<size_t>(0), thrust::make_counting_iterator<size_t>(nnz),
-            [colInd = d_colInd] __device__(size_t k) -> unsigned long long { return (unsigned long long)(k + 1) * (unsigned long long)(unsigned)colInd[k]; },
-            0ull, thrust::plus<unsigned long long>());
-        sums[2] = thrust::transform_reduce(
-            thrust::device, thrust::make_counting_iterator<size_t>(0), thrust::make_counting_iterator<size_t>(numDofs),
-            [rowPtr = d_rowPtr] __device__(size_t r) -> unsigned long long { return (unsigned long long)(r + 1) * (unsigned long long)(unsigned)rowPtr[r + 1]; },
-            0ull, thrust::plus<unsigned long long>());
-        unsigned long long total[3] = {sums[0], sums[1], sums[2]};
+        unsigned long long sums[4] = {0ull, 0ull, 0ull, 0ull};
+        if (d_colInd != nullptr)
+        {
+            sums[0] = (unsigned long long)nnz;
+            sums[1] = thrust::transform_reduce(
+                thrust::device, thrust::make_counting_iterator<size_t>(0), thrust::make_counting_iterator<size_t>(nnz),
+                [colInd = d_colInd] __device__(size_t k) -> unsigned long long { return (unsigned long long)(k + 1) * (unsigned long long)(unsigned)colInd[k]; },
+                0ull, thrust::plus<unsigned long long>());
+            sums[2] = thrust::transform_reduce(
+                thrust::device, thrust::make_counting_iterator<size_t>(0), thrust::make_counting_iterator<size_t>(numDofs),
+                [rowPtr = d_rowPtr] __device__(size_t r) -> unsigned long long { return (unsigned long long)(r + 1) * (unsigned long long)(unsigned)rowPtr[r + 1]; },
+                0ull, thrust::plus<unsigned long long>());
+            sums[3] = 1ull;
+        }
+        unsigned long long total[4] = {sums[0], sums[1], sums[2], sums[3]};
         int rank = 0;
 #ifdef MARS_ENABLE_MPI
         int mpiInit = 0;
         MPI_Initialized(&mpiInit);
         if (mpiInit)
         {
-            MPI_Allreduce(sums, total, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Allreduce(sums, total, 4, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
             MPI_Comm_rank(MPI_COMM_WORLD, &rank);
         }
 #endif
-        if (rank == 0)
+        if (rank == 0 && total[3] > 0)
             std::cout << "  [tet-DDT-sparsity] " << (dense ? "dense" : "exact") << " scratch: nnz " << total[0]
                       << ", colInd checksum " << total[1] << ", rowPtr checksum " << total[2] << "\n" << std::flush;
     }
