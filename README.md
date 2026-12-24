@@ -1,18 +1,11 @@
-<p align="center">
-  <img src="docs/assets/logo/mars-planet.png" width="120" alt="MARS logo: an adaptive octree planet">
-</p>
+[![License](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause) [![Documentation](https://readthedocs.org/projects/mesh-adaptive-refinement-for-supercomputing-mars/badge/?version=latest)](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/?badge=latest)
 
-<h1 align="center">M.A.R.S</h1>
+# M.A.R.S
 
-<p align="center">
-  <b>Mesh Adaptive Refinement for Supercomputing</b><br>
-  <em>GPU-native adaptive meshes, finite-element assembly and compiler-generated high-order operators.</em>
-</p>
+<img src="docs/assets/logo/mars-planet.png" align="right" width="140" alt="MARS logo: an adaptive octree planet">
 
-<p align="center">
-  <a href="https://opensource.org/licenses/BSD-3-Clause"><img src="https://img.shields.io/badge/License-BSD%203--Clause-blue.svg" alt="License"></a>
-  <a href="https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/?badge=latest"><img src="https://readthedocs.org/projects/mesh-adaptive-refinement-for-supercomputing-mars/badge/?version=latest" alt="Documentation"></a>
-</p>
+**Mesh Adaptive Refinement for Supercomputing**<br>
+*GPU-native adaptive meshes, finite-element assembly and compiler-generated high-order operators.*
 
 **[Read the Full Documentation](https://mesh-adaptive-refinement-for-supercomputing-mars.readthedocs.io/en/latest/)**
 
