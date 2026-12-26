@@ -196,7 +196,7 @@ inline void buildDistributedDofsCore(HODofHandler&  dof,
                                     const uint8_t* d_scorner_ptr,
                                     const int*     d_eowner_ptr,    // per OWNED element
                                     int            myRank,
-                                    HoOwnershipDeviceData* keepOwn)
+                                    HoOwnershipDeviceData* keepOwn, bool mirrorOwner = true)
 {
     using namespace ho_gpu_detail;
 
@@ -439,8 +439,12 @@ inline void buildDistributedDofsCore(HODofHandler&  dof,
         thrust::copy(d_elemDof.begin(), d_elemDof.end(), dof.elemDof.begin());
     }
 
-    dof.dofOwner.resize(numDof);
-    thrust::copy(d_dofOwner.begin(), d_dofOwner.end(), dof.dofOwner.begin());
+    if (!keepOwn || mirrorOwner) {
+        dof.dofOwner.resize(numDof);
+        thrust::copy(d_dofOwner.begin(), d_dofOwner.end(), dof.dofOwner.begin());
+    } else {
+        dof.dofOwner.clear();
+    }
 
     // dofKey/dofShared/dofBoundary host members feed ONLY the host resolve + host halo build.
     // The device path (keepOwn) runs the resolve + buildDevice off the device columns moved
@@ -570,7 +574,7 @@ inline void buildDistributedDofs(HODofHandler&  dof,
                                       const uint8_t* d_sharedCorner,
                                       const int*     d_elemOwner,    // per OWNED element
                                       int            myRank,
-                                      HoOwnershipDeviceData* keepOwn = nullptr)
+                                      HoOwnershipDeviceData* keepOwn = nullptr, bool mirrorOwner = true)
 {
     thrust::device_vector<int> d_corners((size_t)nElem * 8);
     const int block = 256;
@@ -582,7 +586,7 @@ inline void buildDistributedDofs(HODofHandler&  dof,
             thrust::raw_pointer_cast(d_corners.data()), startElem, nElem);
     buildDistributedDofsCore(dof, thrust::raw_pointer_cast(d_corners.data()), nElem,
                             numCornerNodes, order, d_cornerGid, d_cornerOwner,
-                            d_sharedCorner, d_elemOwner, myRank, keepOwn);
+                            d_sharedCorner, d_elemOwner, myRank, keepOwn, mirrorOwner);
 }
 
 // ---------------------------------------------------------------------------

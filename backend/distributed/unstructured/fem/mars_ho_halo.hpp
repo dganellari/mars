@@ -28,9 +28,9 @@
 #include <cstdio>
 #include "backend/distributed/unstructured/fem/mars_ho_dof_handler.hpp"
 #include "backend/distributed/unstructured/fem/mars_hex_face_orientations.hpp"
-#include "backend/distributed/unstructured/utils/mars_gpu_reduce.hpp"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
+#include "backend/distributed/unstructured/utils/mars_gpu_reduce.hpp"
 #include <cstdint>
 #include <thrust/device_vector.h>
 #include <thrust/device_ptr.h>
@@ -214,6 +214,21 @@ inline void resolveHoDofOwnershipLocalHost(const std::vector<std::array<int,8>>&
     }
 }
 
+// A peer asked for DOF keys this rank does not hold. The send and receive counts of the
+// exchange would then disagree and MPI would fail later inside an apply, so stop here with
+// the cause. With the default SFC node ownership an owner may have no owned element at its
+// node, and the numbering registers corners only through owned elements.
+inline void hoHaloAbortOnMissedKeys(long misses)
+{
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    std::fprintf(stderr,
+                 "HoHalo (rank %d): %ld requested DOF keys are not held here; on several ranks the high-order "
+                 "numbering needs MARS_OWNERSHIP=vote\n",
+                 rank, misses);
+    MPI_Abort(MPI_COMM_WORLD, 1);
+}
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 // ALL-GPU resolveHoDofOwnershipHost: device-resident, point-to-point, CUDA-aware MPI.
 // Bit-identical result to the host resolveHoDofOwnershipHost above (MIN-RANK-AMONG-HOLDERS)
@@ -264,21 +279,6 @@ __device__ __forceinline__ uint64_t hoKeyHash(uint64_t k0, uint64_t k1, uint64_t
     return h;
 }
 #undef HO_KEY_HASH_MIX
-
-// A peer asked for DOF keys this rank does not hold. The send and receive counts of the
-// exchange would then disagree and MPI would fail later inside an apply, so stop here with
-// the cause. With the default SFC node ownership an owner may have no owned element at its
-// node, and the numbering registers corners only through owned elements.
-inline void hoHaloAbortOnMissedKeys(long misses)
-{
-    int rank = 0;
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    std::fprintf(stderr,
-                 "HoHalo (rank %d): %ld requested DOF keys are not held here; on several ranks the high-order "
-                 "numbering needs MARS_OWNERSHIP=vote\n",
-                 rank, misses);
-    MPI_Abort(MPI_COMM_WORLD, 1);
-}
 
 // Per-stage timing, gated by env MARS_HO_RESOLVE_TIMING (quiet in production). Each stage
 // cudaDeviceSynchronizes before stop so the time is real device work, not just launch.
@@ -1268,7 +1268,7 @@ public:
                      const long* d_dofKind, const long* d_dofG0, const long* d_dofG1,
                      const long* d_dofG2,   const long* d_dofG3, const int* d_dofPos,
                      const int*  d_dofOwner, const uint8_t* d_dofBoundary,
-                     int myRank, const std::vector<int>& candidatePeers)
+                     int myRank, const std::vector<int>& candidatePeers, bool mirrorHost = true)
     {
         const int np = (int)candidatePeers.size();
         const bool tOn = std::getenv("MARS_HO_HALO_TIMING") != nullptr;
@@ -1505,6 +1505,8 @@ public:
         }
         cudaDeviceSynchronize();
         lap("pack-device-csr");
+
+        if (!mirrorHost) return;
 
         // Mirror the final lists to the host sendDof_/recvDof_ so the HOST forward()/
         // reverseAdd() (the small-run A.1 oracle gate) still works. This is the rank

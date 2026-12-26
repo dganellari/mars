@@ -171,6 +171,11 @@ add_executable(mars_ho_dist_apply_test mars_ho_dist_apply_test.cu)
 target_link_libraries(mars_ho_dist_apply_test PRIVATE mars)
 install(TARGETS mars_ho_dist_apply_test RUNTIME DESTINATION bin/examples)
 
+if(MARS_ENABLE_CUDA AND MARS_ENABLE_MPI AND MARS_ENABLE_TESTS)
+    add_executable(mars_q21_test mars_q21_test.cu)
+    target_link_libraries(mars_q21_test PRIVATE mars MPI::MPI_CXX)
+endif()
+
 # Matrix-free high-order Laplacian, FP64 tensor-core (DMMA) parity vs scalar
 add_executable(mars_ho_dmma_test mars_ho_dmma_test.cu)
 target_link_libraries(mars_ho_dmma_test PRIVATE mars)

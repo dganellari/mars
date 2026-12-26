@@ -1,0 +1,229 @@
+#pragma once
+#include "mesh.hpp"
+#include <memory>
+#include <numeric>
+#ifdef __CUDACC__
+#include <thrust/execution_policy.h>
+#include <thrust/sequence.h>
+#include <thrust/partition.h>
+#endif
+
+namespace mars::fem::q21
+{
+// Axis-aligned Dirichlet boundaries in reference space. The surrogate
+// drops off-diagonal metric terms, never terms of the true pressure action.
+struct HexFactors
+{
+    double scale[3];
+    int blocked;
+};
+MARS_Q21_DEV double transverse(int blocked, int d, int row, int col)
+{
+    // On a half interval, integrating the three Q2 shapes gives
+    // (5,8,-1)/24. The midpoint receives half of each Q1 endpoint.
+    const bool wall = (blocked >> (2 * d + col)) & 1;
+    return 4. + (wall ? 0. : (row == col ? 5. : -1.));
+}
+MARS_Q21_KERNEL void mark_shared_pressure(SharedNodes shared, int* mask)
+{
+    MARS_Q21_LOOP(i, shared.count)
+    {
+#ifdef __CUDACC__
+        atomicExch(mask + shared.ids[i], 1);
+#else
+        mask[shared.ids[i]] = 1;
+#endif
+    }
+}
+struct TouchesSharedPressure
+{
+    const int* ids;
+    const int* mask;
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+        bool
+        operator()(int e) const
+    {
+        for (int i = 0; i < 8; i++)
+            if (mask[ids[8 * e + i]]) return true;
+        return false;
+    }
+};
+inline int order_pressure_elements(Mesh m, SharedNodes nodes, int* order)
+{
+    Buffer<int> mask(m.m);
+#ifdef __CUDACC__
+    check(cudaMemset(mask.p, 0, m.m * sizeof(int)));
+#else
+    std::fill_n(mask.p, m.m, 0);
+#endif
+    MARS_Q21_RUN(mark_shared_pressure, nodes.count, nodes, mask.p);
+    TouchesSharedPressure boundary{m.p, mask.p};
+#ifdef __CUDACC__
+    thrust::sequence(thrust::device, order, order + m.ne);
+    auto mid = thrust::stable_partition(thrust::device, order, order + m.ne, boundary);
+    check(cudaGetLastError());
+#else
+    std::iota(order, order + m.ne, 0);
+    auto mid = std::stable_partition(order, order + m.ne, boundary);
+#endif
+    return int(mid - order);
+}
+MARS_Q21_KERNEL void pc_factors(Mesh m, HexFactors* factors, const int* order, int* grouped)
+{
+    MARS_Q21_LOOP(i, m.ne)
+    {
+        const int e = order ? order[i] : i;
+        if (order)
+            for (int j = 0; j < 8; ++j)
+                grouped[8 * i + j] = m.p[8 * e + j];
+        const double center[3] = {.5, .5, .5};
+        const Metric a         = metric(m, e, center);
+        HexFactors f{};
+        for (int d = 0; d < 3; d++)
+        {
+            f.scale[d] = dot(a.area[d], a.area[d]) / (576. * a.det);
+            for (int s = 0; s < 2; s++)
+            {
+                const int face = m.v[e * 27 + index(3, d, 2 * s, 1, 1)];
+                if (m.wall[face]) f.blocked |= 1 << (2 * d + s);
+            }
+        }
+        factors[i] = f;
+    }
+}
+// Each of the 12 internal pressure panels contributes opposite signs to
+// its two rows. For the diagonal only the matching transverse column enters.
+template<bool diagonal>
+MARS_Q21_KERNEL void
+surrogate(int count, const int* pressure_ids, const HexFactors* factors, const double* z, double* y)
+{
+    MARS_Q21_LOOP(k, 12 * count)
+    {
+        const int e = k / 12, d = k / 4 % 3, b = k / 2 % 2, c = k % 2;
+        const int* ids     = pressure_ids + 8 * e;
+        const HexFactors f = factors[e];
+        const int t = (d + 1) % 3, r = (d + 2) % 3;
+        const int lo = ids[index(2, d, 0, b, c)], hi = ids[index(2, d, 1, b, c)];
+        double val = 0.;
+        if constexpr (diagonal) { val = transverse(f.blocked, t, b, b) * transverse(f.blocked, r, c, c); }
+        else
+        {
+            for (int j = 0; j < 4; ++j)
+            {
+                const int i0 = ids[index(2, d, 0, j / 2, j % 2)], i1 = ids[index(2, d, 1, j / 2, j % 2)];
+                val += transverse(f.blocked, t, b, j / 2) * transverse(f.blocked, r, c, j % 2) * (z[i0] - z[i1]);
+            }
+        }
+        val *= f.scale[d];
+        add(y + lo, val);
+        add(y + hi, diagonal ? val : -val);
+    }
+}
+// Polynomial approximate inverse of the same wall-aware surrogate.
+// Only the right preconditioner uses this trial interval. The surrogate
+// is nonsymmetric and we make no spectral bound assumption in GMRES.
+MARS_Q21_KERNEL void pressure_recurrence(int n,
+                                         const double* diagonal,
+                                         const double* r,
+                                         double* z,
+                                         double* work,
+                                         double* change,
+                                         double alpha,
+                                         double beta,
+                                         bool first)
+{
+    MARS_Q21_LOOP(i, n)
+    {
+        // Some corner slots belong only to halo elements on this rank.
+        if (diagonal[i] == 0.)
+        {
+            z[i]      = 0.;
+            change[i] = 0.;
+            work[i]   = 0.;
+            continue;
+        }
+        const double residual = -r[i] - (first ? 0. : work[i]);
+        const double delta    = alpha * residual / diagonal[i] + (first ? 0. : beta * change[i]);
+        z[i]                  = (first ? 0. : z[i]) + delta;
+        change[i]             = delta;
+        work[i]               = 0.;
+    }
+}
+struct PressurePC
+{
+    Mesh m;
+    Buffer<HexFactors> factors;
+    Buffer<> diagonal, work, directions, change;
+    int sweeps = 8;
+    const Exchange& exchange;
+    int boundary_elements = 0;
+    std::unique_ptr<Buffer<int>> grouped;
+    const int* pressure_ids() const { return grouped ? grouped->p : m.p; }
+    PressurePC(Mesh mesh, int degree, const Exchange& ex)
+        : m(mesh)
+        , factors(m.ne)
+        , diagonal(m.m)
+        , work(m.m)
+        , directions(m.m * degree)
+        , change(m.m)
+        , exchange(ex)
+    {
+    }
+    void setup()
+    {
+        zero(diagonal.p, m.m);
+        const auto nodes = exchange.pressure_boundary();
+        if (nodes.count)
+        {
+            // Reorder only the preconditioner's connectivity and metric factors.
+            // Every element touching a shared pressure point must finish before packing.
+            Buffer<int> order(m.ne);
+            boundary_elements = order_pressure_elements(m, nodes, order.p);
+            grouped           = std::make_unique<Buffer<int>>(8 * m.ne);
+            MARS_Q21_RUN(pc_factors, m.ne, m, factors.p, order.p, grouped->p);
+        }
+        else
+            MARS_Q21_RUN(pc_factors, m.ne, m, factors.p, nullptr, nullptr);
+        MARS_Q21_RUN(surrogate<true>, 12 * m.ne, m.ne, pressure_ids(), factors.p, nullptr, diagonal.p);
+        exchange.assemble(diagonal.p, 1, true);
+    }
+    void local_action(int begin, int count, const double* z)
+    {
+        MARS_Q21_RUN(surrogate<false>, 12 * count, count, pressure_ids() + 8 * begin, factors.p + begin, z, work.p);
+    }
+    void action(const double* z)
+    {
+        if (!boundary_elements || boundary_elements == m.ne)
+        {
+            local_action(0, m.ne, z);
+            exchange.assemble(work.p, 1, true);
+            return;
+        }
+        local_action(0, boundary_elements, z);
+        exchange.start_pressure(work.p);
+        // The interior kernel writes no shared rows. Its default stream also
+        // orders it before the scatter and the next polynomial update.
+        local_action(boundary_elements, m.ne - boundary_elements, z);
+        exchange.finish_pressure(work.p);
+    }
+    void apply(const double* r, double* z)
+    {
+        constexpr double lo = .17, hi = 1.9, center = (hi + lo) / 2., half = (hi - lo) / 2.;
+        double alpha = 1. / center;
+        for (int j = 0; j < sweeps; ++j)
+        {
+            double beta = 0.;
+            if (j)
+            {
+                action(z);
+                const double gamma = half * half * alpha * (j == 1 ? .5 : .25);
+                alpha              = 1. / (center - gamma);
+                beta               = alpha * gamma;
+            }
+            MARS_Q21_RUN(pressure_recurrence, m.m, m.m, diagonal.p, r, z, work.p, change.p, alpha, beta, j == 0);
+        }
+    }
+};
+} // namespace mars::fem::q21
