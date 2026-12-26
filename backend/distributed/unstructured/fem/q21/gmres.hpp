@@ -171,7 +171,7 @@ T scalar(const T* x)
 struct ParallelArnoldi
 {
     Buffer<> partial, alpha;
-    ArnoldiNorm norm           = ArnoldiNorm::explicit_norm;
+    ArnoldiNorm norm           = ArnoldiNorm::pythagorean;
     unsigned long long retries = 0;
     explicit ParallelArnoldi(int n)
         : partial(((n + tile_size - 1) / tile_size) * (restart + 1))
