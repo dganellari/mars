@@ -3,6 +3,60 @@
 
 namespace mars::fem::q21
 {
+namespace direct
+{
+MARS_Q21_KERNEL void add_grid(int count, double* values, const double* other)
+{
+    MARS_Q21_LOOP(i, count) values[i] += other[i];
+}
+
+// Pairwise doubling for the replicated grid. Each peer receives a complete
+// partial sum in scratch, separate from the buffer MPI is still reading.
+inline void sum_grid(int rank, int ranks, double* values, double* scratch, int count)
+{
+    if (ranks == 1) return;
+    auto transfer = [count](int peer, double* send, double* recv)
+    {
+#ifdef __CUDACC__
+        // Finish the previous addition before reusing either buffer.
+        check(cudaStreamSynchronize(0));
+#endif
+        constexpr int tag = 20214;
+        MPI_Request requests[2];
+        int n = 0;
+        if (recv)
+            require(MPI_Irecv(recv, count, MPI_DOUBLE, peer, tag, MPI_COMM_WORLD, &requests[n++]) == MPI_SUCCESS,
+                    "receive pressure grid");
+        if (send)
+            require(MPI_Isend(send, count, MPI_DOUBLE, peer, tag, MPI_COMM_WORLD, &requests[n++]) == MPI_SUCCESS,
+                    "send pressure grid");
+        require(MPI_Waitall(n, requests, MPI_STATUSES_IGNORE) == MPI_SUCCESS, "wait for pressure grid");
+    };
+    // First fold excess ranks into distinct partners. They rejoin once
+    // the largest power-of-two group has the full sum.
+    int core = 1;
+    while (core <= ranks / 2) core *= 2;
+    if (rank >= core)
+    {
+        transfer(rank - core, values, nullptr);
+        transfer(rank - core, nullptr, values);
+        return;
+    }
+    const bool paired = rank < ranks - core;
+    if (paired)
+    {
+        transfer(rank + core, nullptr, scratch);
+        MARS_Q21_RUN(add_grid, count, count, values, scratch);
+    }
+    for (int bit = 1; bit < core; bit *= 2)
+    {
+        transfer(rank ^ bit, values, scratch);
+        MARS_Q21_RUN(add_grid, count, count, values, scratch);
+    }
+    if (paired) transfer(rank + core, values, nullptr);
+}
+} // namespace direct
+
 class OwnerExchange final : public Exchange
 {
 public:
@@ -32,6 +86,10 @@ public:
     void assemble(double* x, int components, bool q1) const override
     {
         exchange_fields(q1 ? pressure : velocity, x, components, q1 ? corners : owned.stride, true);
+    }
+    void sum_grid(double* values, double* scratch, int count) const override
+    {
+        direct::sum_grid(owned.rank, ranks, values, scratch, count);
     }
     void reduce(double* values, int count) const override
     {
@@ -108,6 +166,10 @@ public:
     void finish_pressure(double* x) const override
     {
         if (pressure) pressure->finish(x);
+    }
+    void sum_grid(double* values, double* scratch, int count) const override
+    {
+        owners.sum_grid(values, scratch, count);
     }
     void reduce(double* values, int count) const override { owners.reduce(values, count); }
 };

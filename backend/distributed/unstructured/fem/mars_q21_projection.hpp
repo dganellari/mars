@@ -109,7 +109,21 @@ public:
         MARS_Q21_RUN(stored_divergence, 36 * m.ne, m, field(u, m.n), geometry.div.p, y);
         exchange.assemble(y, 1, true);
     }
-    // Use the same count on every rank. Each extra sweep exchanges shared pressure contributions.
+    // Collective. Use the same physical box on every rank. Cap the replicated
+    // grid so its storage and the per-iteration reduction stay small.
+    void set_pressure_box(PressureBox box)
+    {
+        const Vec a = box.lower, b = box.upper, length = b - a;
+        const bool valid = box.cells > 0 && box.cells <= 32 && length.x > 0. && length.y > 0. && length.z > 0. &&
+                           std::isfinite(length.x) && std::isfinite(length.y) && std::isfinite(length.z);
+        double lo[8] = {double(valid), double(box.cells), a.x, a.y, a.z, b.x, b.y, b.z}, hi[8];
+        require(MPI_Allreduce(lo, hi, 8, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS, "pressure box maximum");
+        require(MPI_Allreduce(MPI_IN_PLACE, lo, 8, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS,
+                "pressure box minimum");
+        require(lo[0] == 1. && std::equal(lo, lo + 8, hi), "invalid or inconsistent pressure box");
+        pc.set_box(box);
+    }
+    // With a box correction the sweeps are local. Otherwise each extra sweep exchanges shared rows.
     void set_pressure_sweeps(int count)
     {
         require(count > 0, "pressure preconditioning needs at least one sweep");

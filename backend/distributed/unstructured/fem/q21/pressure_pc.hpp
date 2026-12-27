@@ -1,5 +1,5 @@
 #pragma once
-#include "mesh.hpp"
+#include "pressure_box.hpp"
 #include <memory>
 #include <numeric>
 #ifdef __CUDACC__
@@ -160,6 +160,7 @@ struct PressurePC
     const Exchange& exchange;
     int boundary_elements = 0;
     std::unique_ptr<Buffer<int>> grouped;
+    std::unique_ptr<BoxCorrection> box;
     const int* pressure_ids() const { return grouped ? grouped->p : m.p; }
     PressurePC(Mesh mesh, int degree, const Exchange& ex)
         : m(mesh)
@@ -189,6 +190,12 @@ struct PressurePC
         MARS_Q21_RUN(surrogate<true>, 12 * m.ne, m.ne, pressure_ids(), factors.p, nullptr, diagonal.p);
         exchange.assemble(diagonal.p, 1, true);
     }
+    void set_box(PressureBox bounds)
+    {
+        box = std::make_unique<BoxCorrection>(bounds, m, diagonal.p);
+        zero(box->local.p, m.m);
+        MARS_Q21_RUN(surrogate<true>, 12 * m.ne, m.ne, pressure_ids(), factors.p, nullptr, box->local.p);
+    }
     void local_action(int begin, int count, const double* z)
     {
         MARS_Q21_RUN(surrogate<false>, 12 * count, count, pressure_ids() + 8 * begin, factors.p + begin, z, work.p);
@@ -211,18 +218,37 @@ struct PressurePC
     void apply(const double* r, double* z)
     {
         constexpr double lo = .17, hi = 1.9, center = (hi + lo) / 2., half = (hi - lo) / 2.;
+        const double* diag = diagonal.p;
+        if (box)
+        {
+            zero(box->grid.p, box->grid.n);
+            MARS_Q21_RUN(box_restrict, m.m, m.m, exchange.owned, box->n, box->points.p, diagonal.p, box->local.p, r,
+                         box->rhs.p, box->grid.p);
+            diag = box->local.p;
+            r = box->rhs.p;
+        }
         double alpha = 1. / center;
         for (int j = 0; j < sweeps; ++j)
         {
             double beta = 0.;
             if (j)
             {
-                action(z);
+                if (box)
+                    local_action(0, m.ne, z);
+                else
+                    action(z);
                 const double gamma = half * half * alpha * (j == 1 ? .5 : .25);
                 alpha              = 1. / (center - gamma);
                 beta               = alpha * gamma;
             }
-            MARS_Q21_RUN(pressure_recurrence, m.m, m.m, diagonal.p, r, z, work.p, change.p, alpha, beta, j == 0);
+            MARS_Q21_RUN(pressure_recurrence, m.m, m.m, diag, r, z, work.p, change.p, alpha, beta, j == 0);
+        }
+        if (box)
+        {
+            exchange.sum_grid(box->grid.p, box->tmp.p, box->grid.n);
+            box->solve();
+            MARS_Q21_RUN(box_combine, m.m, m.m, box->n, box->points.p, diagonal.p, box->local.p, box->grid.p, z);
+            exchange.assemble(z, 1, true);
         }
     }
 };

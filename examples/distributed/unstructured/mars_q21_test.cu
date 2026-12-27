@@ -149,6 +149,44 @@ std::vector<double> load(std::ifstream& in, int n)
     require(bool(in.read(reinterpret_cast<char*>(a.data()), sizeof(double) * n)), "short reference");
     return a;
 }
+// Build graph edge fluxes independently of the cosine transform. Unequal
+// side lengths expose swapped axes, including at the half-weight endpoints.
+void check_box_inverse(Mesh mesh, const Exchange& ex, int ranks)
+{
+    constexpr int b = 10, n = b + 1, total = n * n * n;
+    constexpr double h[] = {2. / b, 3. / b, 5. / b};
+    BoxCorrection box({{0., 0., 0.}, {2., 3., 5.}, b}, mesh, mesh.weight);
+    std::vector<double> x(total), rhs(total);
+    for (int i = 0; i < total; ++i) x[i] = std::sin(i * 1.7);
+    for (int i = 0; i < total; ++i)
+    {
+        const int node[] = {i / (n * n), i / n % n, i % n};
+        const int stride[] = {n * n, n, 1};
+        for (int d = 0; d < 3; ++d)
+        {
+            if (node[d] == b) continue;
+            const int j = i + stride[d];
+            double flux = (x[i] - x[j]) / h[d];
+            for (int t = 0; t < 3; ++t)
+                if (d != t) flux *= h[t] * (node[t] == 0 || node[t] == b ? .5 : 1.);
+            rhs[i] += flux;
+            rhs[j] -= flux;
+        }
+    }
+    // Distinct integer rows make a missing or duplicated rank detectable.
+    std::vector<double> input(total);
+    for (int i = 0; i < total; ++i) input[i] = (i + 1.) * (ex.owned.rank + 1.);
+    box.grid.put(input.data());
+    ex.sum_grid(box.grid.p, box.tmp.p, total);
+    const auto sum = box.grid.read();
+    for (int i = 0; i < total; ++i)
+        require(sum[i] == (i + 1.) * ranks * (ranks + 1.) / 2., "auxiliary pressure sum");
+    box.grid.put(rhs.data());
+    box.solve();
+    const auto y = box.grid.read();
+    for (int i = 0; i < total; ++i)
+        require(std::abs((y[i] - y[0]) - (x[i] - x[0])) < 1.e-12, "auxiliary pressure inverse");
+}
 void run_reference(int N,
          int ranks,
          int ne,
@@ -158,7 +196,8 @@ void run_reference(int N,
          const int* pid,
          const int* gid,
          const Exchange& ex,
-         const char* path)
+         const char* path,
+         bool coarse)
 {
     const int L = 2 * N + 1, V = L * L * L, P = (N + 1) * (N + 1) * (N + 1);
     const int rank = ex.owned.rank;
@@ -168,6 +207,23 @@ void run_reference(int N,
     Mesh mesh{ne, n, m, ids, pid, mask.p, field(xyz.p, n), mass.p, weights.p};
     constexpr double dt = .01, nu = .1;
     Projection solver(mesh, ex, dt, nu);
+    if (coarse)
+    {
+        check_box_inverse(mesh, ex, ranks);
+        // Unequal grids would give different counts to the first coarse reduction.
+        bool rejected = false;
+        try
+        {
+            solver.set_pressure_box({{0., 0., 0.}, {1., 1., 1.}, ranks == 1 ? 0 : 2 + rank % 2});
+        }
+        catch (const std::runtime_error&)
+        {
+            rejected = true;
+        }
+        require(rejected, "inconsistent pressure grid accepted");
+        solver.set_pressure_box({{0., 0., 0.}, {1., 1., 1.}, 2});
+        solver.set_pressure_sweeps(4);
+    }
     // Transporting a constant exposes the net corrected flux at each free Q2 node.
     FixedDiffusion fixed(mesh);
     fixed.setup(mesh);
@@ -346,7 +402,12 @@ void run(int N, int ranks, int ne, int n, int m, const int* ids, const int* pid,
         if (ranks==1 && mode!=HaloMode::direct) continue;
         HaloExchange ex(owners,mode);
         if (!owners.owned.rank) std::printf("CONTROL %d\n",int(mode));
-        run_reference(N,ranks,ne,n,m,ids,pid,gid,ex,path);
+        run_reference(N,ranks,ne,n,m,ids,pid,gid,ex,path,false);
+        if (mode == HaloMode::direct)
+        {
+            if (!owners.owned.rank) std::printf("CONTROL box\n");
+            run_reference(N,ranks,ne,n,m,ids,pid,gid,ex,path,true);
+        }
     }
 }
 #ifdef __CUDACC__

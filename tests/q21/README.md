@@ -42,6 +42,34 @@ This implementation assumes a fixed mesh with prescribed velocity on the
 whole boundary. The application's `set_boundary` fills the next boundary
 velocity on all copies and sets the interior of `lift` to zero.
 
+## Optional pressure preconditioner for boxes
+
+For a fixed, axis-aligned box with prescribed boundary velocity, call
+these methods on every rank before starting the flow. This example uses
+the settings tested on the 64³ unit cube.
+
+```cpp
+solver.set_pressure_box({{0., 0., 0.}, {1., 1., 1.}, 16});
+solver.set_pressure_sweeps(4);
+```
+
+Supply the same physical bounds and number of auxiliary cells per axis
+(1–32) on every rank. The interior hexahedra can be deformed. Enabling
+the box leaves the sweep count unchanged. Without either call the solver
+uses eight polynomial sweeps with an exchange between sweeps.
+
+With the auxiliary grid, each rank smooths locally. The local diagonal
+divided by the assembled diagonal gives the share of a shared row used for
+the residual and correction. A second correction addresses long-wavelength
+errors. Each owner restricts its integrated residual by the transpose of
+trilinear interpolation. Ranks exchange partial sums in pairs until each
+has the complete grid. If the rank count is not a power of two, extra
+ranks contribute before the paired rounds and receive the result
+afterwards. Each rank uses cosine transforms to solve a Neumann problem
+on the auxiliary grid, omitting the constant mode. One fine-grid pressure
+exchange combines the corrections. GMRES still checks the original
+projection equation.
+
 ## Run on a CPU
 
 From the repository root, use CMake 3.22 or later, a C++20 compiler and MPI.
@@ -80,7 +108,9 @@ projection as the velocity decays.
 The driver also checks projection at small
 velocity, restarts the no-slip case halfway through and rejects a net
 outflow through the closed boundary. Multi-rank runs repeat both flows
-with owner-based, direct and overlapped halo exchange.
+with owner-based, direct and overlapped halo exchange. The direct test
+also checks the box preconditioner against the same reference fields,
+tests the grid sum and inverse, and rejects inconsistent grid sizes.
 
 CTest registers 1, 2 and 4 ranks. For a larger CPU check, run
 `mpiexec -n 8 build-q21/mars_q21_test tests/q21/cube6.bin` from the

@@ -195,6 +195,8 @@ struct Exchange
     virtual SharedNodes pressure_boundary() const { return {}; }
     virtual void start_pressure(double* x) const { assemble(x, 1, true); }
     virtual void finish_pressure(double*) const {}
-    virtual void reduce(double* values, int count) const                  = 0;
+    virtual void reduce(double* values, int count) const = 0;
+    // The box solver can lend the exchange its transform workspace.
+    virtual void sum_grid(double* values, double*, int count) const { reduce(values, count); }
 };
 } // namespace mars::fem::q21
