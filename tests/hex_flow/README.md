@@ -68,8 +68,9 @@ updates transport with the pressure equation's effective time step divided by
 density. Check its balance separately from the nodal velocity divergence.
 The average-outlet solver retains its own coupled pressure correction.
 
-Both projection steppers use the same step order and keep fields, masks and
+Both nodal projection steppers use the same step order and keep fields, masks and
 time history on the GPU. The host supplies sparse boundary lists, launches
-operations and coordinates MPI and convergence checks. The policy assumes
-the existing nodal fields. A different pressure space also needs its own
-DOF maps, boundary treatment and compatible pressure and flux operators.
+operations and coordinates MPI and convergence checks. The nodal operator
+policy assumes velocity and pressure share nodes. The [Q2/Q1 stepper](../q21/)
+uses the same \`ProjectionFlow\` time loop with separate velocity and pressure
+maps, boundary data and flux reconstruction.

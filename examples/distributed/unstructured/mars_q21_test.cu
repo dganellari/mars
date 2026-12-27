@@ -1,8 +1,8 @@
 #ifdef __CUDACC__
 #include "mars.hpp"
 #include "backend/distributed/unstructured/domain.hpp"
-#include "backend/distributed/unstructured/utils/mars_generate_cube.hpp"
 #endif
+#include "backend/distributed/unstructured/utils/mars_generate_cube.hpp"
 #include "backend/distributed/unstructured/fem/mars_q21_space.hpp"
 #include <fstream>
 #include <climits>
@@ -128,6 +128,17 @@ KERNEL void initial(Mesh m, bool closed, double* v, double* q)
         }
     }
 }
+// Only owned fields are valid before startFromFields().
+KERNEL void spoil_ghosts(Mesh m, Ownership owned, double* v, double* q)
+{
+    LOOP(i, m.n)
+    {
+        if (owned.owner[i] < 0 || owned.owns(i)) continue;
+        for (int j = 0; j < 3; ++j)
+            v[i + j * m.n] = -9.;
+        if (i < m.m) q[i] = -9.;
+    }
+}
 KERNEL void boundary(Mesh m, const double* init, double decay, double* lift)
 {
     LOOP(k, 3 * m.n) lift[k] = m.wall[k % m.n] ? decay * init[k] : 0.;
@@ -156,7 +167,7 @@ void run_reference(int N,
     RUN(deform, n, N, n, gid, mask.p, xyz.p);
     Mesh mesh{ne, n, m, ids, pid, mask.p, field(xyz.p, n), mass.p, weights.p};
     constexpr double dt = .01, nu = .1;
-    Projection flow(mesh, ex, dt, nu);
+    Projection solver(mesh, ex, dt, nu);
     // Transporting a constant exposes the net corrected flux at each free Q2 node.
     FixedDiffusion fixed(mesh);
     fixed.setup(mesh);
@@ -215,8 +226,16 @@ void run_reference(int N,
         std::copy_n(left.p, 3 * n, start.p);
 #endif
         const auto init = left.read(), q0 = q.read();
-        flow.start(left.p);
-        auto u = &left, next = &right;
+        Stepper stepper(solver, left, q, lift, right);
+        ProjectionFlow flow(stepper);
+        ProjectionFlow resumed(stepper);
+        if (closed)
+        {
+            RUN(spoil_ghosts, n, mesh, ex.owned, left.p, q.p);
+            flow.startFromFields();
+        }
+        else
+            flow.start();
         double previous = 1.e30;
         for (int k = 0; k <= 4; k++)
         {
@@ -224,18 +243,19 @@ void run_reference(int N,
             if (k)
             {
                 RUN(boundary, 3 * n, mesh, start.p, decay, lift.p);
-                flow.advance(u->p, q.p, lift.p, next->p);
-                std::swap(u, next);
+                auto& active = closed && k > 2 ? resumed : flow;
+                require(active.step(), "projection step failed");
             }
+            auto& u  = stepper.velocity();
             auto ref = load(in, 3 * V), pref = k ? load(in, P) : std::vector<double>{};
             zero(res.p, m);
-            RUN(direct_divergence, 36 * ne, mesh, field(u->p, n), res.p);
+            RUN(direct_divergence, 36 * ne, mesh, field(u.p, n), res.p);
             ex.assemble(res.p, 1, true);
-            transport.setup(mesh, u->p, fixed, nu);
+            transport.setup(mesh, u.p, fixed, nu);
             transport.apply(mesh, ones.p, net.p, fixed, nu);
             ex.assemble(net.p, 3, false);
             const auto flux = net.read();
-            const auto v = u->read(), p = q.read(), d = res.read();
+            const auto v = u.read(), p = q.read(), d = res.read();
             double norms[] = {0., 0., 0., 0., 0.}, sums[] = {0., 0.};
             for (int i = 0; i < n; i++)
             {
@@ -266,11 +286,54 @@ void run_reference(int N,
             const double div = norms[2] / norms[3];
             if (!rank)
                 std::printf("Q21 %d %s %d %d %d %.9g %.9g %.9g %.9g %.12g %.9g\n", ranks, closed ? "wall" : "abc", k,
-                            k ? flow.momentum_iterations : 0, flow.pressure_iterations, norms[0], norms[1], div,
+                            k ? solver.momentum_iterations : 0, solver.pressure_iterations, norms[0], norms[1], div,
                             std::abs(sums[1]), sums[0], norms[4] / norms[3]);
             require(norms[0] < 1.e-9 && norms[1] < 1.e-9 && div < 1.e-12 && norms[4] / norms[3] < 1.e-12 &&
                         std::abs(sums[1]) < 1.e-12,
                     "field comparison");
+            if (closed && !k)
+            {
+                // Initial projection is linear. Reduce the velocity enough that a
+                // fixed absolute pressure tolerance would spoil the correction.
+                auto small = init;
+                for (auto& value : small)
+                    value *= 1.e-9;
+                right.put(small.data());
+                solver.start(right.p);
+                small = right.read();
+                for (int i = 0; i < n; ++i)
+                    if (owner[i] >= 0)
+                        for (int j = 0; j < 3; ++j)
+                            require(std::abs(small[i + j * n] * 1.e9 - ref[global[i] + j * V]) < 1.e-9,
+                                    "small velocity projection");
+            }
+            if (closed && k == 2)
+            {
+                // Restart the second half from both fields, without projecting again.
+                zero(u.p, u.n);
+                zero(q.p, q.n);
+                resumed.resume(
+                    [&](Stepper& state)
+                    {
+                        state.velocity().put(v.data());
+                        state.pressure().put(p.data());
+                        return true;
+                    });
+            }
+        }
+        if (closed)
+        {
+            // Outflow through one wall of a closed cube is incompatible.
+            std::vector<double> outflow(3 * n, 0.);
+            for (int i = 0; i < n; ++i)
+                if (owner[i] >= 0 && global[i] / (L * L) == L - 1) outflow[i] = 1.;
+            lift.put(outflow.data());
+            auto* previous_velocity = stepper.velocity().p;
+            require(!resumed.step() && stepper.velocity().p == previous_velocity, "failed step accepted");
+            bool stopped = false;
+            try { resumed.step(); }
+            catch (const std::logic_error&) { stopped = true; }
+            require(stopped, "continued after a failed step");
         }
     }
     require(in.peek() == std::ifstream::traits_type::eof(), "extra reference data");
@@ -304,34 +367,44 @@ void test_cube(int N, int rank, int ranks, const char* path)
         path);
 }
 #else
-// The CPU check uses MARS host numbering and real MPI halos on 1, 2 or 4 bricks.
+// Use only touching bricks as peers, including those sharing a corner.
 void test_cube(int N, int rank, int ranks, const char* path)
 {
-    const int L = N + 1, nx = ranks > 1 ? N / 2 : N, ny = ranks == 4 ? N / 2 : N, x0 = (rank % 2) * nx,
-              y0 = (rank / 2) * ny;
+    const auto grid = factorRankGrid(ranks);
+    const int px = grid[2], py = grid[1], pz = grid[0], L = N + 1;
+    const int x = rank % px, y = rank / px % py, z = rank / (px * py);
+    const int x0 = N * x / px, y0 = N * y / py, z0 = N * z / pz;
+    const int nx = N * (x + 1) / px - x0, ny = N * (y + 1) / py - y0, nz = N * (z + 1) / pz - z0;
     std::vector<std::array<int, 8>> elements;
     std::vector<int> owners, peers, pid, origins;
     std::vector<long> corners;
     std::vector<uint8_t> shared;
-    for (int r = 0; r < ranks; r++)
-        if (r != rank) peers.push_back(r);
+    for (int k = std::max(0, z - 1); k <= std::min(pz - 1, z + 1); ++k)
+        for (int j = std::max(0, y - 1); j <= std::min(py - 1, y + 1); ++j)
+            for (int i = std::max(0, x - 1); i <= std::min(px - 1, x + 1); ++i)
+            {
+                const int peer = (k * py + j) * px + i;
+                if (peer != rank) peers.push_back(peer);
+            }
     for (int i = 0; i <= nx; i++)
         for (int j = 0; j <= ny; j++)
-            for (int k = 0; k <= N; k++)
+            for (int k = 0; k <= nz; k++)
             {
-                corners.push_back(flat(L, i + x0, j + y0, k));
-                owners.push_back((ranks > 1 && i + x0 > N / 2) + 2 * (ranks == 4 && j + y0 > N / 2));
-                shared.push_back((ranks > 1 && i + x0 == N / 2) || (ranks == 4 && j + y0 == N / 2));
-                if (i == nx || j == ny || k == N) continue;
+                corners.push_back(flat(L, i + x0, j + y0, k + z0));
+                const int owner = rank - (i == 0 && x > 0) - px * (j == 0 && y > 0) - px * py * (k == 0 && z > 0);
+                owners.push_back(owner);
+                shared.push_back(owner != rank || (i == nx && x + 1 < px) || (j == ny && y + 1 < py) ||
+                                 (k == nz && z + 1 < pz));
+                if (i == nx || j == ny || k == nz) continue;
                 std::array<int, 8> c{};
                 for (int l = 0; l < 8; l++)
                 {
-                    int t = ((i + l / 4) * (ny + 1) + j + l / 2 % 2) * L + k + l % 2;
+                    int t = ((i + l / 4) * (ny + 1) + j + l / 2 % 2) * (nz + 1) + k + l % 2;
                     c[hexCornerIndex(l / 4, l / 2 % 2, l % 2)] = t;
                     pid.push_back(t);
                 }
                 elements.push_back(c);
-                origins.push_back(flat(L, i + x0, j + y0, k));
+                origins.push_back(flat(L, i + x0, j + y0, k + z0));
             }
     const int ne = elements.size(), m = corners.size();
     HODofHandler dof;
@@ -361,7 +434,8 @@ int main(int argc, char** argv)
     using namespace mars::fem::q21;
     try
     {
-        require(argc == 2 && (ranks == 1 || ranks == 2 || ranks == 4), "expected reference path and 1, 2 or 4 ranks");
+        require(argc == 2 && ranks > 0 && ranks <= 32 && (ranks & (ranks - 1)) == 0,
+                "expected reference path and a power of two from 1 to 32 ranks");
 #ifdef __CUDACC__
         int devices = 0;
         check(cudaGetDeviceCount(&devices));

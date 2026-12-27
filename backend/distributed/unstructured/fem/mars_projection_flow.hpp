@@ -3,6 +3,7 @@
 #include <cmath>
 #include <mpi.h>
 #include <stdexcept>
+#include <type_traits>
 
 namespace mars::fem
 {
@@ -40,20 +41,15 @@ struct ProjectionOperators
     void continuity(S& s, R dt, R rho) const { measureVelocityDivergence(s, dt, rho); }
 };
 
-// The configured stepper owns all fields. Like NavierStokes, this fixed-step
-// driver starts once and reports a failed step on every rank.
+namespace detail
+{
+// The nodal steppers have the same velocity and pressure layout. Keep their
+// setup, face history and operator policy out of the mixed-space driver.
 template<class Stepper, class Real>
-class ProjectionFlow
+class NodalProjection
 {
     Stepper& s;
     Real dt, nu, rho;
-    enum class State { Ready, Running, Failed };
-    State state = State::Ready;
-
-    void requireReady() const
-    {
-        if (state != State::Ready) throw std::logic_error("Flow has already started");
-    }
 
     void seedFlux()
     {
@@ -65,12 +61,11 @@ class ProjectionFlow
         {
             if (s.useFaceFlux) initFaceFluxFromVelocity(s);
         }
-        state = State::Running;
     }
 
 public:
     template<class Kernel, class... Options>
-    ProjectionFlow(Stepper& stepper, Real time_step, Real viscosity, Real density, Kernel kernel, Options... options)
+    NodalProjection(Stepper& stepper, Real time_step, Real viscosity, Real density, Kernel kernel, Options... options)
         : s(stepper), dt(time_step), nu(viscosity), rho(density)
     {
         if (!(dt > 0 && nu >= 0 && rho > 0 && std::isfinite(dt) && std::isfinite(nu) && std::isfinite(rho)))
@@ -78,12 +73,8 @@ public:
         setupNSStepper(s, nu, dt, kernel, options...);
     }
 
-    ProjectionFlow(const ProjectionFlow&) = delete;
-    ProjectionFlow& operator=(const ProjectionFlow&) = delete;
-
     void start()
     {
-        requireReady();
         applyInitialCondition(s);
         seedFlux();
     }
@@ -91,28 +82,11 @@ public:
     // For a prescribed initial field, set owned values including walls first.
     void startFromFields()
     {
-        requireReady();
         s.domain.exchangeNodeHalo(s.d_u);
         s.domain.exchangeNodeHalo(s.d_v);
         s.domain.exchangeNodeHalo(s.d_w);
         s.domain.exchangeNodeHalo(s.d_p);
         seedFlux();
-    }
-
-    // Restore the full checkpoint after setup. Recomputing flux from velocity
-    // here would lose the last pressure correction. Keep the BDF history too.
-    template<class Restore>
-    void resume(Restore restore)
-    {
-        requireReady();
-        int valid = restore(s) ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if (!valid)
-        {
-            state = State::Failed;
-            throw std::runtime_error("Incomplete flow checkpoint");
-        }
-        state = State::Running;
     }
 
     bool step()
@@ -124,12 +98,88 @@ public:
     template<class Operators>
     bool step(Operators& ops)
     {
-        if (state != State::Running) throw std::logic_error("Flow needs a valid initial or restored state");
         runNsStep(s, dt, nu, rho, ops);
         int failed = s.lastPressureIters == -2 || s.lastUIters == -2 || s.lastVIters == -2 || s.lastWIters == -2;
-        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if (failed) state = State::Failed;
+        if (MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) != MPI_SUCCESS)
+            throw std::runtime_error("Cannot check projection status");
         return !failed;
     }
 };
+} // namespace detail
+
+// A configured stepper can supply the time step directly. Existing nodal
+// callers still pass the physical parameters and choose the kernel at setup.
+template<class Stepper, class Real = void>
+class ProjectionFlow
+{
+    Stepper& s;
+    using Driver = std::conditional_t<std::is_void_v<Real>, Stepper&, detail::NodalProjection<Stepper, Real>>;
+    Driver driver;
+    enum class State
+    {
+        Ready,
+        Running,
+        Failed
+    };
+    State state = State::Ready;
+
+    void begin()
+    {
+        if (state != State::Ready) throw std::logic_error("Flow has already started");
+        // An exception must not leave a partially initialized flow usable.
+        state = State::Failed;
+    }
+
+public:
+    template<class... Options>
+    explicit ProjectionFlow(Stepper& stepper, Options... options)
+        : s(stepper)
+        , driver(stepper, options...)
+    {
+    }
+
+    ProjectionFlow(const ProjectionFlow&)            = delete;
+    ProjectionFlow& operator=(const ProjectionFlow&) = delete;
+
+    void start()
+    {
+        begin();
+        driver.start();
+        state = State::Running;
+    }
+
+    void startFromFields()
+    {
+        begin();
+        driver.startFromFields();
+        state = State::Running;
+    }
+
+    // Restore the complete stepper state, including any flux and time history.
+    // Repeating the initial projection would change a saved solution.
+    template<class Restore>
+    void resume(Restore restore)
+    {
+        begin();
+        int valid = restore(s) ? 1 : 0;
+        if (MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) != MPI_SUCCESS || !valid)
+            throw std::runtime_error("Incomplete flow checkpoint");
+        state = State::Running;
+    }
+
+    template<class... Operators>
+    bool step(Operators&... ops)
+    {
+        if (state != State::Running) throw std::logic_error("Flow needs a valid initial or restored state");
+        state = State::Failed;
+        // The driver reports a collective outcome. GMRES already makes its
+        // stopping decision on a global residual, so it needs no extra reduction.
+        if (!driver.step(ops...)) return false;
+        state = State::Running;
+        return true;
+    }
+};
+
+template<class Stepper, class Real, class Kernel, class... Options>
+ProjectionFlow(Stepper&, Real, Real, Real, Kernel, Options...) -> ProjectionFlow<Stepper, Real>;
 } // namespace mars::fem

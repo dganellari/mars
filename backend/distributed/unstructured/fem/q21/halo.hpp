@@ -24,24 +24,14 @@ public:
         pressure.freeDevice();
 #endif
     }
+    void synchronize(double* u, double* q) const override
+    {
+        exchange_fields(velocity, u, 3, owned.stride, false);
+        exchange_fields(pressure, q, 1, corners, false);
+    }
     void assemble(double* x, int components, bool q1) const override
     {
-        if (ranks == 1) return;
-        const auto& halo = q1 ? pressure : velocity;
-        const int n      = q1 ? corners : owned.stride;
-        for (int i = 0; i < components; i++)
-        {
-#ifdef __CUDACC__
-            halo.reverseAddDevice(x + i * n);
-            halo.forwardDevice(x + i * n);
-            check(cudaGetLastError());
-#else
-            std::vector<double> field(x + i * n, x + (i + 1) * n);
-            halo.reverseAdd(field);
-            halo.forward(field);
-            std::copy(field.begin(), field.end(), x + i * n);
-#endif
-        }
+        exchange_fields(q1 ? pressure : velocity, x, components, q1 ? corners : owned.stride, true);
     }
     void reduce(double* values, int count) const override
     {
@@ -52,6 +42,25 @@ public:
 #endif
         require(MPI_Allreduce(MPI_IN_PLACE, values, count, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD) == MPI_SUCCESS,
                 "Q2/Q1 reduction failed");
+    }
+
+private:
+    void exchange_fields(const HoHalo<double>& halo, double* x, int components, int n, bool sum) const
+    {
+        if (ranks == 1) return;
+        for (int i = 0; i < components; i++)
+        {
+#ifdef __CUDACC__
+            if (sum) halo.reverseAddDevice(x + i * n);
+            halo.forwardDevice(x + i * n);
+            check(cudaGetLastError());
+#else
+            std::vector<double> field(x + i * n, x + (i + 1) * n);
+            if (sum) halo.reverseAdd(field);
+            halo.forward(field);
+            std::copy(field.begin(), field.end(), x + i * n);
+#endif
+        }
     }
 };
 
@@ -79,6 +88,7 @@ public:
         velocity = std::make_unique<direct::Plan>(owners.velocity, owned.stride, owned.rank, 3);
         pressure = std::make_unique<direct::Plan>(owners.pressure, owners.corners, owned.rank, 1);
     }
+    void synchronize(double* u, double* q) const override { owners.synchronize(u, q); }
     void assemble(double* x, int components, bool q1) const override
     {
         if (!velocity) return owners.assemble(x, components, q1);

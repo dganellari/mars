@@ -14,6 +14,12 @@ constexpr int lanes = 1;
 #define MARS_Q21_SYNC() ((void)0)
 #define MARS_Q21_SCRATCH double tmp[lanes]
 #endif
+// Only failures determined from global residuals are common to every rank.
+struct SolveFailure : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+
 constexpr int restart = 40;
 struct Krylov
 {
@@ -263,7 +269,7 @@ MARS_Q21_KERNEL void finish_mean(double* value, int* compatible)
     }
 }
 MARS_Q21_KERNEL void subtract_mean(int n, double* x, const double* value) { MARS_Q21_LOOP(i, n) x[i] -= *value; }
-MARS_Q21_KERNEL void finish_restart(const double* norm2, Krylov* h, bool first, double atol)
+MARS_Q21_KERNEL void finish_restart(const double* norm2, Krylov* h, bool first, bool pressure)
 {
     MARS_Q21_LANE;
     if (!tid)
@@ -272,7 +278,10 @@ MARS_Q21_KERNEL void finish_restart(const double* norm2, Krylov* h, bool first, 
         if (first)
         {
             h->initial   = norm;
-            h->tolerance = atol + 4.e-14 * norm;
+            h->tolerance = (pressure ? 3.e-16 : 2.e-15) + 4.e-14 * norm;
+            // A fixed absolute floor can leave a large fraction of a small
+            // pressure residual uncorrected as the velocity decays.
+            if (pressure && h->tolerance > 1.e-12 * norm) h->tolerance = 1.e-12 * norm;
         }
         h->norm = norm;
         h->stop = norm <= h->tolerance;
@@ -343,7 +352,7 @@ struct GMRES
             MARS_Q21_RUN(restart_tiles<false>, 128 * tiles, ex.owned, n, tiles, basis.p, b, work.p, parallel.partial.p);
             MARS_Q21_RUN(finish_dots, 128, tiles, 0, parallel.partial.p, parallel.alpha.p);
             ex.reduce(parallel.alpha.p, 1);
-            MARS_Q21_RUN(finish_restart, 1, parallel.alpha.p, h, cycle == 0, weights ? 3.e-16 : 2.e-15);
+            MARS_Q21_RUN(finish_restart, 1, parallel.alpha.p, h, cycle == 0, weights != nullptr);
             MARS_Q21_RUN(normalize_column, n, n, &h->norm, basis.p, basis.p);
             if (scalar(&h->stop)) return;
             if (cycle == 60) break;
@@ -356,7 +365,7 @@ struct GMRES
                 const int stop = parallel.apply(ex, n, k, basis.p, work.p, h);
                 ++k;
                 ++iterations;
-                require(stop >= 0, "GMRES breakdown");
+                if (stop < 0) throw SolveFailure("GMRES breakdown");
                 if (stop) break;
             }
             MARS_Q21_RUN(coefficients, 1, k, h);
@@ -364,7 +373,7 @@ struct GMRES
             if (weights) remove_mean(n, x, weights, nullptr);
             apply(x, work.p);
         }
-        throw std::runtime_error("Q2/Q1 GMRES failed to converge");
+        throw SolveFailure("Q2/Q1 GMRES failed to converge");
     }
 };
 } // namespace mars::fem::q21

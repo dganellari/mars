@@ -1,4 +1,5 @@
 #pragma once
+#include "mars_projection_flow.hpp"
 #include "q21/halo.hpp"
 #include "q21/gmres.hpp"
 #include "q21/momentum_pc.hpp"
@@ -28,6 +29,7 @@ MARS_Q21_KERNEL void combine(int n, double* x, const double* a, double factor)
 // The pressure is kinematic. Only its increment has zero volume mean.
 class Projection
 {
+    friend class Stepper;
     Mesh m;
     const Exchange& exchange;
     double dt, nu;
@@ -50,7 +52,7 @@ class Projection
         divergence(u, rhs.p);
         int* compatible = &solver.state.p->stop;
         solver.remove_mean(m.m, rhs.p, nullptr, compatible);
-        require(scalar(compatible) == 1, "incompatible boundary flux");
+        if (scalar(compatible) != 1) throw SolveFailure("incompatible boundary flux");
         // D M_free^{-1} G impulse = D u*. Never replace this action by the surrogate.
         solver.solve(
             m.m, rhs.p, impulse.p,
@@ -136,6 +138,52 @@ public:
         momentum_iterations = solver.iterations;
         MARS_Q21_RUN(combine, 3 * m.n, 3 * m.n, next, lift, 1.);
         project(next, q);
+    }
+};
+
+// Borrow two velocity buffers. A successful step exchanges their roles without
+// moving fields. Set the next boundary velocity on all copies before step().
+class Stepper
+{
+    Projection& projection;
+    Buffer<>*current, *next;
+    Buffer<>& pressure_field;
+    const Buffer<>& lift;
+
+public:
+    Stepper(Projection& solver, Buffer<>& u, Buffer<>& q, const Buffer<>& boundary, Buffer<>& work)
+        : projection(solver)
+        , current(&u)
+        , next(&work)
+        , pressure_field(q)
+        , lift(boundary)
+    {
+        const int size = 3 * solver.m.n;
+        int valid      = u.n == size && work.n == size && boundary.n == size && q.n == solver.m.m && u.p != work.p &&
+                    u.p != boundary.p && work.p != boundary.p;
+        if (MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) != MPI_SUCCESS || !valid)
+            throw std::invalid_argument("Invalid Q2/Q1 field buffers");
+    }
+    Buffer<>& velocity() { return *current; }
+    Buffer<>& pressure() { return pressure_field; }
+    void start() { projection.start(current->p); }
+    void startFromFields()
+    {
+        projection.exchange.synchronize(current->p, pressure_field.p);
+        start();
+    }
+    bool step()
+    {
+        try
+        {
+            projection.advance(current->p, pressure_field.p, lift.p, next->p);
+        }
+        catch (const SolveFailure&)
+        {
+            return false;
+        }
+        std::swap(current, next);
+        return true;
     }
 };
 } // namespace mars::fem::q21

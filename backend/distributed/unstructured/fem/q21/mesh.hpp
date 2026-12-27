@@ -188,6 +188,8 @@ struct Exchange
     {
     }
     virtual ~Exchange()                                                   = default;
+    // Field values are copied from their owner. Element contributions are summed.
+    virtual void synchronize(double* velocity, double* pressure) const = 0;
     virtual void assemble(double* x, int components, bool pressure) const = 0;
     // A nonempty list permits computing interior elements during the exchange.
     virtual SharedNodes pressure_boundary() const { return {}; }
