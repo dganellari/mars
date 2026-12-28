@@ -187,17 +187,23 @@ void check_box_inverse(Mesh mesh, const Exchange& ex, int ranks)
     for (int i = 0; i < total; ++i)
         require(std::abs((y[i] - y[0]) - (x[i] - x[0])) < 1.e-12, "auxiliary pressure inverse");
 }
+enum class Preconditioning
+{
+    standard,
+    box,
+    box_local_momentum
+};
 void run_reference(int N,
-         int ranks,
-         int ne,
-         int n,
-         int m,
-         const int* ids,
-         const int* pid,
-         const int* gid,
-         const Exchange& ex,
-         const char* path,
-         bool coarse)
+                   int ranks,
+                   int ne,
+                   int n,
+                   int m,
+                   const int* ids,
+                   const int* pid,
+                   const int* gid,
+                   const Exchange& ex,
+                   const char* path,
+                   Preconditioning choice)
 {
     const int L = 2 * N + 1, V = L * L * L, P = (N + 1) * (N + 1) * (N + 1);
     const int rank = ex.owned.rank;
@@ -207,7 +213,7 @@ void run_reference(int N,
     Mesh mesh{ne, n, m, ids, pid, mask.p, field(xyz.p, n), mass.p, weights.p};
     constexpr double dt = .01, nu = .1;
     Projection solver(mesh, ex, dt, nu);
-    if (coarse)
+    if (choice == Preconditioning::box)
     {
         check_box_inverse(mesh, ex, ranks);
         // Unequal grids would give different counts to the first coarse reduction.
@@ -221,8 +227,25 @@ void run_reference(int N,
             rejected = true;
         }
         require(rejected, "inconsistent pressure grid accepted");
+    }
+    if (choice != Preconditioning::standard)
+    {
         solver.set_pressure_box({{0., 0., 0.}, {1., 1., 1.}, 2});
         solver.set_pressure_sweeps(4);
+    }
+    if (choice == Preconditioning::box_local_momentum)
+    {
+        bool rejected = false;
+        try
+        {
+            solver.set_local_momentum_sweeps(1);
+        }
+        catch (const std::runtime_error&)
+        {
+            rejected = true;
+        }
+        require(rejected, "invalid momentum sweep count accepted");
+        solver.set_local_momentum_sweeps(4);
     }
     // Transporting a constant exposes the net corrected flux at each free Q2 node.
     FixedDiffusion fixed(mesh);
@@ -402,11 +425,13 @@ void run(int N, int ranks, int ne, int n, int m, const int* ids, const int* pid,
         if (ranks==1 && mode!=HaloMode::direct) continue;
         HaloExchange ex(owners,mode);
         if (!owners.owned.rank) std::printf("CONTROL %d\n",int(mode));
-        run_reference(N,ranks,ne,n,m,ids,pid,gid,ex,path,false);
+        run_reference(N, ranks, ne, n, m, ids, pid, gid, ex, path, Preconditioning::standard);
         if (mode == HaloMode::direct)
         {
             if (!owners.owned.rank) std::printf("CONTROL box\n");
-            run_reference(N,ranks,ne,n,m,ids,pid,gid,ex,path,true);
+            run_reference(N, ranks, ne, n, m, ids, pid, gid, ex, path, Preconditioning::box);
+            if (!owners.owned.rank) std::printf("CONTROL local-momentum\n");
+            run_reference(N, ranks, ne, n, m, ids, pid, gid, ex, path, Preconditioning::box_local_momentum);
         }
     }
 }

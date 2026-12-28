@@ -70,6 +70,22 @@ on the auxiliary grid, omitting the constant mode. One fine-grid pressure
 exchange combines the corrections. GMRES still checks the original
 projection equation.
 
+## Optional local momentum sweeps
+
+By default the momentum preconditioner exchanges shared velocities three
+times in four sweeps. To sweep locally, call
+`solver.set_local_momentum_sweeps(8)` on every rank before stepping.
+Use the same count on all ranks, at least two.
+Each rank weights its correction by its share of the assembled momentum
+diagonal. One exchange sums the corrections at shared velocity nodes.
+
+With the pressure box settings above, we compared the default with
+4, 6, 8, 12 and 16 local sweeps on the deformed 64³ cube. Eight gave
+the shortest median step time for both flows on 1–32 GH200 GPUs.
+Smaller cubes often ran faster with fewer sweeps. Compare complete step
+times because the GMRES iteration count can change. The momentum
+equation, stopping test and pressure settings stay the same.
+
 ## Run on a CPU
 
 From the repository root, use CMake 3.22 or later, a C++20 compiler and MPI.
@@ -109,8 +125,9 @@ The driver also checks projection at small
 velocity, restarts the no-slip case halfway through and rejects a net
 outflow through the closed boundary. Multi-rank runs repeat both flows
 with owner-based, direct and overlapped halo exchange. The direct test
-also checks the box preconditioner against the same reference fields,
-tests the grid sum and inverse, and rejects inconsistent grid sizes.
+checks the box preconditioner with both the default momentum sweeps and
+four local sweeps against the same reference fields. It also tests the
+grid sum and inverse and rejects inconsistent grid sizes.
 
 CTest registers 1, 2 and 4 ranks. For a larger CPU check, run
 `mpiexec -n 8 build-q21/mars_q21_test tests/q21/cube6.bin` from the

@@ -129,6 +129,12 @@ public:
         require(count > 0, "pressure preconditioning needs at least one sweep");
         pc.sweeps = count;
     }
+    // Enable on every rank. Only the last local sweep exchanges shared velocities.
+    void set_local_momentum_sweeps(int count)
+    {
+        require(count >= 2, "local momentum preconditioning needs at least two sweeps");
+        velocity_pc.local_sweeps = count;
+    }
     // Both solves use the same reduction order on every rank.
     void set_arnoldi_norm(ArnoldiNorm mode) { solver.parallel.norm = mode; }
     unsigned long long norm_retries() const { return solver.parallel.retries; }

@@ -113,6 +113,22 @@ struct Flux
     MARS_Q21_DEV void operator()(int j, double w) { sum += w * (x - z[j]); }
 };
 
+MARS_Q21_DEV double velocity_flux(Mesh m, VelocityRows rows, int i, const double* z)
+{
+    Flux flux{z, z[i], 0.};
+    if (rows.node[i] < 0)
+        for_panels(m, rows, i, flux);
+    else
+    {
+        for (int s = 0; s < 6; s++)
+        {
+            const int slot = s * m.n + i;
+            flux(rows.node[slot], rows.weight[slot]);
+        }
+    }
+    return flux.sum;
+}
+
 MARS_Q21_KERNEL void gather_velocity(Mesh m,
                                      VelocityRows rows,
                                      const double* local_mass,
@@ -131,22 +147,10 @@ MARS_Q21_KERNEL void gather_velocity(Mesh m,
             out[k] = 0.;
             continue;
         }
-        const double x = old[k];
-        Flux flux{old + (k - i), x, 0.};
-        if (rows.node[i] < 0)
-            for_panels(m, rows, i, flux);
-        else
-        {
-            for (int s = 0; s < 6; s++)
-            {
-                int slot = s * m.n + i;
-                flux(rows.node[slot], rows.weight[slot]);
-            }
-        }
-
         // The owner adds these partial updates. Use each mass and diagonal
         // contribution once, even when several ranks share this node.
-        const double residual = local_mass[i] * (r[k] - x) - flux.sum;
+        const double x        = old[k];
+        const double residual = local_mass[i] * (r[k] - x) - velocity_flux(m, rows, i, old + (k - i));
         out[k]                = ((local_mass[i] + local_diag[i]) * x + omega * residual) / denominator[i];
     }
 }
