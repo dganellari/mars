@@ -3711,6 +3711,12 @@ struct NSStepper
                                                              // opening nodes (inlet, ineligible outlets)
     bool faceFluxOutletsBuilt = false;
     bool faceFluxOperatorBuilt = false;
+    // The face-flux pressure solve keeps Hypre's matrix and AMG hierarchy until Apre changes: whoever
+    // writes Apre's values calls pressureMatrixChanged. false: a setup per solve.
+    bool keepPressureSetup = true;
+#ifdef MARS_ENABLE_HYPRE
+    std::optional<mars::fem::HypreGMRESSolver<RealType, int, cstone::execution::Gpu>> pressureSolver;
+#endif
     RealType lastFaceFluxDivMax = 0;   // max |sum F| over control volumes with free pressure rows
     RealType lastFaceFluxDivSum = 0;   // sum of |sum F| over them
 
@@ -3876,6 +3882,15 @@ void wrapIntoSparseMatrix(SparseMatrix<int, RealType, cstone::execution::Gpu>& A
     cudaMemcpy(A.valuesPtr(),     d_values, nnz * sizeof(RealType),           cudaMemcpyDeviceToDevice);
 }
 
+// Apre's values are about to change, on every rank: the kept pressure solver's matrix and hierarchy are out of date.
+template<typename KeyType, typename RealType, typename ElementTag>
+void pressureMatrixChanged(NSStepper<KeyType, RealType, ElementTag>& s)
+{
+#ifdef MARS_ENABLE_HYPRE
+    if (s.pressureSolver) s.pressureSolver->invalidate_setup();
+#endif
+}
+
 // Rebuild the approximate pressure Jacobian from the same frozen coefficients as continuity.
 // Apre approximates B Q M^-1 B^T + (rho/dtEff) K_D; bare K supplies its first term.
 template<typename KeyType, typename RealType, typename ElementTag>
@@ -3959,6 +3974,7 @@ void refresh_outlet_pressure_operator(NSStepper<KeyType, RealType, ElementTag>& 
         }
         // Wrapping copied the values at setup. Refresh the actual matrix without reallocating CSR.
         // Prepared outlet solvers are created after this refresh and expire at step end.
+        pressureMatrixChanged(s);
         if (s.nnz > 0)
             check_cuda(cudaMemcpy(s.Apre.valuesPtr(), s.d_valuesPre.data(),
                                   size_t(s.nnz) * sizeof(RealType), cudaMemcpyDeviceToDevice));
@@ -4236,6 +4252,7 @@ template<typename KeyType, typename RealType, typename ElementTag>
 void faceFluxPressureOperator(NSStepper<KeyType, RealType, ElementTag>& s, const RealType* gamma)
 {
     faceFluxEnsureOutlets(s);
+    pressureMatrixChanged(s);
     assembleLaplacian<KeyType, RealType, ElementTag>(s, s.d_node_to_dof, s.d_valuesPre, s.laplacianVariant, gamma);
     const auto c = faceFluxConn(s);
     if (s.elementCount > 0)
@@ -7055,6 +7072,7 @@ void setupNSStepper(NSStepper<KeyType, RealType, ElementTag>& s,
         cudaDeviceSynchronize();
         pt.lap("implicit-advection velocity-matrix base snapshot");
     }
+    pressureMatrixChanged(s);
     wrapIntoSparseMatrix<RealType>(s.Apre, s.numOwnedDofs, s.numTotalDofs, s.nnz,
                                    s.d_rowPtr.data(), s.d_colInd.data(), s.d_valuesPre.data());
     // AddT exists when the DDT operator was assembled (hex OR tet now). If the
@@ -7698,14 +7716,17 @@ int solveOneComponent(NSStepper<KeyType, RealType, ElementTag>& s,
             }
             std::optional<HSol> fresh;
             const bool reuse = sweep && forceGmres && !precondMat && (&A == &s.Avel || &A == &s.Avel_bdf2);
-            auto& solver = reuse ? sweep->solver : fresh;
+            const bool keep = s.keepPressureSetup && s.useFaceFlux && !forceGmres && !precondMat && &A == &s.Apre;
+            auto& solver = reuse ? sweep->solver : keep ? s.pressureSolver : fresh;
             if (!solver)
             {
                 solver.emplace(MPI_COMM_WORLD, s.maxIter, s.tolerance, precond);
                 solver->setVerbose(false);
                 if (reuse) solver->enable_reuse();
+                if (keep) solver->keep_setup();
             }
             auto& hypreSolver = *solver;
+            if (keep) hypreSolver.set_controls(s.maxIter, s.tolerance, precond);
             // Hypre also needs coarse-level l1 norms when no coarsening occurs.
             if (s.outletPressureLift && outletPressure && precond == HSol::BOOMERAMG)
                 hypreSolver.setAMGCoarseRelaxType(18);
@@ -7752,6 +7773,8 @@ int solveOneComponent(NSStepper<KeyType, RealType, ElementTag>& s,
                           << " accepted=" << (converged ? 1 : 0)
                           << " (tol=" << s.tolerance << ")\n";
             }
+            // The next solve does not start on a hierarchy that failed.
+            if (keep && !converged) hypreSolver.invalidate_setup();
         }
 #else
         if (s.rank == 0)
@@ -11086,7 +11109,7 @@ void validatePenalisedProjection(const NSStepper<KeyType, RealType, ElementTag>&
 }
 
 // Rebuild beta and the pressure matrix when W, eta or dtEff changed: the same steps as setup (K with
-// gamma = beta, PSPG, the boundary rows), on the unchanged sparsity. Hypre is set up per solve.
+// gamma = beta, PSPG, the boundary rows), on the unchanged sparsity. Hypre is set up at the next solve.
 template<typename KeyType, typename RealType, typename ElementTag>
 void refreshPenalisedPressureOperator(NSStepper<KeyType, RealType, ElementTag>& s, RealType dt)
 {
@@ -11156,6 +11179,7 @@ void refreshPenalisedPressureOperator(NSStepper<KeyType, RealType, ElementTag>& 
         }
 
         // Wrapping copied the values at setup: refresh the matrix Hypre is given.
+        pressureMatrixChanged(s);
         if (s.nnz > 0)
             cudaCheckCall(cudaMemcpy(s.Apre.valuesPtr(), s.d_valuesPre.data(), size_t(s.nnz) * sizeof(RealType),
                                      cudaMemcpyDeviceToDevice));

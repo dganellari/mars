@@ -47,7 +47,7 @@ ctest --test-dir build-face-flux --output-on-failure
 Use a CUDA or HIP installation of this candidate with Hypre enabled. Configure the `MPIEXEC_*`
 CMake variables for the system's launcher.
 
-Run the 25 modes below on 1, 2 and 4 ranks: 75 tests. The eight prescribed-inflow cases use 6³ cells, five
+Run the 27 modes below on 1, 2 and 4 ranks: 81 tests. The eight prescribed-inflow cases use 6³ cells, five
 Tet4 each or one Hex8 with warped interior nodes. Each has inflow at x0, a do-nothing outlet at x1 and no-slip
 walls, with the openings' areas given per node as the rectangular dual of the face grid.
 
@@ -57,6 +57,7 @@ walls, with the openings' areas given per node as the rectangular dual of the fa
 | `{tet,hex}_{ddt,k}_source` | `useOpeningFluxSource = true`, as ldp_fsi runs |
 | `duct_forward`, `duct_reverse` | pressure-driven flow in a straight square duct, including a restart |
 | `velocity_sweep` | compare shared and fresh velocity setups on Hex8 with z slip, then solve a zero component after a nonzero one |
+| `pressure_setup_{tet,hex}` | the pressure solve's AMG setup kept until the matrix changes against one per solve, with a penalty that changes and BDF1 to BDF2; then a zero and a nonfinite right-hand side, and a new tolerance |
 | `cavity_mask` | prescribed velocities on shared nodes, opening backflow coefficients and wall gradients |
 | `tet_graph`, `tet_graph_diag` | pressure sparsity on a non-default stream, including a rank with no elements |
 | `duct_{tet,hex}` | a square duct driven by the pressure between two openings, run to steady state on two meshes, against the exact flow rate |

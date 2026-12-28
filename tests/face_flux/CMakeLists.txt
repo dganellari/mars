@@ -19,7 +19,7 @@ if(MARS_GPU_LANGUAGE STREQUAL "CUDA")
 endif()
 foreach(ranks IN ITEMS 1 2 4)
     foreach(mode IN ITEMS tet_ddt_scs tet_ddt_source tet_k_scs tet_k_source
-                          hex_ddt_scs hex_ddt_source hex_k_scs hex_k_source duct_forward duct_reverse velocity_sweep boundary failed reject cavity_mask projection_exchange tet_graph tet_graph_diag
+                          hex_ddt_scs hex_ddt_source hex_k_scs hex_k_source duct_forward duct_reverse velocity_sweep pressure_setup_tet pressure_setup_hex boundary failed reject cavity_mask projection_exchange tet_graph tet_graph_diag
                           duct_tet duct_hex duct_beta_node first_step_tet first_step_hex cavity_tet cavity_hex)
         add_test(NAME face_flux_${mode}_${ranks}
             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
