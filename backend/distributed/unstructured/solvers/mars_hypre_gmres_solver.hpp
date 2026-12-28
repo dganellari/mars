@@ -120,15 +120,28 @@ public:
     void enable_reuse(bool amg_cycle = false) {
         destroy();
         fixed_graph_updates_ = false;
+        keep_setup_ = false;
         reuse_enabled_ = true;
         amg_cycle_ = amg_cycle;
+    }
+    // enable_reuse for a caller that handles a failed solve: solve() returns false
+    // where enable_reuse aborts. Invalidate before changing matrix/map contents in place.
+    void keep_setup() {
+        destroy();
+        fixed_graph_updates_ = reuse_enabled_ = amg_cycle_ = false;
+        keep_setup_ = true;
+    }
+    // The constructor's controls. A change drops the prepared setup.
+    void set_controls(int maximum, RealType tolerance, PrecondType precond) {
+        if (maxIter_ != maximum || tolerance_ != tolerance || precondType_ != precond) invalidate_setup();
+        maxIter_ = maximum; tolerance_ = tolerance; precondType_ = precond;
     }
     // Device-map overload and nonempty owned partitions only. Invalidate before
     // changing CSR/map contents in place. Hypre may still rebuild its inner GPU CSR.
     // All numeric values and the AMG hierarchy are refreshed on every solve.
     void enable_fixed_graph_updates() {
         destroy();
-        reuse_enabled_ = false;
+        reuse_enabled_ = keep_setup_ = false;
         amg_cycle_ = false;
         fixed_graph_updates_ = true;
     }
@@ -164,9 +177,14 @@ public:
         if (fev) useFlexGmres_ = (std::string(fev) != "0");
     }
 
+    // A kept solver can outlive MPI_Finalize, after which Hypre cannot free its communicators.
     ~HypreGMRESSolver() {
-        destroy();
+        int finalized = 0;
+        MPI_Finalized(&finalized);
+        if (!finalized) destroy();
     }
+    HypreGMRESSolver(const HypreGMRESSolver&) = delete;
+    HypreGMRESSolver& operator=(const HypreGMRESSolver&) = delete;
 
     bool solve(const Matrix& A, const Vector& b, Vector& x,
                IndexType globalDofStart = 0, IndexType globalDofEnd = 0) {
@@ -198,7 +216,7 @@ public:
 
         HYPRE_Int m = static_cast<HYPRE_Int>(A.numRows());
         if (globalDofEnd == 0) globalDofEnd = globalDofStart + m;
-        if (reuse_enabled_ || fixed_graph_updates_) {
+        if (reuse_enabled_ || fixed_graph_updates_ || keep_setup_) {
             const bool same = prepared_ && matrix_ == &A
                 && (fixed_graph_updates_ || values_ == A.valuesPtr())
                 && row_offsets_ == A.rowOffsetsPtr() && columns_ == A.colIndicesPtr()
@@ -811,7 +829,7 @@ public:
         if (verbose_ && rank == 0) std::cout << "GMRES setup complete, starting solve..." << std::endl;
 
         if (setup_err == 0) ++setup_count_;
-        prepared_ = (reuse_enabled_ || fixed_graph_updates_) && setup_err == 0;
+        prepared_ = (reuse_enabled_ || fixed_graph_updates_ || keep_setup_) && setup_err == 0;
         return solve_vectors(b, x);
     }
 
@@ -890,6 +908,11 @@ public:
             int any_changed = 0;
             MPI_Allreduce(&changed, &any_changed, 1, MPI_INT, MPI_MAX, comm_);
             vectors_changed_ = any_changed != 0;
+        } else if (keep_setup_) {
+            int changed = !par_b_ || !par_x_ || (prepared_ && (previous_b != par_b_ || previous_x != par_x_));
+            int any_changed = 0;
+            MPI_Allreduce(&changed, &any_changed, 1, MPI_INT, MPI_MAX, comm_);
+            vectors_changed_ = any_changed != 0;
         } else if (fixed_graph_updates_ || true_residual_check_) {
             require_reuse(par_b_ && par_x_ && HYPRE_GetError() == 0, "vector update failed");
         }
@@ -912,6 +935,7 @@ public:
         const double solve_start = wall_stamp();
         report_progress("hypre_solve");
         if (!fixed_graph_updates_) MPI_Barrier(comm_);
+        if (keep_setup_) HYPRE_ClearAllErrors();
         HYPRE_Int solve_err = amg_cycle_
             ? HYPRE_BoomerAMGSolve(precond_, parcsr_A_, par_b_, par_x_)
             : useFlexGmres_
@@ -930,8 +954,9 @@ public:
             char errbuf[256];
             HYPRE_DescribeError(solve_err, errbuf);
             std::cerr << "[HypreGMRES] " << errbuf << "\n";
-            HYPRE_ClearAllErrors();
         }
+        // Hypre's error flag is sticky, on every rank: the next solve would inherit it.
+        if (solve_err != 0) HYPRE_ClearAllErrors();
         if (verbose_ && rank == 0) std::cout << "GMRES solve complete." << std::endl;
 
         // Read solution directly into device storage.
@@ -987,6 +1012,13 @@ public:
         const bool reused_jacobi = reuse_enabled_ && precondType_ == JACOBI;
         if (true_residual_check_ || (num_iterations == 0 && (fixed_graph_updates_ || reused_jacobi)))
             final_res_norm = true_relative_residual();
+        if (keep_setup_) {
+            // The same for a solve that Hypre gave up, on a nonfinite right-hand side for one.
+            int failed = (solve_err & ~HYPRE_ERROR_CONV) != 0;
+            MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm_);
+            if (failed) final_res_norm = std::numeric_limits<double>::quiet_NaN();
+            else if (num_iterations == 0) final_res_norm = true_relative_residual();
+        }
         lastNumIters_ = num_iterations;
         lastFinalRes_ = final_res_norm;
 
@@ -1586,7 +1618,7 @@ private:
     thrust::device_vector<IndexType> d_source_slots_;
     thrust::device_vector<HYPRE_BigInt> d_packed_columns_;
     thrust::device_vector<HYPRE_Real> d_packed_values_;
-    bool reuse_enabled_ = false, amg_cycle_ = false, prepared_ = false, vectors_changed_ = false;
+    bool reuse_enabled_ = false, keep_setup_ = false, amg_cycle_ = false, prepared_ = false, vectors_changed_ = false;
     int setup_count_ = 0;
     const Matrix* matrix_ = nullptr;
     const void *values_ = nullptr, *row_offsets_ = nullptr, *columns_ = nullptr, *map_ = nullptr;

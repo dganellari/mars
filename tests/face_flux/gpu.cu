@@ -224,15 +224,16 @@ struct Case
     using Domain  = mars::ElementDomain<Tag, Real, Key, cstone::execution::Gpu>;
     using Stepper = NSStepper<Key, Real, Tag>;
     Box box;
-    std::unique_ptr<Domain> domain;
+    std::shared_ptr<Domain> domain;
     std::unique_ptr<Stepper> s;
     using Flow = mars::fem::ProjectionFlow<Stepper, Real>;
     std::unique_ptr<Flow> flow;
+    // shared: another case's mesh, to compare the face fluxes (on several ranks two meshes order their elements differently).
     Case(int rank, int ranks, PressureSolveKind solve, bool source, bool outlet_area = true, Box box_ = Box(6),
-         Regime regime = Regime())
-        : box(box_)
+         Regime regime = Regime(), std::shared_ptr<Domain> shared = nullptr)
+        : box(box_), domain(shared)
     {
-        domain               = make_domain<Tag>(box, rank, ranks);
+        if (!domain) domain  = make_domain<Tag>(box, rank, ranks);
         s                    = std::make_unique<Stepper>(*domain, SolverKind::Hypre, 256, 2000, 1e-10, rank, ranks);
         s->Uinf              = 1;
         s->uinfBase          = 1;
@@ -653,6 +654,80 @@ void check_velocity_sweep(int rank, int ranks)
     require(sweep.solver && sweep.solver->get_setup_count() == 1 &&
             sweep.solver->getLastSolutionMax() == 0. && sweep.solver->getLastFinalResidual() == 0.,
             "Expected one setup and an exact zero solution and residual");
+}
+
+// The pressure solve's setup kept from step to step against one per solve: the same flow, also when the
+// penalty or the step's dt changes the matrix, and one setup per matrix.
+template<class Tag>
+void check_pressure_setup(int rank, int ranks)
+{
+    Regime regime;
+    regime.convection = true;
+    Case<Tag> kept(rank, ranks, PressureSolveKind::DDT, true, true, Box(6), regime);
+    Case<Tag> fresh(rank, ranks, PressureSolveKind::DDT, true, true, Box(6), regime, kept.domain);
+    fresh.s->keepPressureSetup = false;
+    kept.flow->startFromFields();
+    fresh.flow->startFromFields();
+    // The Brinkman penalty of a solid that fills the box up to x = x0 + end.
+    auto penalise = [](Case<Tag>& c, double end) {
+        auto W       = host(c.s->d_massNode);
+        const auto x = host(c.domain->getNodeX());
+        for (size_t i = 0; i < W.size(); ++i)
+            if (x[i] - Box::x0 > end) W[i] = 0;
+        cstone::DeviceVector<Real> d;
+        upload(W, d);
+        setPenalisedProjection(*c.s, d.data(), 1e4);
+    };
+    // The largest difference over all ranks, relative to scale.
+    auto difference = [](const auto& a, const auto& b, double scale) {
+        const auto x = host(a), y = host(b);
+        double d = x.size() == y.size() ? 0 : 1e300;
+        for (size_t i = 0; d < 1e300 && i < x.size(); ++i)
+            d = std::isfinite(x[i]) && std::isfinite(y[i]) ? std::max(d, std::abs(x[i] - y[i]) / scale) : 1e300;
+        MPI_Allreduce(MPI_IN_PLACE, &d, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        return d;
+    };
+    // BDF1, BDF2 (another dt in beta), the same matrix twice, a larger solid, the same matrix.
+    const int setups[] = {1, 2, 2, 2, 3, 3};
+    for (int step = 0; step < 6; ++step)
+    {
+        if (step == 0 || step == 4)
+        {
+            penalise(kept, step ? .6 : .3);
+            penalise(fresh, step ? .6 : .3);
+        }
+        require(fresh.flow->step(), "The step with a fresh setup failed");
+        require(kept.flow->step(), "The step with a kept setup failed");
+        const auto p = host(fresh.s->d_p);
+        double largest = 1;
+        for (double value : p) largest = std::max(largest, std::abs(value));
+        MPI_Allreduce(MPI_IN_PLACE, &largest, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        const double dp = difference(kept.s->d_p, fresh.s->d_p, largest);
+        const double du = std::max({difference(kept.s->d_u, fresh.s->d_u, 1), difference(kept.s->d_v, fresh.s->d_v, 1),
+                                    difference(kept.s->d_w, fresh.s->d_w, 1)});
+        const double df = difference(kept.s->d_faceFlux, fresh.s->d_faceFlux, 1);
+        if (rank == 0)
+            std::cout << "kept against fresh setup, step " << step << ": pressure " << dp << ", velocity " << du
+                      << ", face flux " << df << "\n";
+        require(std::max({dp, du, df}) <= 1e-7, "Keeping the pressure setup changed the flow");
+        require(kept.s->pressureSolver && kept.s->pressureSolver->get_setup_count() == setups[step],
+                "Expected one pressure setup per matrix");
+        require(!fresh.s->pressureSolver, "keepPressureSetup = false kept a solver");
+    }
+
+    // Hypre returns early on a zero and on a nonfinite right-hand side, after a solve that left its residual.
+    auto& s    = *kept.s;
+    auto solve = [&](Real rhs) {
+        cstone::DeviceVector<Real> b(s.numOwnedDofs, rhs), x(s.numTotalDofs, 0.), q(s.nodeCount, 0.);
+        return solveOneComponent<Key, Real, Tag>(s, b, x, q, s.Apre, KrylovHint::GMRES);
+    };
+    require(solve(1.) > 0, "Nonzero pressure solve failed");
+    require(solve(0.) == 0 && s.pressureSolver->getLastFinalResidual() == 0., "A zero right-hand side is not solved at once");
+    require(s.pressureSolver->get_setup_count() == 3, "The same matrix was set up again");
+    require(solve(std::numeric_limits<Real>::quiet_NaN()) == -2, "A nonfinite right-hand side passed as solved");
+    require(solve(1.) > 0 && s.pressureSolver->get_setup_count() == 4, "The solve after a failed one needs a new setup");
+    s.tolerance *= .1;
+    require(solve(1.) > 0 && s.pressureSolver->get_setup_count() == 5, "A new tolerance needs a new setup");
 }
 
 // The exact flow rate through a square duct of side 1 at pressure gradient G (White, Viscous Fluid Flow,
@@ -1148,6 +1223,10 @@ int main(int argc, char** argv)
             check_duct(rank, ranks, mode == "duct_reverse" ? -1. : 1.);
         else if (mode == "velocity_sweep")
             check_velocity_sweep(rank, ranks);
+        else if (mode == "pressure_setup_tet")
+            check_pressure_setup<mars::TetTag>(rank, ranks);
+        else if (mode == "pressure_setup_hex")
+            check_pressure_setup<mars::HexTag>(rank, ranks);
         else if (mode == "duct_tet")
             check_steady_duct<mars::TetTag>(rank, ranks);
         else if (mode == "duct_hex")
