@@ -26,6 +26,7 @@ struct Krylov
     double R[restart][restart], cs[restart], sn[restart], g[restart + 1];
     double tolerance, initial, norm;
     int stop;
+    double defect[restart][restart], defect_squared;
 };
 MARS_Q21_DEV double sum(int tid, double* tmp, double v)
 {
@@ -138,9 +139,96 @@ MARS_Q21_KERNEL void column_norm(double* norm, int j, Krylov* h)
 enum class ArnoldiNorm
 {
     explicit_norm,
-    pythagorean
+    pythagorean,
+    gram
 };
 constexpr int retry_norm = 2;
+// Read each basis column once for both V^T w and the new column of V^T V.
+// Twice the tile length keeps the workspace close to that of a single dot pass.
+MARS_Q21_KERNEL void
+gram_tiles(Ownership own, int n, int tiles, int count, const double* basis, const double* w, double* partial)
+{
+    MARS_Q21_LANE;
+    MARS_Q21_SCRATCH;
+    const double* last = basis + (count - 1) * n;
+#ifdef __CUDACC__
+    int tile = blockIdx.x;
+    {
+#else
+    for (int tile = 0; tile < tiles * (count + 1); ++tile)
+    {
+#endif
+        const int col = tile / tiles, base = (tile % tiles) * (2 * tile_size);
+        const double* x = col == count ? w : basis + col * n;
+        double b = 0., gram = 0.;
+        for (int i = base + tid; i < n && i < base + 2 * tile_size; i += lanes)
+        {
+            if (!own.owns(i)) continue;
+            b += x[i] * w[i];
+            if (col < count) gram += x[i] * last[i];
+        }
+        b = sum(tid, tmp, b);
+        if (!tid) partial[col == count ? tile + count * tiles : tile] = b;
+        if (col < count)
+        {
+            gram = sum(tid, tmp, gram);
+            if (!tid) partial[tile + count * tiles] = gram;
+        }
+    }
+}
+
+MARS_Q21_KERNEL void gram_column(int j, double* alpha, Krylov* h)
+{
+    MARS_Q21_LANE;
+    MARS_Q21_SCRATCH;
+    const int count = j + 1;
+    double change   = 0.;
+    for (int k = tid; k < count; k += lanes)
+    {
+        const double d  = double(k == j) - alpha[count + k];
+        h->defect[k][j] = h->defect[j][k] = d;
+        change += (k == j ? 1. : 2.) * d * d;
+    }
+    change = sum(tid, tmp, change);
+    // The second projection gives V^T(w - Vb) = (I - V^T V)b for b = V^T w.
+    double projected = 0.;
+    for (int k = tid; k < count; k += lanes)
+    {
+        double correction = 0.;
+        for (int i = 0; i < count; ++i)
+            correction += h->defect[k][i] * alpha[i];
+        h->R[k][j] = alpha[k] + correction;
+        projected += alpha[k] * h->R[k][j];
+    }
+    projected = sum(tid, tmp, projected);
+    if (!tid)
+    {
+        h->defect_squared   = (j ? h->defect_squared : 0.) + change;
+        const double square = alpha[2 * count], residual = square - projected;
+        // The omitted norm terms are quadratic in the Gram defect. Recompute
+        // the second pass explicitly if the basis drifts or cancellation is large.
+        const bool safe = h->defect_squared <= DBL_EPSILON && square <= DBL_MAX && residual >= DBL_MIN &&
+                          residual <= square && residual > square / 4096.;
+        alpha[count] = safe ? ::sqrt(residual) : 0.;
+    }
+    MARS_Q21_SYNC();
+    for (int k = tid; k < count; k += lanes)
+    {
+        if (alpha[count] > 0.)
+            alpha[k] = h->R[k][j];
+        else
+            h->R[k][j] = alpha[k];
+    }
+    MARS_Q21_SYNC();
+    if (!tid)
+    {
+        if (alpha[count] > 0.)
+            rotate_column(j, alpha[count], h);
+        else
+            h->stop = retry_norm;
+    }
+}
+
 MARS_Q21_KERNEL void second_pass_norm(int j, double* alpha, Krylov* h)
 {
     MARS_Q21_LANE;
@@ -180,8 +268,8 @@ struct ParallelArnoldi
     ArnoldiNorm norm           = ArnoldiNorm::pythagorean;
     unsigned long long retries = 0;
     explicit ParallelArnoldi(int n)
-        : partial(((n + tile_size - 1) / tile_size) * (restart + 1))
-        , alpha(restart + 1)
+        : partial(((n + tile_size - 1) / tile_size + 1) * (restart + 1))
+        , alpha(2 * restart + 1)
     {
     }
     template<bool include_norm>
@@ -195,10 +283,27 @@ struct ParallelArnoldi
     }
     int apply(const Exchange& ex, int n, int j, double* basis, double* w, Krylov* h)
     {
-        dots<false>(ex, n, j + 1, basis, w);
-        MARS_Q21_RUN(save_column, j + 1, j, alpha.p, h, false);
-        MARS_Q21_RUN(subtract_columns<false>, n, n, j, basis, alpha.p, w);
-        if (norm == ArnoldiNorm::pythagorean)
+        if (norm == ArnoldiNorm::gram)
+        {
+            const int tiles = (n + 2 * tile_size - 1) / (2 * tile_size);
+            const int count = j + 1, columns = 2 * count + 1;
+            MARS_Q21_RUN(gram_tiles, 128 * tiles * (count + 1), ex.owned, n, tiles, count, basis, w, partial.p);
+            MARS_Q21_RUN(finish_dots, 128 * columns, tiles, columns - 1, partial.p, alpha.p);
+            ex.reduce(alpha.p, columns);
+            MARS_Q21_RUN(gram_column, 1, j, alpha.p, h);
+            MARS_Q21_RUN(subtract_columns<true>, n, n, j, basis, alpha.p, w);
+            const int stop = scalar(&h->stop);
+            if (stop != retry_norm) return stop;
+            // The first pass is already in w and its coefficients are in R.
+            ++retries;
+        }
+        else
+        {
+            dots<false>(ex, n, j + 1, basis, w);
+            MARS_Q21_RUN(save_column, j + 1, j, alpha.p, h, false);
+            MARS_Q21_RUN(subtract_columns<false>, n, n, j, basis, alpha.p, w);
+        }
+        if (norm != ArnoldiNorm::explicit_norm)
         {
             dots<true>(ex, n, j + 1, basis, w);
             MARS_Q21_RUN(second_pass_norm, 1, j, alpha.p, h);

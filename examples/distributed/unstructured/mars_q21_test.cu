@@ -187,11 +187,68 @@ void check_box_inverse(Mesh mesh, const Exchange& ex, int ranks)
     for (int i = 0; i < total; ++i)
         require(std::abs((y[i] - y[0]) - (x[i] - x[0])) < 1.e-12, "auxiliary pressure inverse");
 }
+void check_gram(int rank, int ranks)
+{
+    // Leave a partial tile and distribute the three components by node.
+    constexpr int stride = 685, n = 3 * stride;
+    std::vector<int> owners(stride);
+    for (int i = 0; i < stride; ++i) owners[i] = i % ranks;
+    Buffer<int> d_owner(stride);
+    d_owner.put(owners.data());
+    OwnerExchange exchange({d_owner.p, rank, stride}, stride);
+    ParallelArnoldi op(n);
+    Buffer<> basis((restart + 1) * n), work(n);
+    Buffer<Krylov> state(1);
+    auto compare = [&](int j, double drift, double tail, unsigned retries)
+    {
+        std::vector<double> v(basis.n, 0.), w(n, 0.);
+        for (int k = 0; k <= j; ++k)
+        {
+            v[k * n + k] = 1.;
+            w[k]         = .25;
+        }
+        v[j * n] += drift;
+        w[n - 1] = tail;
+        auto run = [&](ArnoldiNorm mode)
+        {
+            Krylov initial{};
+            for (int k = 0; k < j; ++k) initial.cs[k] = 1.;
+            initial.g[j]           = 1.;
+            initial.tolerance      = 1.e-14;
+            initial.defect_squared = j ? 0. : 1.; // A restart must discard the preceding basis.
+            state.put(&initial);
+            basis.put(v.data());
+            work.put(w.data());
+            op.norm = mode;
+            const int stop = op.apply(exchange, n, j, basis.p, work.p, state.p);
+            require(stop == (tail == 0.), "Arnoldi stop");
+        };
+        run(ArnoldiNorm::explicit_norm);
+        const auto ref = basis.read();
+        const auto column = state.read()[0];
+        const auto before = op.retries;
+        run(ArnoldiNorm::gram);
+        require(op.retries - before == retries, "unexpected Gram fallback");
+        const auto actual = basis.read();
+        const auto result = state.read()[0];
+        for (int k = 0; k <= j; ++k)
+            require(std::abs(result.R[k][j] - column.R[k][j]) < 2.e-14, "Gram Hessenberg column");
+        for (int i = (j + 1) * n; i < (j + 2) * n; ++i)
+            require(std::abs(actual[i] - ref[i]) < 2.e-14, "Gram basis vector");
+        require(std::abs(result.g[j + 1] - column.g[j + 1]) < 2.e-14, "Gram residual");
+    };
+    compare(0, 0., .5, 0);
+    compare(restart - 1, 1.e-10, .5, 0);
+    compare(restart - 1, 0., 1.e-11, 1);
+    compare(restart - 1, 0., 0., 2);
+    compare(restart - 1, 1.e-5, .5, 2);
+}
 enum class Preconditioning
 {
     standard,
     box,
-    box_local_momentum
+    box_local_momentum,
+    box_gram
 };
 void run_reference(int N,
                    int ranks,
@@ -246,6 +303,11 @@ void run_reference(int N,
         }
         require(rejected, "invalid momentum sweep count accepted");
         solver.set_local_momentum_sweeps(4);
+    }
+    if (choice == Preconditioning::box_gram)
+    {
+        solver.set_local_momentum_sweeps(8);
+        solver.set_arnoldi_norm(ArnoldiNorm::gram);
     }
     // Transporting a constant exposes the net corrected flux at each free Q2 node.
     FixedDiffusion fixed(mesh);
@@ -420,6 +482,7 @@ void run_reference(int N,
 void run(int N, int ranks, int ne, int n, int m, const int* ids, const int* pid, const int* gid,
          const OwnerExchange& owners, const char* path)
 {
+    check_gram(owners.owned.rank, ranks);
     for (HaloMode mode : {HaloMode::owner,HaloMode::direct,HaloMode::overlap})
     {
         if (ranks==1 && mode!=HaloMode::direct) continue;
@@ -432,6 +495,8 @@ void run(int N, int ranks, int ne, int n, int m, const int* ids, const int* pid,
             run_reference(N, ranks, ne, n, m, ids, pid, gid, ex, path, Preconditioning::box);
             if (!owners.owned.rank) std::printf("CONTROL local-momentum\n");
             run_reference(N, ranks, ne, n, m, ids, pid, gid, ex, path, Preconditioning::box_local_momentum);
+            if (!owners.owned.rank) std::printf("CONTROL gram\n");
+            run_reference(N, ranks, ne, n, m, ids, pid, gid, ex, path, Preconditioning::box_gram);
         }
     }
 }

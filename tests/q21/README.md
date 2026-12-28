@@ -86,6 +86,20 @@ Smaller cubes often ran faster with fewer sweeps. Compare complete step
 times because the GMRES iteration count can change. The momentum
 equation, stopping test and pressure settings stay the same.
 
+## Optional one-reduction Arnoldi step
+
+Call `solver.set_arnoldi_norm(q21::ArnoldiNorm::gram)` on all ranks to
+try one global sum per Arnoldi step in both GMRES solves. The default
+uses two. The single sum includes the dot products of the newest basis
+vector with the preceding vectors and itself. These give the second
+orthogonalization correction without a second exchange.
+
+If the basis loses orthogonality or the norm estimate risks cancellation,
+the solver recomputes the second projection explicitly. The existing
+norm retry remains available. `solver.norm_retries()` counts the extra
+reductions. GMRES still checks the true residual before accepting a solve.
+The pressure grid sum and shared-node exchanges are unchanged.
+
 ## Run on a CPU
 
 From the repository root, use CMake 3.22 or later, a C++20 compiler and MPI.
@@ -128,6 +142,9 @@ with owner-based, direct and overlapped halo exchange. The direct test
 checks the box preconditioner with both the default momentum sweeps and
 four local sweeps against the same reference fields. It also tests the
 grid sum and inverse and rejects inconsistent grid sizes.
+It also runs both flows with eight local sweeps and the one-reduction
+step. Separate checks cover a partially filled tile, a restart, a
+nearly dependent direction and an exact zero residual.
 
 CTest registers 1, 2 and 4 ranks. For a larger CPU check, run
 `mpiexec -n 8 build-q21/mars_q21_test tests/q21/cube6.bin` from the
