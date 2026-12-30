@@ -248,7 +248,8 @@ enum class Preconditioning
     standard,
     box,
     box_local_momentum,
-    box_gram
+    box_gram,
+    box_overlap
 };
 void run_reference(int N,
                    int ranks,
@@ -304,10 +305,11 @@ void run_reference(int N,
         require(rejected, "invalid momentum sweep count accepted");
         solver.set_local_momentum_sweeps(4);
     }
-    if (choice == Preconditioning::box_gram)
+    if (choice == Preconditioning::box_gram || choice == Preconditioning::box_overlap)
     {
         solver.set_local_momentum_sweeps(8);
         solver.set_arnoldi_norm(ArnoldiNorm::gram);
+        if (choice == Preconditioning::box_overlap) solver.set_momentum_schedule(MomentumSchedule::overlap_both);
     }
     // Transporting a constant exposes the net corrected flux at each free Q2 node.
     FixedDiffusion fixed(mesh);
@@ -497,6 +499,8 @@ void run(int N, int ranks, int ne, int n, int m, const int* ids, const int* pid,
             run_reference(N, ranks, ne, n, m, ids, pid, gid, ex, path, Preconditioning::box_local_momentum);
             if (!owners.owned.rank) std::printf("CONTROL gram\n");
             run_reference(N, ranks, ne, n, m, ids, pid, gid, ex, path, Preconditioning::box_gram);
+            if (!owners.owned.rank) std::printf("CONTROL velocity-overlap\n");
+            run_reference(N, ranks, ne, n, m, ids, pid, gid, ex, path, Preconditioning::box_overlap);
         }
     }
 }

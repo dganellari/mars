@@ -52,17 +52,27 @@ struct Messages
         require(send.size() == p.size() + 1 && recv.size() == send.size() && send[0] == 0 && recv[0] == 0,
                 "peer offsets");
     }
+    void receive(double* dst, int width) const
+    {
+        require(!pending, "early halo transfer already in flight");
+        for (size_t j=0; j<peer.size(); ++j)
+        {
+            const int m = width*(recv[j+1]-recv[j]);
+            if (m) require(MPI_Irecv(dst+width*recv[j], m, MPI_DOUBLE, peer[j], 20213,
+                                      MPI_COMM_WORLD, &request[pending++]) == MPI_SUCCESS, "early halo receive");
+        }
+    }
     template<class T>
-    void post(T* src, T* dst, int width, int tag) const
+    void post(T* src, T* dst, int width, int tag, bool early=false) const
     {
         static_assert(std::is_same_v<T, double> || std::is_same_v<T, int>);
         const auto type = std::is_same_v<T, double> ? MPI_DOUBLE : MPI_INT;
-        require(!pending, "halo transfer already in flight");
-        int k = 0;
+        require(early || !pending, "halo transfer already in flight");
+        int k = pending;
 #ifdef __CUDACC__
         check(cudaStreamSynchronize(0));
 #endif
-        for (size_t j = 0; j < peer.size(); ++j)
+        if (!early) for (size_t j = 0; j < peer.size(); ++j)
         {
             int m = width * (recv[j + 1] - recv[j]);
             if (m)
@@ -249,18 +259,28 @@ void sort_plan(T* x, int n)
     std::sort(x, x + n);
 #endif
 }
+MARS_Q21_KERNEL void omit_fixed(int n, Slot* slots, const int* wall)
+{
+    MARS_Q21_LOOP(i,n) if (slots[i].peer != INT_MAX && wall[slots[i].local]) slots[i].peer=INT_MAX;
+}
 class Plan
 {
     int rank, stride, max_fields, count = 0;
     std::unique_ptr<Buffer<int>> ids;
     std::unique_ptr<Buffer<Term>> terms;
     std::unique_ptr<Messages> comm;
-    std::unique_ptr<Buffer<>> src, dst;
+    std::unique_ptr<Buffer<>> src;
+    mutable std::unique_ptr<Buffer<>> dst, spare;
     mutable double* active = nullptr;
     mutable int fields     = 0;
 
 public:
-    Plan(const Map& h, int n, int me, int nc)
+    bool early = false;
+    Plan(const Map& h, int n, int me, int nc, const int* wall=nullptr)
+        : Plan(h,n,me,nc,sending(h),receiving(h),wall) {}
+
+    template<class Topo>
+    Plan(const Topo& h, int n, int me, int nc, const int* send_ids, const int* recv_ids, const int* wall)
         : rank(me)
         , stride(n)
         , max_fields(nc)
@@ -283,8 +303,8 @@ public:
 #endif
         if (ns)
         {
-            MARS_Q21_RUN(list_sharers, ns, ns, sending(h), targets, heads.p, next.p, remote.p);
-            MARS_Q21_RUN(multiplicity, ns, ns, sending(h), heads.p, next.p, counter.p);
+            MARS_Q21_RUN(list_sharers, ns, ns, send_ids, targets, heads.p, next.p, remote.p);
+            MARS_Q21_RUN(multiplicity, ns, ns, send_ids, heads.p, next.p, counter.p);
         }
         int width = counter.read()[0];
         require(MPI_Allreduce(MPI_IN_PLACE, &width, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS, "plan width");
@@ -293,11 +313,12 @@ public:
         Buffer<Slot> slots(cap);
         Buffer<int> from_owner(room(1LL * ns * width)), to_ghost(room(1LL * ng * width));
         if (ns)
-            MARS_Q21_RUN(owner_plan, ns, ns, sending(h), heads.p, next.p, remote.p, me, width, from_owner.p, slots.p);
+            MARS_Q21_RUN(owner_plan, ns, ns, send_ids, heads.p, next.p, remote.p, me, width, from_owner.p, slots.p);
         halo.post(from_owner.p, to_ghost.p, width, 20212);
         halo.wait();
-        if (ng) MARS_Q21_RUN(ghost_plan, ng, ng, receiving(h), source, width, to_ghost.p, slots.p + ns);
+        if (ng) MARS_Q21_RUN(ghost_plan, ng, ng, recv_ids, source, width, to_ghost.p, slots.p + ns);
         // Both directions use the same (owner rank, owner's local number) ordering.
+        if (wall) { MARS_Q21_RUN(omit_fixed,cap,cap,slots.p,wall); }
         sort_plan(slots.p, cap);
         ids   = std::make_unique<Buffer<int>>(cap);
         terms = std::make_unique<Buffer<Term>>(cap);
@@ -328,18 +349,37 @@ public:
             offsets.push_back(r.begin);
         }
         offsets.push_back(count);
+        if (!count) return;
         comm = std::make_unique<Messages>(dest, offsets, offsets);
         sort_plan(terms->p, count);
         src = std::make_unique<Buffer<>>(room(1LL * count * nc));
         dst = std::make_unique<Buffer<>>(room(1LL * count * nc));
+        spare = std::make_unique<Buffer<>>(room(1LL * count * nc));
+    }
+    const std::vector<int>& neighbours() const
+    {
+        static const std::vector<int> empty;
+        return comm ? comm->peer : empty;
+    }
+    const std::vector<int>& offsets() const
+    {
+        static const std::vector<int> empty{0};
+        return comm ? comm->send : empty;
     }
     SharedNodes shared() const { return {count, count ? ids->p : nullptr}; }
     void start(double* x, int nc) const
     {
         if (!count) return;
         require(!active && (nc == 1 || nc == max_fields), "invalid or overlapping halo exchange");
+        // The last ordered sum may still read dst. The previous pack fence
+        // has already retired the read of spare, even after a mode switch.
+        if (early)
+        {
+            dst.swap(spare);
+            comm->receive(dst->p, nc);
+        }
         MARS_Q21_RUN(pack_fields, count, count, ids->p, stride, nc, x, src->p);
-        comm->post(src->p, dst->p, nc, 20213);
+        comm->post(src->p, dst->p, nc, 20213, early);
         active = x;
         fields = nc;
     }

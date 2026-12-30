@@ -137,6 +137,28 @@ class HaloExchange final : public Exchange
     std::unique_ptr<direct::Plan> velocity, pressure;
 
 public:
+    std::unique_ptr<direct::Plan> free_velocity;
+    bool trim=false;
+    void prescribed(const int* wall)
+    {
+        if (velocity) free_velocity=std::make_unique<direct::Plan>(owners.velocity,owned.stride,owned.rank,3,wall);
+    }
+    const std::unique_ptr<direct::Plan>& vector_plan() const { return trim ? free_velocity : velocity; }
+    void tune(bool early,bool filter)
+    {
+        if (velocity) velocity->early=pressure->early=free_velocity->early=early;
+        trim=filter;
+    }
+    void report(double* sizes) const
+    {
+        if (!velocity) return;
+        sizes[0]=velocity->shared().count;
+        sizes[1]=free_velocity->shared().count;
+        sizes[2]=pressure->shared().count;
+        sizes[3]=velocity->neighbours().size();
+        sizes[4]=free_velocity->neighbours().size();
+        sizes[5]=pressure->neighbours().size();
+    }
     explicit HaloExchange(const OwnerExchange& topology, HaloMode choice = HaloMode::direct)
         : Exchange(topology.owned)
         , owners(topology)
@@ -150,7 +172,22 @@ public:
     void assemble(double* x, int components, bool q1) const override
     {
         if (!velocity) return owners.assemble(x, components, q1);
-        (q1 ? pressure : velocity)->sum(x, components);
+        (q1 ? pressure : (components==3 ? vector_plan() : velocity))->sum(x, components);
+    }
+    SharedNodes velocity_boundary() const override
+    {
+        return velocity ? velocity->shared() : SharedNodes{};
+    }
+    void start_velocity(double* x) const override
+    {
+        if (velocity)
+            vector_plan()->start(x, 3);
+        else
+            owners.assemble(x, 3, false);
+    }
+    void finish_velocity(double* x) const override
+    {
+        if (velocity) vector_plan()->finish(x);
     }
     SharedNodes pressure_boundary() const override
     {
@@ -169,7 +206,7 @@ public:
     }
     void sum_grid(double* values, double* scratch, int count) const override
     {
-        owners.sum_grid(values, scratch, count);
+        owners.sum_grid(values,scratch,count);
     }
     void reduce(double* values, int count) const override { owners.reduce(values, count); }
 };

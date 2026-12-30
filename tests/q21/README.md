@@ -163,3 +163,43 @@ component order. Each pressure field contains one 7³ array. The z index
 varies fastest, then y, then x. The file contains 68,654 little-endian
 64-bit floating-point values without a header. CMake verifies its SHA-256
 checksum at configure time.
+
+## Experimental momentum correction on fixed cubes
+
+Build the optional `mars_q21_bench` target with the same configuration as
+`mars_q21_test`. The standalone host build in this directory also provides
+that target. The CUDA benchmark expects Slurm placement and GPU-aware MPI.
+Use 1, 2, 4 or 8 ranks, a cube size divisible by four from 4 through 64,
+and a separate writable reference prefix for each mesh, flow and run type.
+For example, from a host build directory:
+
+```sh
+mpiexec -n 1 ./mars_q21_bench ref16 16 wall scale write
+mpiexec -n 8 ./mars_q21_bench ref16 16 wall scale read
+```
+
+The first run writes the final state to `ref16-4.bin`. The second checks
+each configuration against it. Use `abc` for moving boundary velocities.
+Use `long` in both commands for 128 steps and five reference checkpoints.
+The one-rank run always uses eight local sweeps. On multiple ranks the four
+arms in the log are
+
+0. Eight local sweeps without a coarse momentum correction.
+1. Six local sweeps after a coarse correction using atomic restriction.
+2. The same correction with tensor-product restriction.
+3. Six local sweeps on the original residual, concurrently with the tensor
+   correction on CUDA. Add the weighted coarse result after both finish.
+
+For each arm take the median of the second time in `BLOCK` for rounds
+1 through 8 and divide by four steps. Round 0 is cold and round 9 adds
+synchronization for profiling. The last two arms differ in both the
+preconditioner and the execution schedule.
+
+The tensor kernel groups rank-local nodes into logical 8×8×8 patches.
+Each block contracts along the three axes before adding eight corner
+values for one velocity component. Two Jacobi sweeps from zero need
+only one layer of neighbouring coarse right-hand sides. Setup still
+replicates the coarse matrix and builds a rank mask. This experiment
+requires a fixed logical cube with prescribed boundary velocity.
+The standalone eight-rank test `mars_q21_patch_parity` checks the result
+against full assembly on three synthetic partitions.

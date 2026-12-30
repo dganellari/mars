@@ -5,6 +5,7 @@
 #include "q21/momentum_pc.hpp"
 #include "q21/convection.hpp"
 #include "q21/pressure_geometry.hpp"
+#include "q21/momentum_grid.hpp"
 
 namespace mars::fem::q21
 {
@@ -25,6 +26,51 @@ MARS_Q21_KERNEL void combine(int n, double* x, const double* a, double factor)
     MARS_Q21_LOOP(i, n) x[i] += factor * a[i];
 }
 
+MARS_Q21_KERNEL void setup_lift(
+    Mesh m, const double* local_mass, const double* diag, const double* den, int rank, double* scale, int* copies)
+{
+    MARS_Q21_LOOP(i, m.n)
+    {
+        const double d = local_mass[i] + diag[i];
+        scale[i]       = d > 0. ? sqrt(d / den[i]) : 0.;
+        copies[i]      = rank;
+    }
+}
+MARS_Q21_KERNEL void scale_rhs(Mesh m, const double* scale, const double* r, double* out)
+{
+    MARS_Q21_LOOP(k, 3 * m.n)
+    {
+        double f = scale[k % m.n];
+        out[k]   = f > 0. ? r[k] / f : 0.;
+    }
+}
+MARS_Q21_KERNEL void local_action(Mesh m,
+                                  const double* scale,
+                                  const double* mass,
+                                  const double* den,
+                                  const double* w,
+                                  const double* z,
+                                  double* y,
+                                  double dt,
+                                  double a)
+{
+    MARS_Q21_LOOP(k, 3 * m.n)
+    {
+        int i    = k % m.n;
+        double f = scale[i];
+        // The jump disappears when summed with weights f over all copies.
+        y[k] =
+            m.wall[i] || !f ? 0. : (mass[i] * z[k] + dt * y[k] + a * den[i] * (w[k] - f * f * z[k])) / (m.mass[i] * f);
+    }
+}
+enum class MomentumSchedule
+{
+    direct,
+    split,
+    overlap_input,
+    overlap_both
+};
+
 // Fixed trilinear hexes, prescribed velocity on the entire boundary.
 // The pressure is kinematic. Only its increment has zero volume mean.
 class Projection
@@ -40,6 +86,136 @@ class Projection
     PressureGeometry geometry;
     PressurePC pc;
     MomentumPC velocity_pc;
+    std::unique_ptr<Buffer<int>> velocity_order;
+    int boundary_elements     = 0;
+    MomentumSchedule schedule = MomentumSchedule::direct;
+
+    std::unique_ptr<RootGrid> root;
+    std::unique_ptr<Buffer<>> coarse_u;
+    int use_root    = 0;
+    bool concurrent = false;
+    double penalty  = 0.;
+    Buffer<> scale{m.n};
+    Buffer<int> copies{m.n};
+    void jump_action(const double* r, double* z, double* y)
+    {
+        // Save the unassembled direction before the shared sum overwrites it.
+        MARS_Q21_RUN(scale_rhs, 3 * m.n, m, scale.p, r, y);
+        if (use_root)
+        {
+            auto& v = velocity_pc;
+            require(v.local_sweeps >= 2 && v.interval > 0., "invalid local smoother");
+#ifdef __CUDACC__
+            require(!concurrent || pc.side != nullptr, "no smoothing stream");
+#endif
+            // Additive smoothing uses the original RHS. The two streams
+            // meet before the coarse update is added to the local result.
+            const int n         = 3 * m.n;
+            const double center = 1. + v.interval * .5, half = 1. - v.interval * .5;
+            double alpha    = 1. / center;
+            double* current = v.local_sweeps % 2 ? z : v.work.p;
+            double* next    = v.local_sweeps % 2 ? v.work.p : z;
+            auto run        = [&](int first, int end, bool async)
+            {
+                for (int j = first; j < end; ++j)
+                {
+                    if (!j)
+                    {
+#ifdef __CUDACC__
+                        if (async)
+                        {
+                            interface_first<<<(n + 127) / 128, 128, 0, pc.side->stream>>>(
+                                m, v.denominator.p, y, current, alpha, v.local_mass.p, v.diagonal.p, v.impedance);
+                            check(cudaGetLastError());
+                            continue;
+                        }
+#endif
+                        MARS_Q21_RUN(interface_first, n, m, v.denominator.p, y, current, alpha, v.local_mass.p,
+                                     v.diagonal.p, v.impedance);
+                        continue;
+                    }
+                    const double gamma = half * half * alpha * (j == 1 ? .5 : .25);
+                    alpha              = 1. / (center - gamma);
+#ifdef __CUDACC__
+                    if (async)
+                    {
+                        interface_sweep<<<(n + 127) / 128, 128, 0, pc.side->stream>>>(
+                            m, v.graph.rows, v.local_mass.p, v.diagonal.p, v.denominator.p, y, current, next, alpha,
+                            alpha * gamma, j == 1, j + 1 == v.local_sweeps, v.impedance, v.boost, g.p);
+                        check(cudaGetLastError());
+                    }
+                    else
+#endif
+                    {
+                        MARS_Q21_RUN(interface_sweep, n, m, v.graph.rows, v.local_mass.p, v.diagonal.p, v.denominator.p,
+                                     y, current, next, alpha, alpha * gamma, j == 1, j + 1 == v.local_sweeps,
+                                     v.impedance, v.boost, g.p);
+                    }
+                    std::swap(current, next);
+                }
+            };
+#ifdef __CUDACC__
+            if (concurrent)
+            {
+                check(cudaEventRecord(pc.side->ready, 0));
+                check(cudaStreamWaitEvent(pc.side->stream, pc.side->ready, 0));
+            }
+#endif
+            if (concurrent) run(0, v.local_sweeps, true);
+#ifdef __CUDACC__
+            if (concurrent) check(cudaEventRecord(pc.side->done, pc.side->stream));
+#endif
+            root->correct(v, scale.p, r, coarse_u->p, use_root);
+#ifdef __CUDACC__
+            if (concurrent) check(cudaStreamWaitEvent(0, pc.side->done, 0));
+#endif
+            if (!concurrent)
+            {
+                MARS_Q21_RUN(subtract_grid, n, m, v.graph.rows, v.local_mass.p, scale.p, coarse_u->p, y);
+                run(0, v.local_sweeps, false);
+            }
+            MARS_Q21_RUN(restore_grid, n, m, scale.p, coarse_u->p, z, g.p);
+        }
+        else
+            velocity_pc.apply_local(y, z, g.p);
+        if (schedule != MomentumSchedule::direct && boundary_elements && boundary_elements < m.ne)
+        {
+            zero(y, 3 * m.n);
+            exchange.start_velocity(z);
+            transport.accumulate(m, z, y, fixed, nu, velocity_order->p + boundary_elements, m.ne - boundary_elements);
+            exchange.finish_velocity(z);
+            transport.accumulate(m, z, y, fixed, nu, velocity_order->p, boundary_elements);
+        }
+        else
+        {
+            exchange.assemble(z, 3, false);
+            transport.apply(m, z, y, fixed, nu);
+        }
+        MARS_Q21_RUN(local_action, 3 * m.n, m, scale.p, velocity_pc.local_mass.p, velocity_pc.denominator.p, g.p, z, y,
+                     dt, penalty);
+    }
+    void split_action(const double* r, double* z, double* y)
+    {
+        const int interior = m.ne - boundary_elements;
+        const int first    = schedule == MomentumSchedule::overlap_both ? (interior + 1) / 2 : interior;
+        auto accumulate    = [&](int start, int count)
+        { transport.accumulate(m, z, y, fixed, nu, velocity_order->p + start, count); };
+        velocity_pc.apply_local(r, z);
+        zero(y, 3 * m.n);
+        // Only private elements can read the direction before its shared sum arrives.
+        exchange.start_velocity(z);
+        if (schedule == MomentumSchedule::split) exchange.finish_velocity(z);
+        accumulate(boundary_elements, first);
+        if (schedule != MomentumSchedule::split) exchange.finish_velocity(z);
+
+        // All local contributions to shared rows are ready. The remaining
+        // elements add only to private rows, in the same stream as the first two groups.
+        accumulate(0, boundary_elements);
+        exchange.start_velocity(y);
+        accumulate(boundary_elements + first, interior - first);
+        exchange.finish_velocity(y);
+        MARS_Q21_RUN(momentum, 3 * m.n, m, z, y, dt);
+    }
     void grad(const double* q)
     {
         zero(g.p, g.n);
@@ -130,10 +306,83 @@ public:
         pc.sweeps = count;
     }
     // Enable on every rank. Only the last local sweep exchanges shared velocities.
+    void prepare_grid(int N, const int* gid)
+    {
+        require(N >= 4 && N <= 64 && N % 4 == 0 && gid, "expected logical cube indices");
+        coarse_u = std::make_unique<Buffer<>>(3 * m.n);
+        root     = std::make_unique<RootGrid>(velocity_pc, N, gid, 8);
+    }
+    void configure_ring(bool enabled, bool tensor, bool additive, bool profile)
+    {
+        require(!enabled || root != nullptr, "prepare the coarse grid first");
+        use_root   = enabled ? 2 : 0;
+        concurrent = enabled && additive;
+        if (root)
+        {
+            root->tensor  = tensor;
+            root->measure = profile;
+        }
+    }
+    void ring_data(double* out) const
+    {
+        if (!root) return;
+        std::copy_n(root->phase, 5, out);
+        out[5] = root->ring.sent;
+        out[6] = root->ring.received;
+        out[7] = root->ring.messages->peer.size();
+    }
+    void set_schedule(double lo, bool overlap)
+    {
+        velocity_pc.interval = lo;
+        pc.grid_schedule(overlap);
+    }
+    void report_pairs() const
+    {
+        std::printf("PAIRS %d %d %d\n", solver.pairs, solver.failed, solver.extra);
+        std::printf("PRESS_PAIRS %d %d %d\n", solver.ppairs, solver.pfailed, solver.pextra);
+    }
+    void tune(double a, double b, double c)
+    {
+        pc.upper  = a;
+        pc.lower  = b;
+        pc.coarse = c;
+    }
+    void set_jump(double a, double b, double c)
+    {
+        penalty               = a;
+        velocity_pc.boost     = c;
+        velocity_pc.impedance = b;
+        if (a)
+            MARS_Q21_RUN(setup_lift, m.n, m, velocity_pc.local_mass.p, velocity_pc.diagonal.p,
+                         velocity_pc.denominator.p, exchange.owned.rank, scale.p, copies.p);
+        solver.lift       = a ? scale.p : nullptr;
+        solver.all_copies = copies.p;
+    }
+    void shift(double s)
+    {
+        solver.pressure_shift = s == 0 ? -1. : s;
+        solver.ppairs = solver.pfailed = solver.pextra = 0;
+        solver.shift                                   = s < 0 ? -1. : 1.;
+        solver.pairs = solver.failed = solver.extra = 0;
+    }
     void set_local_momentum_sweeps(int count)
     {
         require(count >= 2, "local momentum preconditioning needs at least two sweeps");
         velocity_pc.local_sweeps = count;
+    }
+    void set_momentum_schedule(MomentumSchedule choice)
+    {
+        if (choice != MomentumSchedule::direct && !velocity_order)
+        {
+            require(velocity_pc.local_sweeps > 0, "enable local momentum sweeps before splitting transport");
+            const auto shared = exchange.velocity_boundary();
+            if (shared.count)
+            {
+                velocity_order    = std::make_unique<Buffer<int>>(m.ne);
+                boundary_elements = order_elements<27>(m.ne, m.n, m.v, shared, velocity_order->p);
+            }
+        }
+        schedule = choice;
     }
     // Both solves use the same reduction order on every rank.
     void set_arnoldi_norm(ArnoldiNorm mode) { solver.parallel.norm = mode; }
@@ -154,7 +403,14 @@ public:
         apply(lift, rhs.p);
         grad(q);
         MARS_Q21_RUN(predictor_rhs, 3 * m.n, m, u, g.p, rhs.p, dt);
-        solver.solve(3 * m.n, rhs.p, next, apply, nullptr, velocity_pc);
+        if (penalty)
+            solver.solve(3 * m.n, rhs.p, next, apply, nullptr, velocity_pc,
+                         [&](const double* r, double* z, double* y) { jump_action(r, z, y); });
+        else if (schedule == MomentumSchedule::direct || !boundary_elements || boundary_elements == m.ne)
+            solver.solve(3 * m.n, rhs.p, next, apply, nullptr, velocity_pc);
+        else
+            solver.solve(3 * m.n, rhs.p, next, apply, nullptr, velocity_pc,
+                         [&](const double* r, double* z, double* y) { split_action(r, z, y); });
         momentum_iterations = solver.iterations;
         MARS_Q21_RUN(combine, 3 * m.n, 3 * m.n, next, lift, 1.);
         project(next, q);

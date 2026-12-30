@@ -5,6 +5,12 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <numeric>
+#ifdef __CUDACC__
+#include <thrust/execution_policy.h>
+#include <thrust/sequence.h>
+#include <thrust/partition.h>
+#endif
 
 namespace mars::fem::q21
 {
@@ -180,6 +186,54 @@ struct SharedNodes
     int count = 0;
     const int* ids = nullptr;
 };
+MARS_Q21_KERNEL void mark_shared_nodes(SharedNodes shared, int* mask)
+{
+    MARS_Q21_LOOP(i, shared.count)
+    {
+#ifdef __CUDACC__
+        atomicExch(mask + shared.ids[i], 1);
+#else
+        mask[shared.ids[i]] = 1;
+#endif
+    }
+}
+template<int width>
+struct TouchesSharedNode
+{
+    const int* ids;
+    const int* mask;
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+        bool
+        operator()(int e) const
+    {
+        for (int i = 0; i < width; i++)
+            if (mask[ids[width * e + i]]) return true;
+        return false;
+    }
+};
+template<int width>
+inline int order_elements(int ne, int n, const int* ids, SharedNodes nodes, int* order)
+{
+    Buffer<int> mask(n);
+#ifdef __CUDACC__
+    check(cudaMemset(mask.p, 0, n * sizeof(int)));
+#else
+    std::fill_n(mask.p, n, 0);
+#endif
+    MARS_Q21_RUN(mark_shared_nodes, nodes.count, nodes, mask.p);
+    TouchesSharedNode<width> boundary{ids, mask.p};
+#ifdef __CUDACC__
+    thrust::sequence(thrust::device, order, order + ne);
+    auto mid = thrust::stable_partition(thrust::device, order, order + ne, boundary);
+    check(cudaGetLastError());
+#else
+    std::iota(order, order + ne, 0);
+    auto mid = std::stable_partition(order, order + ne, boundary);
+#endif
+    return int(mid - order);
+}
 struct Exchange
 {
     Ownership owned;
@@ -192,6 +246,9 @@ struct Exchange
     virtual void synchronize(double* velocity, double* pressure) const = 0;
     virtual void assemble(double* x, int components, bool pressure) const = 0;
     // A nonempty list permits computing interior elements during the exchange.
+    virtual SharedNodes velocity_boundary() const { return {}; }
+    virtual void start_velocity(double* x) const { assemble(x, 3, false); }
+    virtual void finish_velocity(double*) const {}
     virtual SharedNodes pressure_boundary() const { return {}; }
     virtual void start_pressure(double* x) const { assemble(x, 1, true); }
     virtual void finish_pressure(double*) const {}

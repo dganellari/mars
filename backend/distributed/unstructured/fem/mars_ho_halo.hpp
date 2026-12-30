@@ -614,10 +614,9 @@ __global__ void hoKeyOwnedCornerTargetKernel(const uint64_t* __restrict__ keyIL,
     if (i >= nShared) return;
 
     const uint64_t* k = keyIL + 6L * i;
-    // kind 1 = edge (2 corners g0,g1), kind 2 = face (4 corners g0..g3). Corner DOF
-    // (kind 0) and interiors (kind 3) are never in the shared set; guard kind anyway.
+    // Active solver vertices can also need an owner when the mesh owner has no incident cell.
     long kind = (long)k[0];
-    int  nc   = (kind == 2) ? 4 : 2;
+    int  nc   = kind == 0 ? 1 : (kind == 2 ? 4 : 2);
     long g[4] = { (long)k[1], (long)k[2], (long)k[3], (long)k[4] };
 
     uint64_t mask = allPeersMask;   // fallback: no owned corner found -> all peers

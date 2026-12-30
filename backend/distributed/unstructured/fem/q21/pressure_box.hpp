@@ -56,7 +56,7 @@ MARS_Q21_KERNEL void box_restrict(int count,
                                   const double* local,
                                   const double* r,
                                   double* rhs,
-                                  double* coarse)
+                                  double* coarse, double weight)
 {
     MARS_Q21_LOOP(i, count)
     {
@@ -64,11 +64,12 @@ MARS_Q21_KERNEL void box_restrict(int count,
         rhs[i] = (local[i] / diagonal[i]) * r[i];
         // The residual is already integrated. Each shared row enters P^T exactly once.
         if (!own.owns(i)) continue;
+        const double scaled = -weight * r[i];
         for (int j = 0; j < 8; ++j)
         {
             double w;
             const int id = box_entry(points[i], n, j, w);
-            add(coarse + id, -w * r[i]);
+            add(coarse + id, w * scaled);
         }
     }
 }

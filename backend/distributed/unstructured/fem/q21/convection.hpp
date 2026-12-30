@@ -134,23 +134,26 @@ transport_panel(int j, int k, int stride, const double* cache, const double* dif
     return f;
 }
 MARS_Q21_KERNEL void
-cached_transport(Mesh m, Field v, const double* cache, const double* diffusion, double nu, double* y)
+cached_transport(Mesh m, Field v, const double* cache, const double* diffusion, double nu, double* y,
+                 const int* order, int count)
 {
 #ifdef __CUDACC__
     __shared__ FaceValues values[2];
     __shared__ Vec flux[2][54];
     const int group = threadIdx.x / 64, j = threadIdx.x % 64;
-    const int e    = 2 * blockIdx.x + group;
-    const int* ids = m.v + 27 * (e < m.ne ? e : 0);
-    if (e < m.ne && j < 54) evaluate_line(ids, v, j, values[group]);
+    const int row = 2 * blockIdx.x + group;
+    const int e = row < count ? (order ? order[row] : row) : 0;
+    const int* ids = m.v + 27 * e;
+    if (row < count && j < 54) evaluate_line(ids, v, j, values[group]);
     __syncthreads();
-    if (e < m.ne && j < 54)
+    if (row < count && j < 54)
         flux[group][j] = transport_panel(j, 54 * e + j, 54 * m.ne, cache, diffusion, values[group], nu);
     __syncthreads();
-    if (e < m.ne && j < 27) scatter_diffusion(j, flux[group], ids[j], m.n, y);
+    if (row < count && j < 27) scatter_diffusion(j, flux[group], ids[j], m.n, y);
 #else
-    for (int e = 0; e < m.ne; ++e)
+    for (int row = 0; row < count; ++row)
     {
+        const int e = order ? order[row] : row;
         FaceValues values;
         Vec flux[54];
         const int* ids = m.v + 27 * e;
@@ -174,11 +177,16 @@ struct ConvectionCache
     {
         MARS_Q21_RUN(build_transport, 128 * m.ne, m, field(u, m.n), cache.p, fixed.table.p, nu);
     }
+    void accumulate(Mesh m, const double* x, double* y, const FixedDiffusion& fixed, double nu,
+                    const int* order, int count) const
+    {
+        if (count)
+            MARS_Q21_RUN(cached_transport, 64 * count, m, field(x, m.n), cache.p, fixed.table.p, nu, y, order, count);
+    }
     void apply(Mesh m, const double* x, double* y, const FixedDiffusion& fixed, double nu) const
     {
         zero(y, 3 * m.n);
-        const auto v = field(x, m.n);
-        MARS_Q21_RUN(cached_transport, 64 * m.ne, m, v, cache.p, fixed.table.p, nu, y);
+        accumulate(m, x, y, fixed, nu, nullptr, m.ne);
     }
 };
 } // namespace mars::fem::q21

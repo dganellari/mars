@@ -262,32 +262,39 @@ T scalar(const T* x)
     return *x;
 #endif
 }
+MARS_Q21_KERNEL void lift_residual(int n, int stride, const double* scale, double* v)
+{
+    MARS_Q21_LOOP(i,n) v[i] *= scale[i%stride];
+}
 struct ParallelArnoldi
 {
+
     Buffer<> partial, alpha;
     ArnoldiNorm norm           = ArnoldiNorm::pythagorean;
     unsigned long long retries = 0;
     explicit ParallelArnoldi(int n)
-        : partial(((n + tile_size - 1) / tile_size + 1) * (restart + 1))
-        , alpha(2 * restart + 1)
+        : partial(((n + tile_size - 1) / tile_size + 1) * (4*restart + 3))
+        , alpha(4 * restart + 3)
     {
     }
     template<bool include_norm>
-    void dots(const Exchange& ex, int n, int count, const double* v, const double* w)
+    void dots(const Exchange& ex, Ownership inner, int n, int count, const double* v, const double* w)
     {
         const int tiles   = (n + tile_size - 1) / tile_size;
         const int columns = count + int(include_norm);
-        MARS_Q21_RUN(tile_dots<include_norm>, 128 * tiles * columns, ex.owned, n, tiles, columns, v, w, partial.p);
+        MARS_Q21_RUN(tile_dots<include_norm>, 128 * tiles * columns, inner, n, tiles, columns, v, w, partial.p);
         MARS_Q21_RUN(finish_dots, 128 * columns, tiles, columns - 1, partial.p, alpha.p);
         ex.reduce(alpha.p, columns);
     }
-    int apply(const Exchange& ex, int n, int j, double* basis, double* w, Krylov* h)
+    int apply(const Exchange& ex, int n, int j, double* basis, double* w, Krylov* h, const int* copies=nullptr)
     {
+        Ownership inner=ex.owned;
+        if(copies) inner.owner=copies;
         if (norm == ArnoldiNorm::gram)
         {
             const int tiles = (n + 2 * tile_size - 1) / (2 * tile_size);
             const int count = j + 1, columns = 2 * count + 1;
-            MARS_Q21_RUN(gram_tiles, 128 * tiles * (count + 1), ex.owned, n, tiles, count, basis, w, partial.p);
+            MARS_Q21_RUN(gram_tiles, 128 * tiles * (count + 1), inner, n, tiles, count, basis, w, partial.p);
             MARS_Q21_RUN(finish_dots, 128 * columns, tiles, columns - 1, partial.p, alpha.p);
             ex.reduce(alpha.p, columns);
             MARS_Q21_RUN(gram_column, 1, j, alpha.p, h);
@@ -299,13 +306,13 @@ struct ParallelArnoldi
         }
         else
         {
-            dots<false>(ex, n, j + 1, basis, w);
+            dots<false>(ex, inner, n, j + 1, basis, w);
             MARS_Q21_RUN(save_column, j + 1, j, alpha.p, h, false);
             MARS_Q21_RUN(subtract_columns<false>, n, n, j, basis, alpha.p, w);
         }
         if (norm != ArnoldiNorm::explicit_norm)
         {
-            dots<true>(ex, n, j + 1, basis, w);
+            dots<true>(ex, inner, n, j + 1, basis, w);
             MARS_Q21_RUN(second_pass_norm, 1, j, alpha.p, h);
             MARS_Q21_RUN(subtract_columns<true>, n, n, j, basis, alpha.p, w);
             const int stop = scalar(&h->stop);
@@ -315,11 +322,11 @@ struct ParallelArnoldi
         }
         else
         {
-            dots<false>(ex, n, j + 1, basis, w);
+            dots<false>(ex, inner, n, j + 1, basis, w);
             MARS_Q21_RUN(save_column, j + 1, j, alpha.p, h, true);
             MARS_Q21_RUN(subtract_columns<false>, n, n, j, basis, alpha.p, w);
         }
-        dots<false>(ex, n, 1, w, w);
+        dots<false>(ex, inner, n, 1, w, w);
         MARS_Q21_RUN(column_norm, 1, alpha.p, j, h);
         MARS_Q21_RUN(normalize_column, n, n, alpha.p, w, basis + (j + 1) * n);
         return scalar(&h->stop);
@@ -418,10 +425,85 @@ MARS_Q21_KERNEL void add_directions(int n, int k, const double* basis, double* x
 }
 
 // Each rank updates its own small Hessenberg system from global dot products.
+MARS_Q21_KERNEL void shifted(int n,const double* w,const double* v,double s,double* t){
+ MARS_Q21_LOOP(i,n) t[i]=w[i]-s*v[i];
+}
+MARS_Q21_KERNEL void pair_products(Ownership own,int n,int tiles,int c,const double* v,const double* w,const double* y,double* p){
+ MARS_Q21_LANE;
+ MARS_Q21_SCRATCH;
+#ifdef __CUDACC__
+ int tile=blockIdx.x;
+ {
+#else
+ for(int tile=0;tile<(c+1)*tiles;++tile){
+#endif
+  int j=tile/tiles,base=tile%tiles*tile_size;
+  double a=0.,b=0.,d=0.,e=0.;
+  for(int i=base+tid;i<n && i<base+tile_size;i+=lanes){
+   if(!own.owns(i))continue;
+   if(j==c){a+=w[i]*w[i];b+=w[i]*y[i];d+=y[i]*y[i];}
+   else{
+    double x=v[j*n+i];
+    a+=x*w[i]; b+=x*y[i]; d+=x*v[(c-1)*n+i];
+    if(c>1)e+=x*v[(c-2)*n+i];
+   }
+  }
+  a=sum(tid,tmp,a); b=sum(tid,tmp,b); d=sum(tid,tmp,d); e=sum(tid,tmp,e);
+  if(!tid){
+   p[tile]=a;p[tile+(c+1)*tiles]=b;p[tile+2*(c+1)*tiles]=d;
+   if(j<c)p[tile+3*(c+1)*tiles]=e;
+  }
+ }
+}
+MARS_Q21_KERNEL void pair_qr(int j,double* p,Krylov* h){
+ MARS_Q21_LANE;
+ if(tid)return;
+ int c=j+1;
+ double* q=p+c+1;
+ double aa=p[c],ab=q[c],bb=p[3*c+2],d2=j?h->defect_squared:0.;
+ for(int l=j?j-1:0;l<=j;l++)for(int i=0;i<=l;++i){
+  double d=double(i==l)-p[(l==j?2:3)*(c+1)+i];
+  h->defect[i][l]=h->defect[l][i]=d;
+  d2+=(i==l?1.:2.)*d*d;
+ }
+ double a=aa,b=ab,d=bb;
+ for(int i=0;i<c;i++){
+  double u=p[i],v=q[i];
+  for(int l=0;l<c;l++){u+=h->defect[i][l]*p[l];v+=h->defect[i][l]*q[l];}
+  h->R[i][j]=u;h->R[i][j+1]=v;
+  a-=p[i]*u;b-=p[i]*v;d-=q[i]*v;
+ }
+ h->stop=retry_norm;
+ if(!(d2<=DBL_EPSILON && a>=DBL_MIN && a>aa/4096. && aa<=DBL_MAX))return;
+ double r=::sqrt(a),t=b/r;
+ d-=t*t;
+ if(!(d>=DBL_MIN && d>bb/4096. && bb<=DBL_MAX))return;
+ h->defect_squared=d2;
+ for(int i=0;i<c;i++){p[i]=h->R[i][j];q[i]=h->R[i][j+1];}
+ p[c]=r;q[c]=h->R[c][c]=t;q[c+1]=::sqrt(d);
+ rotate_column(j,r,h);
+ if(h->stop){if(h->stop>0)h->stop=3;return;}
+ rotate_column(c,q[c+1],h);
+}
+MARS_Q21_KERNEL void pair_basis(int n,int c,double* v,const double* w,double* y,const double* p,const Krylov* h){
+ if(h->stop==retry_norm)return;
+ const double* q=p+c+1;
+ MARS_Q21_LOOP(i,n){
+  double a=w[i],b=y[i];
+  for(int j=0;j<c;j++){double x=v[j*n+i];a-=x*p[j];b-=x*q[j];}
+  a/=p[c]; v[c*n+i]=a; y[i]=(b-q[c]*a)/q[c+1];
+ }
+}
 struct GMRES
 {
+    double shift=-1., pressure_shift=-1.;
+    int ppairs=0, pfailed=0, pextra=0;
+    int pairs=0, failed=0, extra=0;
+
     const Exchange& ex;
     ParallelArnoldi parallel;
+    const double* lift=nullptr;
+    const int* all_copies=nullptr;
     Buffer<> basis, work;
     Buffer<Krylov> state;
     int iterations = 0;
@@ -445,7 +527,19 @@ struct GMRES
     template<class Apply, class PC>
     void solve(int n, const double* b, double* x, Apply apply, const double* weights, PC& pc)
     {
+        solve(n, b, x, apply, weights, pc, [&](const double* r, double* z, double* y) {
+            pc.apply(r, z);
+            apply(z, y);
+        });
+    }
+    // A preconditioned action may overlap its two exchanges. The restart
+    // residual must always use the original, unpreconditioned operator.
+    template<class Apply, class PC, class Action>
+    void solve(int n, const double* b, double* x, Apply apply, const double* weights, PC& pc, Action action)
+    {
         require(n <= work.n, "Krylov workspace too small");
+        Ownership inner=ex.owned;
+        if(!weights && lift) inner.owner=all_copies;
         zero(x, n);
         zero(work.p, n);
         iterations      = 0;
@@ -461,13 +555,38 @@ struct GMRES
             MARS_Q21_RUN(normalize_column, n, n, &h->norm, basis.p, basis.p);
             if (scalar(&h->stop)) return;
             if (cycle == 60) break;
+            if(!weights && lift)
+                MARS_Q21_RUN(lift_residual,n,n,ex.owned.stride,lift,basis.p);
             int k = 0;
+            const double offset=weights?pressure_shift:shift;
+            bool paired=offset>=0. && parallel.norm==ArnoldiNorm::gram;
             while (k < restart)
             {
                 double* z = pc.directions.p + n * k;
-                pc.apply(basis.p + n * k, z);
-                apply(z, work.p);
-                const int stop = parallel.apply(ex, n, k, basis.p, work.p, h);
+                action(basis.p + n * k, z, work.p);
+                if(paired && k+1<restart){
+                    const int c=k+1, cols=4*c+3;
+                    double *t=basis.p+c*n,*y=t+n;
+                    MARS_Q21_RUN(shifted,n,n,work.p,t-n,offset,t);
+                    action(t,z+n,y);
+                    MARS_Q21_RUN(pair_products,128*tiles*(c+1),inner,n,tiles,c,basis.p,work.p,y,parallel.partial.p);
+                    MARS_Q21_RUN(finish_dots,128*cols,tiles,cols-1,parallel.partial.p,parallel.alpha.p);
+                    ex.reduce(parallel.alpha.p,cols);
+                    MARS_Q21_RUN(pair_qr,1,k,parallel.alpha.p,h);
+                    MARS_Q21_RUN(pair_basis,n,n,c,basis.p,work.p,y,parallel.alpha.p,h);
+                    const int flag=scalar(&h->stop);
+                    if(flag<0)throw SolveFailure("pair breakdown");
+                    if(flag!=retry_norm){
+                        ++(weights?ppairs:pairs);
+                        if(flag==3)++(weights?pextra:extra);
+                        int used=flag==3?1:2;
+                        k+=used;iterations+=used;
+                        if(flag)break;
+                        continue;
+                    }
+                    paired=false;++(weights?pfailed:failed);++(weights?pextra:extra);
+                }
+                const int stop = parallel.apply(ex, n, k, basis.p, work.p, h, inner.owner);
                 ++k;
                 ++iterations;
                 if (stop < 0) throw SolveFailure("GMRES breakdown");

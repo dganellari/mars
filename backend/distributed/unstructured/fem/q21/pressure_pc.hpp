@@ -1,12 +1,6 @@
 #pragma once
 #include "pressure_box.hpp"
 #include <memory>
-#include <numeric>
-#ifdef __CUDACC__
-#include <thrust/execution_policy.h>
-#include <thrust/sequence.h>
-#include <thrust/partition.h>
-#endif
 
 namespace mars::fem::q21
 {
@@ -23,52 +17,6 @@ MARS_Q21_DEV double transverse(int blocked, int d, int row, int col)
     // (5,8,-1)/24. The midpoint receives half of each Q1 endpoint.
     const bool wall = (blocked >> (2 * d + col)) & 1;
     return 4. + (wall ? 0. : (row == col ? 5. : -1.));
-}
-MARS_Q21_KERNEL void mark_shared_pressure(SharedNodes shared, int* mask)
-{
-    MARS_Q21_LOOP(i, shared.count)
-    {
-#ifdef __CUDACC__
-        atomicExch(mask + shared.ids[i], 1);
-#else
-        mask[shared.ids[i]] = 1;
-#endif
-    }
-}
-struct TouchesSharedPressure
-{
-    const int* ids;
-    const int* mask;
-#ifdef __CUDACC__
-    __host__ __device__
-#endif
-        bool
-        operator()(int e) const
-    {
-        for (int i = 0; i < 8; i++)
-            if (mask[ids[8 * e + i]]) return true;
-        return false;
-    }
-};
-inline int order_pressure_elements(Mesh m, SharedNodes nodes, int* order)
-{
-    Buffer<int> mask(m.m);
-#ifdef __CUDACC__
-    check(cudaMemset(mask.p, 0, m.m * sizeof(int)));
-#else
-    std::fill_n(mask.p, m.m, 0);
-#endif
-    MARS_Q21_RUN(mark_shared_pressure, nodes.count, nodes, mask.p);
-    TouchesSharedPressure boundary{m.p, mask.p};
-#ifdef __CUDACC__
-    thrust::sequence(thrust::device, order, order + m.ne);
-    auto mid = thrust::stable_partition(thrust::device, order, order + m.ne, boundary);
-    check(cudaGetLastError());
-#else
-    std::iota(order, order + m.ne, 0);
-    auto mid = std::stable_partition(order, order + m.ne, boundary);
-#endif
-    return int(mid - order);
 }
 MARS_Q21_KERNEL void pc_factors(Mesh m, HexFactors* factors, const int* order, int* grouped)
 {
@@ -153,6 +101,35 @@ MARS_Q21_KERNEL void pressure_recurrence(int n,
 }
 struct PressurePC
 {
+#ifdef __CUDACC__
+    struct SmoothingStream
+    {
+        cudaStream_t stream{};
+        cudaEvent_t ready{}, done{};
+        SmoothingStream()
+        {
+            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+            check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+            check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+        }
+        ~SmoothingStream()
+        {
+            cudaEventDestroy(done);
+            cudaEventDestroy(ready);
+            cudaStreamDestroy(stream);
+        }
+    };
+    std::unique_ptr<SmoothingStream> side;
+#endif
+    bool overlap_grid=false;
+    void grid_schedule(bool enabled)
+    {
+#ifdef __CUDACC__
+        if (enabled && !side) side=std::make_unique<SmoothingStream>();
+#endif
+        overlap_grid=enabled;
+    }
+    double upper=1.9, lower=.17, coarse=1.;
     Mesh m;
     Buffer<HexFactors> factors;
     Buffer<> diagonal, work, directions, change;
@@ -181,7 +158,7 @@ struct PressurePC
             // Reorder only the preconditioner's connectivity and metric factors.
             // Every element touching a shared pressure point must finish before packing.
             Buffer<int> order(m.ne);
-            boundary_elements = order_pressure_elements(m, nodes, order.p);
+            boundary_elements = order_elements<8>(m.ne, m.m, m.p, nodes, order.p);
             grouped           = std::make_unique<Buffer<int>>(8 * m.ne);
             MARS_Q21_RUN(pc_factors, m.ne, m, factors.p, order.p, grouped->p);
         }
@@ -217,15 +194,22 @@ struct PressurePC
     }
     void apply(const double* r, double* z)
     {
-        constexpr double lo = .17, hi = 1.9, center = (hi + lo) / 2., half = (hi - lo) / 2.;
+        const double lo = lower, hi = upper, center = (hi + lo) / 2., half = (hi - lo) / 2.;
         const double* diag = diagonal.p;
         if (box)
         {
             zero(box->grid.p, box->grid.n);
             MARS_Q21_RUN(box_restrict, m.m, m.m, exchange.owned, box->n, box->points.p, diagonal.p, box->local.p, r,
-                         box->rhs.p, box->grid.p);
+                         box->rhs.p, box->grid.p, coarse);
             diag = box->local.p;
             r = box->rhs.p;
+#ifdef __CUDACC__
+            // Restriction produces both inputs. Only the local sweeps touch z and change.
+            if (overlap_grid) {
+                check(cudaEventRecord(side->ready, 0));
+                check(cudaStreamWaitEvent(side->stream, side->ready, 0));
+            }
+#endif
         }
         double alpha = 1. / center;
         for (int j = 0; j < sweeps; ++j)
@@ -233,6 +217,12 @@ struct PressurePC
             double beta = 0.;
             if (j)
             {
+#ifdef __CUDACC__
+                if (box && overlap_grid) {
+                    surrogate<false><<<(12*m.ne+127)/128,128,0,side->stream>>>(m.ne,pressure_ids(),factors.p,z,work.p);
+                    check(cudaGetLastError());
+                } else
+#endif
                 if (box)
                     local_action(0, m.ne, z);
                 else
@@ -241,12 +231,25 @@ struct PressurePC
                 alpha              = 1. / (center - gamma);
                 beta               = alpha * gamma;
             }
+#ifdef __CUDACC__
+            if (box && overlap_grid) {
+                pressure_recurrence<<<(m.m+127)/128,128,0,side->stream>>>(m.m,diag,r,z,work.p,change.p,alpha,beta,j==0);
+                check(cudaGetLastError());
+            } else
+#endif
             MARS_Q21_RUN(pressure_recurrence, m.m, m.m, diag, r, z, work.p, change.p, alpha, beta, j == 0);
         }
         if (box)
         {
+#ifdef __CUDACC__
+            if (overlap_grid) check(cudaEventRecord(side->done,side->stream));
+#endif
             exchange.sum_grid(box->grid.p, box->tmp.p, box->grid.n);
             box->solve();
+#ifdef __CUDACC__
+            // Combine only when the independent pressure corrections are both complete.
+            if (overlap_grid) check(cudaStreamWaitEvent(0,side->done,0));
+#endif
             MARS_Q21_RUN(box_combine, m.m, m.m, box->n, box->points.p, diagonal.p, box->local.p, box->grid.p, z);
             exchange.assemble(z, 1, true);
         }
